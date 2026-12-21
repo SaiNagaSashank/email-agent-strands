@@ -36,9 +36,14 @@ class MemoryLifecycleService:
         self,
         db: DatabaseManager,
         registry: MemoryProviderRegistry,
+        *,
+        workspace: object | None = None,
+        allow_live_llm_for_gmail: bool = False,
     ) -> None:
         self._db = db
         self._registry = registry
+        self._workspace = workspace
+        self._allow_live_llm_for_gmail = allow_live_llm_for_gmail
         self._accounts = AccountRepository()
         self._sessions = SessionRepository()
         self._namespaces = MemoryNamespaceRepository()
@@ -127,10 +132,20 @@ class MemoryLifecycleService:
         with self._db.session() as db:
             account = self._require_active_account(db, user_id=user_id, account_id=account_id)
             provider = self._registry.get(target_provider)
-            if account.provider == "gmail" and not provider.capabilities.is_mock:
-                raise ProviderUnavailableError(
-                    f"Unverified memory provider '{target_provider}' cannot be enabled for real Gmail data."
-                )
+            if not provider.capabilities.is_mock:
+                health = None
+                # Stubs report status="disabled_stub"; live providers are allowed if enabled
+                if "Stub only" in provider.capabilities.notes:
+                    raise ProviderUnavailableError(
+                        f"Unverified memory provider '{target_provider}' is disabled."
+                    )
+                if account.provider == "gmail" and self._workspace is not None:
+                    self._workspace.assert_ai_processing_allowed(  # type: ignore[attr-defined]
+                        user_id=user_id,
+                        account_id=account_id,
+                        operation=f"memory_provider:{target_provider}",
+                        allow_live_llm_for_gmail=self._allow_live_llm_for_gmail,
+                    )
             previous_provider = account.active_memory_provider
 
             ns = self._namespaces.get_or_create(
@@ -243,6 +258,13 @@ class MemoryLifecycleService:
             provider_name=scope.provider_name,
         )
         provider = self._registry.get(scope.provider_name)
+        if not provider.capabilities.is_mock and self._workspace is not None:
+            self._workspace.assert_ai_processing_allowed(  # type: ignore[attr-defined]
+                user_id=scope.user_id,
+                account_id=scope.account_id,
+                operation=f"{scope.provider_name}:add_memory_and_embeddings",
+                allow_live_llm_for_gmail=self._allow_live_llm_for_gmail,
+            )
         return await provider.add_memory(scope, request)
 
     async def search_memories(
@@ -262,6 +284,13 @@ class MemoryLifecycleService:
             session_id=session_id,
         )
         provider = self._registry.get(scope.provider_name)
+        if not provider.capabilities.is_mock and self._workspace is not None:
+            self._workspace.assert_ai_processing_allowed(  # type: ignore[attr-defined]
+                user_id=scope.user_id,
+                account_id=scope.account_id,
+                operation=f"{scope.provider_name}:search_memories_and_embeddings",
+                allow_live_llm_for_gmail=self._allow_live_llm_for_gmail,
+            )
         return await provider.search_memories(scope, query, top_k=top_k)
 
     async def update_memory(

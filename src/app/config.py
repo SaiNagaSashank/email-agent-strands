@@ -74,6 +74,13 @@ class Settings(BaseSettings):
     memory_provider_mode: Literal["mock", "live", "unavailable"] = Field(default="mock")
     object_storage_mode: Literal["mock", "live", "unavailable"] = Field(default="mock")
     allow_live_llm_for_gmail: bool = Field(default=False)
+    uvicorn_workers: int = Field(default=1, ge=1)
+
+    # Persistent native storage paths (Step 2 live integrations)
+    cognee_data_root: str = Field(default="./data/native/cognee-live", min_length=1)
+    mem0_qdrant_path: str = Field(default="./data/native/mem0-qdrant", min_length=1)
+    mem0_collection: str = Field(default="email_memories", min_length=1)
+    ingestion_ledger_path: str = Field(default="./data/native/ingestion_ledger.sqlite3", min_length=1)
 
     # AWS Bedrock — LLM (Nemotron Super 3 120B; kept independent from embeddings)
     require_bedrock_credentials: bool = Field(default=False)
@@ -163,6 +170,15 @@ class Settings(BaseSettings):
         ):
             raise ValueError(
                 "EMBEDDING_DIMENSIONS for amazon.titan-embed-text-v2:0 must be 256, 512, or 1024"
+            )
+
+        if self.uvicorn_workers != 1 and (
+            self.agent_provider_mode == "live"
+            or self.memory_provider_mode == "live"
+            or self.object_storage_mode == "live"
+        ):
+            raise ValueError(
+                "UVICORN_WORKERS must be 1 when live providers are enabled (process-local coordinator)."
             )
 
         return self

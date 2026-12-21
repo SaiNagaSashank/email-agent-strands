@@ -27,10 +27,12 @@ dev = [
     "pytest-asyncio>=0.23.0",
     "httpx>=0.27.0",
 ]
-# Future step integrations (do not install blindly without resolving Python 3.11 vs 3.14 constraints):
+# Optional native integrations. Cognee uses its supported LanceDB and Ladybug
+# stores; the Mem0 adapter is configured for persistent embedded Qdrant.
 strands = ["strands-agents==1.70.0", "boto3>=1.34.0"]
-cognee = ["cognee[neo4j]==1.6.14", "qdrant-client>=1.12.0", "neo4j>=5.20.0"]
+cognee = ["cognee==1.6.14", "lancedb>=0.20.0", "real_ladybug>=0.13.0"]
 mem0 = ["mem0ai==2.2.1", "qdrant-client>=1.12.0"]
+native-live = ["strands-agents==1.70.0", "boto3>=1.34.0", "cognee==1.6.14", "lancedb>=0.20.0", "real_ladybug>=0.13.0", "mem0ai==2.2.1", "qdrant-client>=1.12.0"]
 postgres = ["psycopg[binary]>=3.1.0"]
 
 [tool.setuptools.packages.find]

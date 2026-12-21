@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 from fastapi import Depends, Header, Request
 
-from app.agents.base import ProviderMode
+from app.agents.base import AgentService, ProviderMode
 from app.agents.mock import MockAgentService
 from app.agents.orchestrator import AgentOrchestrator
+from app.agents.strands_live import LiveStrandsAgentAdapter
 from app.agents.strands_stub import StrandsAgentBoundaryService
 from app.auth.security import AuthSessionService, TokenCipher
 from app.auth.service import AccountService
@@ -54,6 +56,40 @@ class AppContainer:
     jobs: BackgroundJobService
     orchestrator: AgentOrchestrator
 
+    async def initialize_live_providers(self) -> None:
+        """Initialize live Cognee and Mem0 providers when MEMORY_PROVIDER_MODE=live."""
+        if self.settings.memory_provider_mode != "live":
+            return
+        os.environ.setdefault("BEDROCK_MODEL_ID", self.settings.bedrock_llm_model_id)
+        os.environ.setdefault("BEDROCK_REGION", self.settings.aws_default_region)
+        os.environ.setdefault("TITAN_EMBEDDING_MODEL", self.settings.bedrock_embedding_model_id)
+        os.environ.setdefault("TITAN_REGION", self.settings.bedrock_embedding_region)
+        os.environ.setdefault("MEM0_QDRANT_PATH", self.settings.mem0_qdrant_path)
+        os.environ.setdefault("MEM0_COLLECTION", self.settings.mem0_collection)
+
+        from app.integrations.live.providers import CogneeMemoryProvider, Mem0MemoryProvider
+
+        cognee = await CogneeMemoryProvider.initialize(data_root=self.settings.cognee_data_root)
+        mem0 = Mem0MemoryProvider.from_env()
+        self.memory_registry.replace(cognee)
+        self.memory_registry.replace(mem0)
+
+    async def aclose(self) -> None:
+        """Cleanly close live provider, storage, HTTP, and DB handles."""
+        for name in self.memory_registry.list_names():
+            prov = self.memory_registry.get(name)
+            close_fn = getattr(prov, "close", None)
+            if close_fn is not None:
+                await close_fn()
+        storage_close = getattr(self.storage, "close", None)
+        if storage_close is not None:
+            await storage_close()
+        agent_close = getattr(self.orchestrator.service, "close", None)
+        if agent_close is not None:
+            await agent_close()
+        await self.gmail_connector.aclose()
+        self.db.dispose()
+
 
 def build_container(settings: Settings) -> AppContainer:
     """Construct the application container with Step 1 mock/stub providers."""
@@ -82,17 +118,27 @@ def build_container(settings: Settings) -> AppContainer:
     registry.register(Mem0MemoryAdapter())
 
     if settings.object_storage_mode == "live" or settings.object_storage_provider == "seaweedfs":
-        storage: ObjectStorageProvider = SeaweedFSStorageStub(
-            endpoint=settings.seaweedfs_s3_endpoint,
-            bucket=settings.seaweedfs_s3_bucket,
-            region=settings.seaweedfs_region,
-        )
+        from app.integrations.live.storage import SeaweedFSObjectStorage
+
+        os.environ.setdefault("SEAWEEDFS_S3_ENDPOINT", settings.seaweedfs_s3_endpoint)
+        os.environ.setdefault("SEAWEEDFS_BUCKET", settings.seaweedfs_s3_bucket)
+        os.environ.setdefault("SEAWEEDFS_REGION", settings.seaweedfs_region)
+        if settings.seaweedfs_access_key:
+            os.environ.setdefault("SEAWEEDFS_ACCESS_KEY", settings.seaweedfs_access_key.get_secret_value())
+        if settings.seaweedfs_secret_key:
+            os.environ.setdefault("SEAWEEDFS_SECRET_KEY", settings.seaweedfs_secret_key.get_secret_value())
+        storage: ObjectStorageProvider = SeaweedFSObjectStorage.from_env()
     else:
         storage = InMemoryObjectStorage(bucket=settings.seaweedfs_s3_bucket)
 
-    memory_lifecycle = MemoryLifecycleService(db=db, registry=registry)
-    sync_service = ProviderSyncService(db=db, registry=registry)
     workspace = WorkspaceCoordinator(db=db)
+    memory_lifecycle = MemoryLifecycleService(
+        db=db,
+        registry=registry,
+        workspace=workspace,
+        allow_live_llm_for_gmail=settings.allow_live_llm_for_gmail,
+    )
+    sync_service = ProviderSyncService(db=db, registry=registry)
     accounts = AccountService(
         db=db,
         memory_lifecycle=memory_lifecycle,
@@ -126,11 +172,28 @@ def build_container(settings: Settings) -> AppContainer:
         batch_size=settings.gmail_sync_batch_size,
     )
     jobs = BackgroundJobService(db=db)
+    agent_service: AgentService
     if settings.agent_provider_mode == "mock":
         agent_service = MockAgentService(
             sessions=sessions,
             memory_lifecycle=memory_lifecycle,
             email_sync=email_sync,
+        )
+    elif settings.agent_provider_mode == "live":
+        os.environ.setdefault("BEDROCK_MODEL_ID", settings.bedrock_llm_model_id)
+        os.environ.setdefault("BEDROCK_REGION", settings.aws_default_region)
+        from app.integrations.live.agent import StrandsAgentService
+
+        inner = StrandsAgentService.from_bedrock(
+            sessions=sessions,
+            memory_lifecycle=memory_lifecycle,
+            email_sync=email_sync,
+            allow_live_llm_for_gmail=settings.allow_live_llm_for_gmail,
+        )
+        agent_service = LiveStrandsAgentAdapter(
+            inner=inner,
+            workspace=workspace,
+            allow_live_llm_for_gmail=settings.allow_live_llm_for_gmail,
         )
     else:
         agent_service = StrandsAgentBoundaryService(

@@ -38,6 +38,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         container = build_container(app_settings)
+        await container.initialize_live_providers()
         app.state.container = container
         logger.info(
             "application_started",
@@ -49,8 +50,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
-            await container.gmail_connector.aclose()
-            container.db.dispose()
+            await container.aclose()
             logger.info("application_stopped", app_name=app_settings.app_name)
 
     app = FastAPI(
@@ -116,6 +116,28 @@ def _register_exception_handlers(app: FastAPI) -> None:
             )
 
         app.add_exception_handler(exc_type, _handler)
+
+    async def _not_implemented_handler(_: Request, exc: NotImplementedError) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            content={"error": "NotImplementedError", "detail": str(exc)},
+        )
+
+    async def _lookup_handler(_: Request, exc: LookupError) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={"error": type(exc).__name__, "detail": str(exc)},
+        )
+
+    async def _permission_handler(_: Request, exc: PermissionError) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={"error": "PermissionError", "detail": str(exc)},
+        )
+
+    app.add_exception_handler(NotImplementedError, _not_implemented_handler)
+    app.add_exception_handler(LookupError, _lookup_handler)
+    app.add_exception_handler(PermissionError, _permission_handler)
 
     async def _unhandled_handler(_: Request, exc: Exception) -> JSONResponse:
         logger.error("unhandled_application_error", error_type=type(exc).__name__)

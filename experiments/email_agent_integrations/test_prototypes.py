@@ -12,6 +12,15 @@ from experiments.email_agent_integrations.emails import EmailAccount, MockEmailS
 from experiments.email_agent_integrations.providers import CogneeAdapter, Mem0Adapter, ProviderRouter
 from experiments.email_agent_integrations.storage import SeaweedEmailArtifacts
 from experiments.email_agent_integrations.agent import build_agent
+from experiments.email_agent_integrations.workspace import (
+    FileWorkspaceState,
+    IncrementalEmail,
+    IncrementalEmailBatch,
+    SqliteBatchLedger,
+    SingleActiveWorkspace,
+)
+from app.integrations.live.ingestion import EmailMemoryIngestor
+from app.integrations.live.workspace import WorkspaceCoordinator
 
 
 def scope(account: str, provider: str = "mem0") -> MemoryScope:
@@ -82,6 +91,8 @@ def test_mem0_scope_crud_and_account_clear_are_filtered():
         sdk = FakeMem0()
         adapter = Mem0Adapter(sdk)
         a_id = await adapter.add(scope("acct-a"), "Atlas date Jan 12", {"source_id": "mail-a-001"})
+        a_duplicate_id = await adapter.add(scope("acct-a"), "Atlas date Jan 12", {"source_id": "mail-a-001"})
+        assert a_duplicate_id == a_id and len(sdk.rows) == 1
         b_id = await adapter.add(scope("acct-b"), "Greenhouse date Feb 2", {"source_id": "mail-b-001"})
         assert [row["memory"] for row in await adapter.search(scope("acct-a"), "Atlas")] == ["Atlas date Jan 12"]
         assert await adapter.update(scope("acct-b"), a_id, "cross account overwrite") is False
@@ -232,4 +243,148 @@ def test_s3_adapter_scopes_list_get_and_restricts_test_deletion():
             await storage.get(user_id="synthetic-user", account_id="acct-b", object_key=meta.object_key)
         assert await storage.delete_test_object(user_id="synthetic-user", account_id="acct-a", object_key=meta.object_key)
         assert not await storage.exists(user_id="synthetic-user", account_id="acct-a", object_key=meta.object_key)
+    asyncio.run(run())
+
+
+class ResetMemory:
+    def __init__(self, provider_name):
+        self.provider_name = provider_name
+        self.records = {}
+        self.clears = []
+
+    async def clear_account(self, user_id, account_id):
+        self.clears.append((user_id, account_id))
+        self.records.pop((user_id, account_id), None)
+        return 1
+
+
+class ResetStorage:
+    def __init__(self): self.prefixes = set()
+    async def delete_account_prefix(self, *, user_id, account_id):
+        self.prefixes.discard((user_id, account_id))
+        return 1
+
+
+class MemoryLedger:
+    def __init__(self): self.rows = set()
+    async def contains(self, account_id, source_id, content_hash):
+        return (account_id, source_id, content_hash) in self.rows
+    async def commit(self, account_id, source_id, content_hash):
+        self.rows.add((account_id, source_id, content_hash))
+    async def clear_account(self, account_id):
+        before = len(self.rows)
+        self.rows = {row for row in self.rows if row[0] != account_id}
+        return before - len(self.rows)
+
+
+def test_workspace_reset_fences_queued_ingestion_and_clears_both_providers_and_s3(tmp_path):
+    async def run():
+        cognee, mem0, storage = ResetMemory("cognee"), ResetMemory("mem0"), ResetStorage()
+        ledger = MemoryLedger()
+        coordinator = SingleActiveWorkspace(cognee=cognee, mem0=mem0, storage=storage,
+                                            state=FileWorkspaceState(tmp_path / "workspace.json"),
+                                            ledger=ledger)
+        lease_a = await coordinator.activate(user_id="u", account_id="acct-a")
+        mem0.records[("u", "acct-a")] = "synthetic A mem0 state"
+        storage.prefixes.add(("u", "acct-a"))
+        await ledger.commit("acct-a", "gmail-a", "old-hash")
+        started, finish = asyncio.Event(), asyncio.Event()
+        async def old_write(lease):
+            started.set()
+            await finish.wait()
+            cognee.records[(lease.user_id, lease.account_id)] = "synthetic A"
+        in_flight = asyncio.create_task(coordinator.ingest(lease_a, old_write))
+        await started.wait()
+        activate_b = asyncio.create_task(coordinator.activate(user_id="u", account_id="acct-b"))
+        await asyncio.sleep(0)
+        assert not activate_b.done()
+        finish.set()
+        await in_flight
+        lease_b = await activate_b
+        assert ("u", "acct-a") not in cognee.records
+        assert ("u", "acct-a") not in mem0.records
+        assert cognee.clears == [("u", "acct-a")]
+        assert mem0.clears == [("u", "acct-a")]
+        assert ("u", "acct-a") not in storage.prefixes
+        assert not any(row[0] == "acct-a" for row in ledger.rows)
+        with pytest.raises(PermissionError):
+            await coordinator.ingest(lease_a, old_write)
+        assert lease_b.account_id == "acct-b"
+    asyncio.run(run())
+
+
+def test_incremental_batches_dedupe_gmail_ids_and_skip_replayed_content(tmp_path):
+    async def run():
+        ledger = MemoryLedger()
+        coordinator = SingleActiveWorkspace(cognee=ResetMemory("cognee"), mem0=ResetMemory("mem0"),
+                                            storage=ResetStorage(),
+                                            state=FileWorkspaceState(tmp_path / "workspace.json"),
+                                            ledger=ledger)
+        lease = await coordinator.activate(user_id="synthetic-user", account_id="acct-a")
+        writes = []
+        async def persist(current, email): writes.append((current.account_id, email.source_id, email.payload))
+        batch = IncrementalEmailBatch.from_items("acct-a", [
+            IncrementalEmail("gmail-1", "synthetic message one"),
+            IncrementalEmail("gmail-1", "synthetic message one"),
+            IncrementalEmail("gmail-2", "synthetic message two"),
+        ], next_page_token="page-2", history_id="history-7")
+        first = await coordinator.ingest_incremental(lease, batch, persist)
+        second = await coordinator.ingest_incremental(lease, batch, persist)
+        assert first == {"written": 2, "duplicates_skipped": 0}
+        assert second == {"written": 0, "duplicates_skipped": 2}
+        assert [item[1] for item in writes] == ["gmail-1", "gmail-2"]
+    asyncio.run(run())
+
+
+def test_sqlite_batch_ledger_survives_reopen_and_clears_only_selected_account(tmp_path):
+    async def run():
+        path = tmp_path / "ingestion-ledger.sqlite"
+        ledger = SqliteBatchLedger(path)
+        await ledger.commit("acct-a", "gmail-a", "hash-a")
+        await ledger.commit("acct-b", "gmail-b", "hash-b")
+        reopened = SqliteBatchLedger(path)
+        assert await reopened.contains("acct-a", "gmail-a", "hash-a")
+        assert not await reopened.contains("acct-a", "gmail-a", "updated-hash")
+        assert await reopened.clear_account("acct-a") == 1
+        assert not await reopened.contains("acct-a", "gmail-a", "hash-a")
+        assert await reopened.contains("acct-b", "gmail-b", "hash-b")
+    asyncio.run(run())
+
+
+def test_live_workspace_coordinator_drains_cancelled_write_before_reset(tmp_path):
+    class Memory:
+        provider_name = "cognee"
+        def __init__(self): self.cleared = 0
+        async def clear_namespace(self, scope): self.cleared += 1; return 1
+        async def list_memories(self, scope, *, limit=100): return []
+
+    class Storage:
+        provider_name = "seaweedfs"
+        bucket = "synthetic"
+        def __init__(self): self.cleared = 0
+        async def delete_account_prefix(self, *, user_id, account_id): self.cleared += 1; return 1
+
+    async def run():
+        memory, storage = Memory(), Storage()
+        ingestor = EmailMemoryIngestor(ledger_path=tmp_path / "live-ledger.sqlite",
+            storage=storage, providers={"cognee": memory})
+        coordinator = WorkspaceCoordinator(state_path=tmp_path / "live-workspace.json",
+            user_id="synthetic-user", providers={"cognee": memory}, storage=storage, ingestor=ingestor)
+        generation = await coordinator.activate("acct-live")
+        started, finish = asyncio.Event(), asyncio.Event()
+        async def write():
+            started.set()
+            await finish.wait()
+            return "write-finished-before-reset"
+        in_flight = asyncio.create_task(coordinator.run_write("acct-live", generation, write))
+        await started.wait()
+        in_flight.cancel()
+        reset = asyncio.create_task(coordinator.reset("acct-live"))
+        await asyncio.sleep(0)
+        assert not in_flight.done() and not reset.done()
+        finish.set()
+        with pytest.raises(asyncio.CancelledError): await in_flight
+        assert await reset == {"cognee_memories": 1, "objects": 1, "ledger_rows": 0}
+        with pytest.raises(PermissionError):
+            await coordinator.run_write("acct-live", generation, write)
     asyncio.run(run())

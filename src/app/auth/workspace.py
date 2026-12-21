@@ -70,6 +70,31 @@ class WorkspaceCoordinator:
             row = db.get(WorkspaceLeaseORM, user_id)
             return bool(row and row.bedrock_gmail_authorized)
 
+    def assert_ai_processing_allowed(
+        self,
+        *,
+        user_id: str,
+        account_id: str,
+        operation: str,
+        allow_live_llm_for_gmail: bool = False,
+    ) -> None:
+        """Enforce the privacy gate across Strands, Cognee, Mem0, and Titan embeddings."""
+        from app.db.orm import ConnectedAccountORM
+
+        with self._db.session() as db:
+            acct = db.get(ConnectedAccountORM, account_id)
+            if acct is None or acct.user_id != user_id:
+                raise ScopeIsolationError("Account not found in user scope")
+            if acct.provider != "gmail":
+                return
+            row = db.get(WorkspaceLeaseORM, user_id)
+            consented = bool(row and row.bedrock_gmail_authorized)
+            if not (allow_live_llm_for_gmail or consented):
+                raise ScopeIsolationError(
+                    f"External AI processing ({operation}) for real Gmail accounts is disabled "
+                    "until explicit user authorization is granted."
+                )
+
     def set_bedrock_gmail_authorized(self, *, user_id: str, authorized: bool) -> bool:
         with self._db.session() as db:
             row = self._get_or_create_row(db, user_id)

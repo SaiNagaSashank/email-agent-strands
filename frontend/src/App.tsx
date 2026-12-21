@@ -569,13 +569,16 @@ export function App() {
                 disabled={!activeAccount}
                 onChange={(e) => void handleSwitchProvider(e.target.value)}
               >
-                {providers
-                  .filter((p) => p.is_mock)
-                  .map((p) => (
+                {providers.map((p) => {
+                  const st = providersStatus?.memory[p.provider_name];
+                  const modeLabel = st ? st.mode : p.is_mock ? "mock" : "unavailable";
+                  return (
                     <option key={p.provider_name} value={p.provider_name}>
-                      {p.provider_name} {p.supports_graph_store ? "(vector+graph mock)" : "(vector mock)"}
+                      {p.provider_name} ({modeLabel}
+                      {p.supports_graph_store ? ", vector+graph" : ", vector"})
                     </option>
-                  ))}
+                  );
+                })}
               </select>
               <div style={{ fontSize: 11, color: "#64748b", marginTop: 6 }}>
                 Selected: <strong>{activeAccount?.active_memory_provider || "-"}</strong> · Synced

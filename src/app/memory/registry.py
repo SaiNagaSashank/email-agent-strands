@@ -27,6 +27,15 @@ class MemoryProviderRegistry:
             raise DuplicateProviderError(f"Memory provider already registered: {name}")
         self._providers[name] = provider
 
+    def replace(self, provider: MemoryProvider) -> None:
+        """Register or replace an existing provider (e.g. upgrading a stub to live)."""
+        if not isinstance(provider, MemoryProvider):
+            raise TypeError("provider must implement MemoryProvider")
+        name = provider.provider_name.strip()
+        if not name or name != provider.provider_name:
+            raise ValueError("provider_name must be non-empty without surrounding whitespace")
+        self._providers[name] = provider
+
     def get(self, name: str) -> MemoryProvider:
         try:
             return self._providers[name]
