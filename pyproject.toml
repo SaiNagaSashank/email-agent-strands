@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "strands-enterprise-agent"
+version = "0.1.0"
+description = "Enterprise AI agent foundation built for Strands Agents with switchable Cognee/Mem0 memory providers and SeaweedFS object storage."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "pydantic>=2.7.0",
+    "pydantic-settings>=2.3.0",
+    "python-dotenv>=1.0.0",
+    "SQLAlchemy>=2.0.25",
+    "alembic>=1.13.0",
+    "structlog>=24.1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+    "httpx>=0.27.0",
+]
+# Future step integrations (do not install blindly without resolving Python 3.11 vs 3.14 constraints):
+strands = ["strands-agents==1.70.0", "boto3>=1.34.0"]
+cognee = ["cognee[neo4j]==1.6.14", "qdrant-client>=1.12.0", "neo4j>=5.20.0"]
+mem0 = ["mem0ai==2.2.1", "qdrant-client>=1.12.0"]
+postgres = ["psycopg[binary]>=3.1.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+addopts = "-ra"

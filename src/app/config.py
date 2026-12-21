@@ -1,0 +1,199 @@
+"""Centralized application configuration with validation and secret masking."""
+
+from __future__ import annotations
+
+from enum import StrEnum
+from functools import lru_cache
+from typing import Literal, Self
+
+from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.errors import ConfigurationError
+
+SUPPORTED_DB_SCHEMES = (
+    "sqlite:///",
+    "sqlite://",
+    "postgresql://",
+    "postgresql+psycopg://",
+    "postgresql+asyncpg://",
+)
+
+
+class AppEnvironment(StrEnum):
+    DEVELOPMENT = "development"
+    TEST = "test"
+    STAGING = "staging"
+    PRODUCTION = "production"
+
+
+class Settings(BaseSettings):
+    """Validated runtime settings loaded from environment variables and `.env`.
+
+    Secrets are wrapped in ``SecretStr`` so they are automatically masked in
+    ``repr()`` and safe when serialized unless explicitly unwrapped by an adapter.
+    """
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+        populate_by_name=True,
+    )
+
+    # Application
+    app_name: str = Field(default="strands-enterprise-agent", min_length=1)
+    app_env: AppEnvironment = Field(default=AppEnvironment.DEVELOPMENT)
+    app_version: str = Field(default="0.1.0", min_length=1)
+    app_debug: bool = Field(default=False)
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = Field(default="INFO")
+    log_format: Literal["json", "console"] = Field(default="json")
+
+    # API server
+    api_host: str = Field(default="127.0.0.1", min_length=1)
+    api_port: int = Field(default=8000, ge=1, le=65535)
+
+    # Relational metadata storage (SQLite local default, PostgreSQL migration target)
+    database_url: str = Field(default="sqlite:///./data/app.sqlite3", min_length=1)
+
+    # Memory provider selection (Step 1 defaults to mock providers)
+    default_memory_provider: str = Field(default="mock_cognee", min_length=1)
+    enable_live_memory_providers: bool = Field(default=False)
+
+    # AWS Bedrock — LLM (Nemotron Super 3 120B; kept independent from embeddings)
+    require_bedrock_credentials: bool = Field(default=False)
+    aws_default_region: str = Field(default="us-east-1", min_length=1)
+    aws_bearer_token_bedrock: SecretStr | None = Field(default=None)
+    bedrock_llm_model_id: str = Field(default="nvidia.nemotron-super-3-120b", min_length=1)
+
+    # AWS Bedrock — Embeddings (Amazon Titan Text Embeddings V2, 1024 dimensions)
+    bedrock_embedding_region: str = Field(default="ap-south-1", min_length=1)
+    bedrock_embedding_api_key: SecretStr | None = Field(default=None)
+    bedrock_embedding_model_id: str = Field(
+        default="amazon.titan-embed-text-v2:0",
+        min_length=1,
+    )
+    embedding_dimensions: int = Field(default=1024, gt=0, le=8192)
+
+    # Optional vector/graph backends (where supported by memory provider)
+    qdrant_url: str = Field(default="http://127.0.0.1:16333", min_length=1)
+    qdrant_api_key: SecretStr | None = Field(default=None)
+    neo4j_uri: str = Field(default="bolt://127.0.0.1:7687", min_length=1)
+    neo4j_username: str = Field(default="neo4j", min_length=1)
+    neo4j_password: SecretStr | None = Field(default=None)
+
+    # Object storage (SeaweedFS S3-compatible; Step 1 uses mock)
+    object_storage_provider: Literal["mock", "seaweedfs"] = Field(default="mock")
+    seaweedfs_s3_endpoint: str = Field(default="http://127.0.0.1:18333", min_length=1)
+    seaweedfs_s3_bucket: str = Field(default="strands-agent-artifacts", min_length=1)
+    seaweedfs_access_key: SecretStr | None = Field(default=None)
+    seaweedfs_secret_key: SecretStr | None = Field(default=None)
+    seaweedfs_region: str = Field(default="us-east-1", min_length=1)
+
+    @field_validator("database_url")
+    @classmethod
+    def validate_database_url(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned.startswith(SUPPORTED_DB_SCHEMES):
+            raise ValueError(
+                "DATABASE_URL must use a supported SQLite or PostgreSQL scheme"
+            )
+        return cleaned
+
+    @field_validator("aws_default_region", "bedrock_embedding_region", "seaweedfs_region")
+    @classmethod
+    def validate_region_nonblank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or any(ch.isspace() for ch in cleaned):
+            raise ValueError("AWS region must be a non-empty identifier without whitespace")
+        return cleaned
+
+    @field_validator("default_memory_provider")
+    @classmethod
+    def validate_provider_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("DEFAULT_MEMORY_PROVIDER must not be blank")
+        return cleaned
+
+    @model_validator(mode="after")
+    def validate_cross_field_requirements(self) -> Self:
+        # Enforce mandatory credential presence in strict/live modes.
+        if self.require_bedrock_credentials or self.app_env == AppEnvironment.PRODUCTION:
+            missing: list[str] = []
+            if not _has_secret(self.aws_bearer_token_bedrock):
+                missing.append("AWS_BEARER_TOKEN_BEDROCK")
+            if not _has_secret(self.bedrock_embedding_api_key):
+                missing.append("BEDROCK_EMBEDDING_API_KEY")
+            if missing:
+                raise ValueError(
+                    f"Missing mandatory environment variable(s): {', '.join(missing)}"
+                )
+
+        if self.object_storage_provider == "seaweedfs":
+            missing_s3: list[str] = []
+            if not _has_secret(self.seaweedfs_access_key):
+                missing_s3.append("SEAWEEDFS_ACCESS_KEY")
+            if not _has_secret(self.seaweedfs_secret_key):
+                missing_s3.append("SEAWEEDFS_SECRET_KEY")
+            if missing_s3:
+                raise ValueError(
+                    "Missing mandatory SeaweedFS environment variable(s): "
+                    f"{', '.join(missing_s3)}"
+                )
+
+        if (
+            self.bedrock_embedding_model_id == "amazon.titan-embed-text-v2:0"
+            and self.embedding_dimensions not in (256, 512, 1024)
+        ):
+            raise ValueError(
+                "EMBEDDING_DIMENSIONS for amazon.titan-embed-text-v2:0 must be 256, 512, or 1024"
+            )
+
+        return self
+
+    def safe_summary(self) -> dict[str, object]:
+        """Return non-secret configuration summary suitable for diagnostics/health."""
+        return {
+            "app_name": self.app_name,
+            "app_env": self.app_env.value,
+            "app_version": self.app_version,
+            "database_dialect": "sqlite" if self.database_url.startswith("sqlite") else "postgresql",
+            "default_memory_provider": self.default_memory_provider,
+            "enable_live_memory_providers": self.enable_live_memory_providers,
+            "object_storage_provider": self.object_storage_provider,
+            "bedrock_llm_region": self.aws_default_region,
+            "bedrock_llm_model_id": self.bedrock_llm_model_id,
+            "bedrock_llm_token_configured": _has_secret(self.aws_bearer_token_bedrock),
+            "bedrock_embedding_region": self.bedrock_embedding_region,
+            "bedrock_embedding_model_id": self.bedrock_embedding_model_id,
+            "bedrock_embedding_key_configured": _has_secret(self.bedrock_embedding_api_key),
+            "embedding_dimensions": self.embedding_dimensions,
+        }
+
+
+def _has_secret(secret: SecretStr | None) -> bool:
+    return secret is not None and bool(secret.get_secret_value().strip())
+
+
+def load_settings(**overrides: object) -> Settings:
+    """Load and validate settings, raising ``ConfigurationError`` with safe details."""
+    try:
+        return Settings(**overrides)
+    except Exception as exc:
+        # Summarize Pydantic error locations/messages without echoing raw secret inputs.
+        errors = getattr(exc, "errors", None)
+        if callable(errors):
+            details = "; ".join(
+                f"{'.'.join(str(part) for part in err.get('loc', ())) or 'config'}: {err.get('msg')}"
+                for err in errors()
+            )
+            raise ConfigurationError(f"Invalid application configuration: {details}") from None
+        raise ConfigurationError("Invalid application configuration") from None
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached process-wide settings."""
+    return load_settings()

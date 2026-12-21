@@ -1,0 +1,111 @@
+"""Local test identity and account isolation endpoints (Step 1)."""
+
+from __future__ import annotations
+
+from dataclasses import asdict
+
+from fastapi import APIRouter, Depends, status
+
+from app.api.deps import AppContainer, get_container, require_user_id
+from app.api.schemas import (
+    ConnectAccountRequest,
+    CreateUserRequest,
+    ReconnectAccountRequest,
+)
+
+router = APIRouter(prefix="/api/v1", tags=["accounts"])
+
+
+@router.post("/users", status_code=status.HTTP_201_CREATED)
+async def create_user(
+    payload: CreateUserRequest,
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    user = container.accounts.create_user(
+        display_name=payload.display_name,
+        email=payload.email,
+        external_subject=payload.external_subject,
+    )
+    return user.model_dump(mode="json")
+
+
+@router.post("/accounts", status_code=status.HTTP_201_CREATED)
+async def connect_account(
+    payload: ConnectAccountRequest,
+    user_id: str = Depends(require_user_id),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    account = container.accounts.connect_account(
+        user_id=user_id,
+        display_label=payload.display_label,
+        provider=payload.provider,
+        external_account_id=payload.external_account_id,
+        email=payload.email,
+        retention_policy=payload.retention_policy,
+        memory_provider=payload.memory_provider,
+        set_active=payload.set_active,
+    )
+    return account.model_dump(mode="json")
+
+
+@router.get("/accounts")
+async def list_accounts(
+    user_id: str = Depends(require_user_id),
+    container: AppContainer = Depends(get_container),
+) -> list[dict[str, object]]:
+    return [
+        acct.model_dump(mode="json")
+        for acct in container.accounts.list_accounts(user_id=user_id)
+    ]
+
+
+@router.post("/accounts/{account_id}/switch")
+async def switch_account(
+    account_id: str,
+    user_id: str = Depends(require_user_id),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    ctx = container.accounts.switch_account(user_id=user_id, account_id=account_id)
+    return asdict(ctx)
+
+
+@router.post("/accounts/{account_id}/disconnect")
+async def disconnect_account(
+    account_id: str,
+    user_id: str = Depends(require_user_id),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    account = container.accounts.disconnect_account(user_id=user_id, account_id=account_id)
+    return account.model_dump(mode="json")
+
+
+@router.post("/accounts/{account_id}/reconnect")
+async def reconnect_account(
+    account_id: str,
+    payload: ReconnectAccountRequest,
+    user_id: str = Depends(require_user_id),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    account, summary = await container.accounts.reconnect_account(
+        user_id=user_id,
+        account_id=account_id,
+        retention_action=payload.retention_action,
+        confirm_clear=payload.confirm_clear,
+    )
+    return {
+        "account": account.model_dump(mode="json"),
+        "clear_summary": asdict(summary) if summary is not None else None,
+    }
+
+
+@router.delete("/accounts/{account_id}/data")
+async def clear_account_data(
+    account_id: str,
+    user_id: str = Depends(require_user_id),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    summary = await container.accounts.clear_account_data(
+        user_id=user_id,
+        account_id=account_id,
+    )
+    return asdict(summary)

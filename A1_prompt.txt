@@ -1,0 +1,105 @@
+Continue from the completed Step 1A implementation of the intelligent email assistant.
+
+Codex is independently working on live Strands, Cognee, Mem0 and SeaweedFS validation.
+
+Your responsibilities are application stabilization and real email connectivity.
+
+## 1. Establish version control
+
+The project directory F:\mark\strands currently has no Git metadata.
+
+- Verify the repository location.
+- Initialize a local Git repository if no existing repository is intended.
+- Inspect and update .gitignore before staging anything.
+- Exclude .env, credentials, virtual environments, database files, private email data, node_modules, generated artifacts and sensitive logs.
+- Review the files to be committed before creating a baseline commit.
+- Do not push to any remote repository.
+- Preserve completed work from both agents.
+- Establish separate worktrees for subsequent parallel development.
+
+Complete this shared checkpoint first and communicate the baseline commit to Codex.
+
+## 2. Stabilize the Python environment
+
+- Use a dedicated Python 3.11 virtual environment.
+- Install the application dependencies and test dependencies.
+- Include the required pytest-asyncio configuration where appropriate.
+- Reconcile the differences between previously reported test results.
+- Record the exact environment, installed versions, collected test count and execution results.
+
+Do not modify Codex's isolated integration environment.
+
+## 3. Implement real Gmail connectivity
+
+Replace the Gmail OAuth stub with a functional read-only Gmail connector.
+
+Implement:
+
+- OAuth authorization initiation.
+- OAuth callback handling.
+- State validation and secure token handling.
+- Access token refresh.
+- Account identity verification.
+- Email listing and pagination.
+- Email search.
+- Email thread retrieval.
+- Attachment retrieval.
+- Incremental synchronization and checkpoints.
+- Graceful handling of expired or revoked authorization.
+
+Use minimum necessary read-only permissions.
+
+If Google OAuth credentials are unavailable, implement and test the connector using mocked HTTP responses and document the manual setup process. Do not invent credentials or report live connectivity as successful.
+
+## 4. Account security
+
+Verify that:
+
+- User identities are authenticated rather than trusted solely from client-provided headers.
+- Every connected email account is associated with its actual authorized identity.
+- Account ownership is enforced by the backend.
+- Switching accounts cannot expose another account's emails, conversations or cached objects.
+- OAuth tokens are stored securely and never exposed through API responses or logs.
+- Reconnecting with retain or clear options works safely.
+
+Keep original Gmail messages unchanged.
+
+## 5. Frontend improvements
+
+Replace mock-only account connection flows with support for a real Gmail connection while preserving the mock mode.
+
+Provide:
+
+- Connect Gmail button.
+- Authorization status.
+- Email synchronization progress.
+- Connection errors.
+- Account selection.
+- Retain or clear confirmation dialog.
+- Clear distinction between real and simulated data.
+
+## 6. Integration readiness
+
+Review and finalize the contracts for integrating Codex's:
+
+- Strands agent service.
+- Cognee and Mem0 adapters.
+- SeaweedFS object storage adapter.
+
+Coordinate interface changes through documentation rather than implementing competing adapters.
+
+## Acceptance criteria
+
+- Version control is established.
+- Python 3.11 application environment is reproducible.
+- All existing application tests pass, or failures are accurately documented.
+- Frontend builds successfully.
+- Gmail connector functionality is implemented.
+- OAuth and email connector tests pass.
+- Account isolation and authorization tests pass.
+- Live Gmail connectivity is reported separately from mocked tests.
+
+Return the implementation summary, test results, changed files, blockers and integration contract changes.
+
+Do not proceed with production AI-provider integration until Codex's validation is reviewed.
+

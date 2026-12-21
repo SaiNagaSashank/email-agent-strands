@@ -1,0 +1,101 @@
+export interface User {
+  user_id: string;
+  display_name: string;
+  email: string | null;
+}
+
+export interface ConnectedAccount {
+  account_id: string;
+  user_id: string;
+  provider: string;
+  display_label: string;
+  email: string | null;
+  status: "active" | "disconnected" | "clearing";
+  retention_policy: string;
+  active_memory_provider: string;
+  last_connected_at: string;
+  disconnected_at: string | null;
+}
+
+export interface EmailThread {
+  thread_id: string;
+  account_id: string;
+  provider: string;
+  subject: string;
+  snippet: string;
+  participants: string[];
+  message_count: number;
+  last_message_at: string;
+}
+
+export interface EmailAttachment {
+  attachment_id: string;
+  email_id: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+}
+
+export interface EmailMessage {
+  email_id: string;
+  thread_id: string;
+  sender: string;
+  recipients: string[];
+  subject: string;
+  body_text: string;
+  snippet: string;
+  is_unread: boolean;
+  has_attachments: boolean;
+  sent_at: string;
+  attachments?: EmailAttachment[];
+}
+
+export interface EmailSyncCheckpoint {
+  checkpoint_id: string;
+  provider: string;
+  cursor: string | null;
+  status: string;
+  emails_synced: number;
+  last_synced_at: string | null;
+}
+
+export interface BackgroundJob {
+  job_id: string;
+  account_id: string;
+  job_type: string;
+  status: string;
+  progress: number;
+  created_at: string;
+}
+
+export interface AgentSession {
+  session_id: string;
+  account_id: string;
+  title: string;
+  active_memory_provider: string;
+  created_at: string;
+}
+
+export interface SessionMessage {
+  message_id: string;
+  role: "user" | "assistant" | "system" | "tool";
+  content: string;
+  memory_provider: string | null;
+  created_at: string;
+}
+
+export interface ProviderCapability {
+  provider_name: string;
+  is_mock: boolean;
+  supports_vector_store: boolean;
+  supports_graph_store: boolean;
+  notes: string;
+}
+
+export interface SyncStatusItem {
+  sync_id: string;
+  source_provider: string;
+  target_provider: string;
+  status: string;
+  updated_at: string;
+}

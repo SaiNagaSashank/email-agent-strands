@@ -1,0 +1,222 @@
+Continue from Step 1B of the intelligent email assistant project.
+
+Antigravity is independently implementing real Gmail connectivity, application stabilization and account management.
+
+Your responsibility is to establish native infrastructure and verify real Strands, Cognee, Mem0 and SeaweedFS integrations.
+
+## 1. Mandatory deployment constraint
+
+DO NOT use Docker, Docker Compose, Podman, containers, Kubernetes or WSL-based container infrastructure.
+
+The entire local infrastructure must run natively on Windows, except remote services such as AWS Bedrock.
+
+Do not start Docker Desktop as a solution to any infrastructure blocker.
+
+## 2. Environment setup
+
+- Use a dedicated Python 3.11 virtual environment.
+- Inspect installed dependencies and previously working POC configurations.
+- Verify dependency compatibility.
+- Install missing compatible dependencies.
+- Run pip check.
+- Configure pytest-asyncio if required.
+- Do not modify the global Python environment.
+- Do not modify Antigravity's application environment.
+
+Use a separate Git worktree once Antigravity establishes the shared repository baseline.
+
+## 3. Native Qdrant setup
+
+Evaluate:
+
+- Native Qdrant server executable for Windows.
+- Qdrant client's persistent local mode.
+
+Prefer a native server if both Cognee and Mem0 require server-based access or concurrent processes.
+
+Persistent local mode may be used only after verifying provider compatibility and concurrency limitations.
+
+Requirements:
+
+- Persistent vector storage.
+- Titan embedding compatibility with 1024 dimensions.
+- Health checks.
+- Account and provider isolation.
+- Separate collections or supported namespace mechanisms.
+- Persistence across restarts.
+
+Do not silently substitute another vector database if compatibility fails.
+
+## 4. Native Neo4j setup
+
+- Identify an appropriate Neo4j version.
+- Verify the required Java runtime against official compatibility documentation.
+- Inspect the currently installed Java versions.
+- Use a compatible dedicated Java runtime without unnecessarily replacing the system Java installation.
+- Configure a native Neo4j server.
+- Configure persistent graph storage.
+- Verify Bolt connectivity.
+- Validate Cognee compatibility.
+- Establish supported account and provider separation mechanisms.
+
+Do not assume that multiple named Neo4j databases are supported by the selected edition.
+
+## 5. Native SeaweedFS setup
+
+Use a native Windows-compatible SeaweedFS executable.
+
+Configure the required services for:
+
+- Master.
+- Volume storage.
+- Filer.
+- S3 gateway.
+
+A supported combined-process configuration is acceptable for local development.
+
+Verify:
+
+- S3-compatible endpoint.
+- Persistent storage directories.
+- Authentication configuration.
+- Bucket creation.
+- Object upload and retrieval.
+- Object listing.
+- Object deletion.
+- Content integrity.
+- Persistence across restarts.
+
+Use dedicated test buckets or prefixes.
+
+Never expose storage services publicly without proper authentication.
+
+## 6. Data preservation
+
+There may be existing data inside previously created Docker volumes from the earlier memory POC.
+
+Do not delete, overwrite, rebuild or claim to have migrated those volumes.
+
+If existing data cannot be accessed without Docker, document it as an unresolved migration requirement.
+
+Set up fresh native test namespaces separately. Do not treat newly ingested synthetic data as preservation of historical data.
+
+## 7. Infrastructure management
+
+Create native Windows PowerShell scripts for:
+
+- Installing or locating required native executables.
+- Starting local infrastructure.
+- Stopping local infrastructure.
+- Checking service status.
+- Running health checks.
+- Displaying configured endpoints.
+- Backing up persistent data using supported mechanisms.
+
+Scripts should be idempotent where possible.
+
+Use configurable ports and persistent paths. Detect port conflicts before starting services.
+
+Keep credentials out of committed scripts and source files.
+
+## 8. Verify Strands and AWS Bedrock
+
+Execute real Strands agent requests using the configured AWS Bedrock Nemotron model.
+
+Validate:
+
+- Model invocation.
+- Tool invocation.
+- Email search using synthetic email tools.
+- Email summarization.
+- Agent response streaming where supported.
+- Error handling.
+- Token usage and execution latency where available.
+
+Verify Titan Text Embeddings V2 with 1024-dimensional embeddings.
+
+## 9. Verify Cognee
+
+Using native infrastructure and dedicated synthetic namespaces:
+
+- Perform real email-derived knowledge ingestion.
+- Verify embedding generation.
+- Validate semantic retrieval.
+- Inspect extracted entities and graph relationships.
+- Validate account-scoped retrieval.
+- Verify supported memory deletion.
+- Verify persistence across restarts.
+
+Investigate the previously reported Cognee-Qdrant adapter compatibility issue.
+
+Do not silently downgrade dependencies or substitute databases. Document any necessary architectural change and its tradeoffs.
+
+## 10. Verify Mem0
+
+Using native infrastructure:
+
+- Initialize Mem0 with the supported Bedrock configuration.
+- Add synthetic email-derived memories.
+- Retrieve relevant memories.
+- Update memories where supported.
+- Delete test memories.
+- Verify account isolation.
+- Verify persistence across restarts.
+
+## 11. Verify memory provider switching
+
+Demonstrate with actual providers:
+
+- Select Cognee and ingest test memory.
+- Switch to Mem0 and ingest different test memory.
+- Switch back to Cognee and retrieve its original memory.
+- Verify independent provider states.
+- Verify no automatic data migration or merging.
+- Repeat using a second synthetic email account and verify isolation.
+
+Measure switching, ingestion and retrieval latency separately.
+
+## 12. Prepare end-to-end integration
+
+Review the application contracts developed by Antigravity.
+
+Prepare the verified integration components for future connection to:
+
+- FastAPI backend.
+- Email connector.
+- Account management.
+- Agent sessions.
+- Memory provider selection.
+- Artifact storage.
+- Background synchronization.
+
+Do not modify Antigravity's production application modules during this phase.
+
+## 13. Final deliverables
+
+Provide:
+
+1. Native Windows infrastructure architecture.
+2. Installed service versions.
+3. Persistent storage directory configuration.
+4. PowerShell startup and shutdown scripts.
+5. Health-check scripts.
+6. Dependency compatibility matrix.
+7. Working Strands integration.
+8. Verified Cognee integration.
+9. Verified Mem0 integration.
+10. Verified SeaweedFS integration.
+11. Provider switching and account isolation tests.
+12. Persistence verification results.
+13. Actual test execution results and measured latencies.
+14. Remaining blockers and recommended next steps.
+
+Classify every integration as:
+
+- LIVE VERIFIED.
+- MOCK VERIFIED.
+- BLOCKED.
+- FAILED.
+
+Never fabricate successful integrations.
+
+The final result must run without Docker. Stop for review before merging into the main email application.
