@@ -1,0 +1,6 @@
+{
+  "qdrant": { "http": 16333, "grpc": 16334, "storage": "data/native/qdrant" },
+  "neo4j": { "bolt": 17687, "http": 17474, "edition": "community", "home": ".tools/native/neo4j" },
+  "seaweedfs": { "master": 19333, "volume": 18080, "filer": 18888, "s3": 18333, "data": "data/native/seaweedfs", "bucket": "email-agent-native-test" },
+  "test_namespace": "email-agent-native-test-20261221"
+}

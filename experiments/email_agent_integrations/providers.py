@@ -73,13 +73,19 @@ class Mem0Adapter:
 
     async def add(self, scope: MemoryScope, content: str, metadata: dict[str, Any]) -> str:
         _check_scope(scope, self.provider_name)
+        source_id = str(metadata.get("source_id") or hashlib.sha256(content.encode()).hexdigest())
+        existing = await self.list(scope, limit=10000)
+        duplicate = next((row for row in existing
+                          if (row.get("metadata") or {}).get("source_id") == source_id), None)
+        if duplicate is not None:
+            return str(duplicate["id"])
         result = await _sync_call(
             self._memory.add,
             [{"role": "user", "content": content}],
             user_id=scope.user_id,
             agent_id="email-assistant",
             run_id=scope.session_id,
-            metadata={**metadata, **_scope_metadata(scope)},
+            metadata={**metadata, "source_id": source_id, **_scope_metadata(scope)},
         )
         rows = result.get("results", []) if isinstance(result, dict) else []
         if not rows or not rows[0].get("id"):
@@ -135,6 +141,10 @@ class Mem0Adapter:
             if memory_id and await self.delete(scope, memory_id):
                 deleted += 1
         return deleted
+
+    async def clear_account(self, user_id: str, account_id: str) -> int:
+        """Workspace reset hook; deletion remains scoped to exact user/account metadata."""
+        return await self.delete_account(user_id, account_id)
 
     async def _get_scoped(self, scope: MemoryScope, memory_id: str) -> dict[str, Any] | None:
         _check_scope(scope, self.provider_name)
@@ -255,13 +265,25 @@ class CogneeAdapter:
 
     async def delete_account(self, user_id: str, account_id: str) -> int:
         scope = MemoryScope.create(user_id=user_id, account_id=account_id, provider_name=self.provider_name)
-        dataset = await self._dataset(scope)
-        rows = await _async_call(self._sdk.datasets.list_data, dataset.id)
-        deleted = 0
-        for row in rows:
-            receipt = await _async_call(self._sdk.datasets.delete_data, dataset_id=dataset.id, data_id=row.id)
-            deleted += int(isinstance(receipt, dict) and receipt.get("status") == "success")
-        return deleted
+        return await self.clear_account(user_id, account_id)
+
+    async def clear_account(self, user_id: str, account_id: str) -> int:
+        """Delete the account's whole Cognee dataset and its derived graph/vector memory."""
+        scope = MemoryScope.create(user_id=user_id, account_id=account_id, provider_name=self.provider_name)
+        dataset_name = self.dataset_name(scope)
+        rows = await _async_call(self._sdk.datasets.list_datasets)
+        dataset = next((row for row in rows if row.name == dataset_name), None)
+        if dataset is None:
+            return 0
+        data = await _async_call(self._sdk.datasets.list_data, dataset.id)
+        forget = getattr(self._sdk, "forget", None)
+        if forget is None:
+            raise RuntimeError("Installed Cognee does not expose dataset forget; refusing partial reset")
+        await _async_call(forget, dataset=dataset_name, clean_history=True)
+        remaining = await _async_call(self._sdk.datasets.list_datasets)
+        if any(row.name == dataset_name for row in remaining):
+            raise RuntimeError("Cognee did not confirm account dataset deletion")
+        return len(data)
 
     async def _dataset(self, scope: MemoryScope) -> Any:
         wanted = self.dataset_name(scope)
