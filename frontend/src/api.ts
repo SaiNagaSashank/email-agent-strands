@@ -5,6 +5,7 @@ import type {
   EmailMessage,
   EmailSyncCheckpoint,
   EmailThread,
+  GmailAuthorizeResponse,
   ProviderCapability,
   SessionMessage,
   SyncStatusItem,
@@ -16,14 +17,14 @@ const API_BASE = "";
 async function request<T>(
   path: string,
   options: RequestInit = {},
-  scope?: { userId: string; accountId?: string },
+  scope?: { accessToken?: string; accountId?: string },
 ): Promise<T> {
   const headers = new Headers(options.headers || {});
   if (!headers.has("Content-Type") && options.body) {
     headers.set("Content-Type", "application/json");
   }
-  if (scope?.userId) {
-    headers.set("X-User-Id", scope.userId);
+  if (scope?.accessToken) {
+    headers.set("Authorization", `Bearer ${scope.accessToken}`);
   }
   if (scope?.accountId) {
     headers.set("X-Account-Id", scope.accountId);
@@ -43,31 +44,31 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ display_name: displayName, email }),
     }),
-  listAccounts: (userId: string) =>
-    request<ConnectedAccount[]>("/api/v1/accounts", {}, { userId }),
+  listAccounts: (accessToken: string) =>
+    request<ConnectedAccount[]>("/api/v1/accounts", {}, { accessToken }),
   connectAccount: (
-    userId: string,
+    accessToken: string,
     payload: { display_label: string; email?: string; provider?: string; memory_provider?: string },
   ) =>
     request<ConnectedAccount>(
       "/api/v1/accounts",
       { method: "POST", body: JSON.stringify(payload) },
-      { userId },
+      { accessToken },
     ),
-  switchAccount: (userId: string, accountId: string) =>
+  switchAccount: (accessToken: string, accountId: string) =>
     request<{ user_id: string; account_id: string; active_memory_provider: string }>(
       `/api/v1/accounts/${accountId}/switch`,
       { method: "POST" },
-      { userId },
+      { accessToken },
     ),
-  disconnectAccount: (userId: string, accountId: string) =>
+  disconnectAccount: (accessToken: string, accountId: string) =>
     request<ConnectedAccount>(
       `/api/v1/accounts/${accountId}/disconnect`,
       { method: "POST" },
-      { userId },
+      { accessToken },
     ),
   reconnectAccount: (
-    userId: string,
+    accessToken: string,
     accountId: string,
     retentionAction: "retain" | "clear",
     confirmClear: boolean,
@@ -81,69 +82,96 @@ export const api = {
           confirm_clear: confirmClear,
         }),
       },
-      { userId },
+      { accessToken },
     ),
-  syncEmails: (userId: string, accountId: string) =>
+  listConnectors: () =>
+    request<{ connectors: Record<string, unknown>[]; gmail_oauth_configured: boolean }>(
+      "/api/v1/email/connectors",
+    ),
+  authorizeGmail: (accessToken: string, accountId?: string) =>
+    request<GmailAuthorizeResponse>(
+      "/api/v1/email/gmail/authorize",
+      { method: "POST", body: JSON.stringify({ account_id: accountId || null }) },
+      { accessToken },
+    ),
+  completeGmailCallback: (accessToken: string, code: string, state: string) =>
+    request<{ account: ConnectedAccount; verified_email: string; authorization_status: string }>(
+      "/api/v1/email/gmail/callback",
+      { method: "POST", body: JSON.stringify({ code, state }) },
+      { accessToken },
+    ),
+  getGmailStatus: (accessToken: string, accountId: string) =>
+    request<{ account_id: string; gmail_oauth_configured: boolean; authorization_status: string }>(
+      "/api/v1/email/gmail/status",
+      {},
+      { accessToken, accountId },
+    ),
+  syncEmails: (accessToken: string, accountId: string) =>
     request<{ job: BackgroundJob; checkpoint: EmailSyncCheckpoint | null }>(
       "/api/v1/email/sync",
       { method: "POST" },
-      { userId, accountId },
+      { accessToken, accountId },
     ),
-  getSyncStatus: (userId: string, accountId: string) =>
+  getSyncStatus: (accessToken: string, accountId: string) =>
     request<{ account_id: string; checkpoint: EmailSyncCheckpoint | null }>(
       "/api/v1/email/sync-status",
       {},
-      { userId, accountId },
+      { accessToken, accountId },
     ),
-  listThreads: (userId: string, accountId: string) =>
-    request<EmailThread[]>("/api/v1/email/threads", {}, { userId, accountId }),
-  getThreadDetail: (userId: string, accountId: string, threadId: string) =>
+  listThreads: (accessToken: string, accountId: string) =>
+    request<EmailThread[]>("/api/v1/email/threads", {}, { accessToken, accountId }),
+  getThreadDetail: (accessToken: string, accountId: string, threadId: string) =>
     request<{ thread: EmailThread; messages: EmailMessage[] }>(
       `/api/v1/email/threads/${threadId}`,
       {},
-      { userId, accountId },
+      { accessToken, accountId },
     ),
-  searchMessages: (userId: string, accountId: string, q: string) =>
+  searchMessages: (accessToken: string, accountId: string, q: string) =>
     request<EmailMessage[]>(
       `/api/v1/email/messages?q=${encodeURIComponent(q)}`,
       {},
-      { userId, accountId },
+      { accessToken, accountId },
     ),
-  getAttachmentPreview: (userId: string, accountId: string, attachmentId: string) =>
+  getAttachmentPreview: (accessToken: string, accountId: string, attachmentId: string) =>
     request<{ preview_text: string }>(
       `/api/v1/email/attachments/${attachmentId}`,
       {},
-      { userId, accountId },
+      { accessToken, accountId },
     ),
-  listJobs: (userId: string, accountId: string) =>
-    request<BackgroundJob[]>("/api/v1/jobs", {}, { userId, accountId }),
+  listJobs: (accessToken: string, accountId: string) =>
+    request<BackgroundJob[]>("/api/v1/jobs", {}, { accessToken, accountId }),
   listProviders: () => request<ProviderCapability[]>("/api/v1/memory/providers"),
-  switchProvider: (userId: string, accountId: string, providerName: string, sessionId?: string) =>
+  switchProvider: (
+    accessToken: string,
+    accountId: string,
+    providerName: string,
+    sessionId?: string,
+  ) =>
     request<Record<string, unknown>>(
       "/api/v1/memory/switch",
       {
         method: "POST",
         body: JSON.stringify({ provider_name: providerName, session_id: sessionId || null }),
       },
-      { userId, accountId },
+      { accessToken, accountId },
     ),
-  listMemorySyncStatus: (userId: string, accountId: string) =>
-    request<SyncStatusItem[]>("/api/v1/memory/sync-status", {}, { userId, accountId }),
-  listSessions: (userId: string, accountId: string) =>
-    request<AgentSession[]>("/api/v1/sessions", {}, { userId, accountId }),
-  createSession: (userId: string, accountId: string, title: string) =>
+  listMemorySyncStatus: (accessToken: string, accountId: string) =>
+    request<SyncStatusItem[]>("/api/v1/memory/sync-status", {}, { accessToken, accountId }),
+  listSessions: (accessToken: string, accountId: string) =>
+    request<AgentSession[]>("/api/v1/sessions", {}, { accessToken, accountId }),
+  createSession: (accessToken: string, accountId: string, title: string) =>
     request<AgentSession>(
       "/api/v1/sessions",
       { method: "POST", body: JSON.stringify({ title }) },
-      { userId, accountId },
+      { accessToken, accountId },
     ),
-  listSessionMessages: (userId: string, accountId: string, sessionId: string) =>
+  listSessionMessages: (accessToken: string, accountId: string, sessionId: string) =>
     request<SessionMessage[]>(
       `/api/v1/sessions/${sessionId}/messages`,
       {},
-      { userId, accountId },
+      { accessToken, accountId },
     ),
-  runTurn: (userId: string, accountId: string, sessionId: string, userInput: string) =>
+  runTurn: (accessToken: string, accountId: string, sessionId: string, userInput: string) =>
     request<{
       user_message: SessionMessage;
       assistant_message: SessionMessage;
@@ -152,6 +180,6 @@ export const api = {
     }>(
       `/api/v1/sessions/${sessionId}/turns`,
       { method: "POST", body: JSON.stringify({ user_input: userInput }) },
-      { userId, accountId },
+      { accessToken, accountId },
     ),
 };

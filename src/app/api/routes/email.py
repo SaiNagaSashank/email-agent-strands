@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query
 
-from app.api.deps import AppContainer, get_container, require_account_scope
+from app.api.deps import AppContainer, get_container, require_account_scope, require_user_id
+from app.api.schemas import GmailAuthorizeRequest, GmailCallbackRequest
 
 router = APIRouter(prefix="/api/v1/email", tags=["email"])
 
@@ -14,6 +15,103 @@ async def connector_capabilities(
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
     return container.email_connector.capabilities.model_dump(mode="json")
+
+
+@router.get("/connectors")
+async def list_connectors(
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    return {
+        "connectors": [
+            container.email_connector.capabilities.model_dump(mode="json"),
+            container.gmail_connector.capabilities.model_dump(mode="json"),
+        ],
+        "gmail_oauth_configured": container.gmail_connector.is_configured(),
+    }
+
+
+@router.post("/gmail/authorize")
+async def gmail_authorize(
+    payload: GmailAuthorizeRequest | None = None,
+    user_id: str = Depends(require_user_id),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    req = payload or GmailAuthorizeRequest()
+    if req.account_id is not None:
+        container.accounts.get_account(user_id=user_id, account_id=req.account_id)
+    return container.gmail_connector.initiate_authorization(
+        user_id=user_id,
+        account_id=req.account_id,
+        redirect_uri=req.redirect_uri,
+    )
+
+
+@router.post("/gmail/callback")
+async def gmail_callback(
+    payload: GmailCallbackRequest,
+    user_id: str = Depends(require_user_id),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    oauth_result = await container.gmail_connector.complete_oauth_callback(
+        user_id=user_id,
+        code=payload.code,
+        state=payload.state,
+    )
+    email_address = str(oauth_result["email_address"])
+    target_account_id = oauth_result.get("target_account_id")
+
+    if target_account_id:
+        account = container.accounts.get_account(
+            user_id=user_id, account_id=str(target_account_id)
+        )
+    else:
+        existing = [
+            a
+            for a in container.accounts.list_accounts(user_id=user_id)
+            if a.provider == "gmail" and a.external_account_id == email_address
+        ]
+        if existing:
+            account = existing[0]
+        else:
+            account = container.accounts.connect_account(
+                user_id=user_id,
+                display_label=payload.display_label or f"Gmail ({email_address})",
+                provider="gmail",
+                external_account_id=email_address,
+                email=email_address,
+            )
+
+    container.gmail_connector.save_account_tokens(
+        user_id=user_id,
+        account_id=account.account_id,
+        external_account_id=email_address,
+        access_token=str(oauth_result["access_token"]),
+        refresh_token=oauth_result.get("refresh_token"),
+        scope=str(oauth_result["scope"]),
+        expires_at=oauth_result.get("expires_at"),
+    )
+    return {
+        "account": account.model_dump(mode="json"),
+        "verified_email": email_address,
+        "authorization_status": container.gmail_connector.get_token_status(
+            user_id=user_id, account_id=account.account_id
+        ),
+    }
+
+
+@router.get("/gmail/status")
+async def gmail_auth_status(
+    scope: tuple[str, str] = Depends(require_account_scope),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    user_id, account_id = scope
+    return {
+        "account_id": account_id,
+        "gmail_oauth_configured": container.gmail_connector.is_configured(),
+        "authorization_status": container.gmail_connector.get_token_status(
+            user_id=user_id, account_id=account_id
+        ),
+    }
 
 
 @router.post("/sync")

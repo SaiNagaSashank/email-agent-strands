@@ -1,4 +1,4 @@
-"""End-to-end API tests verifying account, session, and provider isolation."""
+"""End-to-end API tests verifying authentication, account, session, and provider isolation."""
 
 from __future__ import annotations
 
@@ -9,20 +9,24 @@ def test_api_account_and_memory_provider_isolation(client: TestClient) -> None:
     user_resp = client.post("/api/v1/users", json={"display_name": "API User"})
     assert user_resp.status_code == 201
     user_id = user_resp.json()["user_id"]
+    token = user_resp.json()["access_token"]
+
+    # Unauthenticated or bare X-User-Id header without Bearer token must be rejected
+    assert client.get("/api/v1/accounts", headers={"X-User-Id": user_id}).status_code == 401
 
     acct_a = client.post(
         "/api/v1/accounts",
-        headers={"X-User-Id": user_id},
+        headers={"Authorization": f"Bearer {token}"},
         json={"display_label": "Account A", "memory_provider": "mock_cognee"},
     ).json()
     acct_b = client.post(
         "/api/v1/accounts",
-        headers={"X-User-Id": user_id},
+        headers={"Authorization": f"Bearer {token}"},
         json={"display_label": "Account B", "memory_provider": "mock_cognee"},
     ).json()
 
-    headers_a = {"X-User-Id": user_id, "X-Account-Id": acct_a["account_id"]}
-    headers_b = {"X-User-Id": user_id, "X-Account-Id": acct_b["account_id"]}
+    headers_a = {"Authorization": f"Bearer {token}", "X-Account-Id": acct_a["account_id"]}
+    headers_b = {"Authorization": f"Bearer {token}", "X-Account-Id": acct_b["account_id"]}
 
     # Add session & memory to Account A
     sess_a = client.post("/api/v1/sessions", headers=headers_a, json={"title": "A1"})

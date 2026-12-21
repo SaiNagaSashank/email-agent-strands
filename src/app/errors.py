@@ -15,6 +15,10 @@ class ConfigurationError(AppError):
     """Raised when required configuration is missing or invalid."""
 
 
+class AuthenticationError(AppError):
+    """Raised when user or OAuth authentication fails or is expired/revoked."""
+
+
 class NotFoundError(AppError):
     """Raised when a scoped resource does not exist."""
 

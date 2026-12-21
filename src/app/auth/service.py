@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from sqlalchemy import delete
+
 from app.db.base import DatabaseManager
+from app.db.orm import OAuthStateORM, OAuthTokenORM
 from app.db.repositories import (
     AccountRepository,
     ArtifactMetadataRepository,
@@ -290,6 +293,18 @@ class AccountService:
             )
             jobs_deleted = self._jobs.delete_all_for_account(
                 db, user_id=user_id, account_id=account_id
+            )
+            db.execute(
+                delete(OAuthTokenORM).where(
+                    OAuthTokenORM.user_id == user_id,
+                    OAuthTokenORM.account_id == account_id,
+                )
+            )
+            db.execute(
+                delete(OAuthStateORM).where(
+                    OAuthStateORM.user_id == user_id,
+                    OAuthStateORM.account_id == account_id,
+                )
             )
 
         summary = AccountClearSummary(

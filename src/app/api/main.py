@@ -17,6 +17,7 @@ from app.config import Settings, get_settings
 from app.errors import (
     AccountInactiveError,
     AppError,
+    AuthenticationError,
     ConflictError,
     DuplicateProviderError,
     NotFoundError,
@@ -95,6 +96,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
 def _register_exception_handlers(app: FastAPI) -> None:
     status_map: dict[type[AppError], int] = {
+        AuthenticationError: status.HTTP_401_UNAUTHORIZED,
         NotFoundError: status.HTTP_404_NOT_FOUND,
         UnknownProviderError: status.HTTP_404_NOT_FOUND,
         ConflictError: status.HTTP_409_CONFLICT,

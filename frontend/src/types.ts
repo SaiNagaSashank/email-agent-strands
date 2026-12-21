@@ -2,6 +2,15 @@ export interface User {
   user_id: string;
   display_name: string;
   email: string | null;
+  access_token?: string;
+}
+
+export interface GmailAuthorizeResponse {
+  provider: string;
+  authorization_url: string;
+  state: string;
+  scope: string;
+  expires_at: string;
 }
 
 export interface ConnectedAccount {

@@ -26,7 +26,20 @@ async def create_user(
         email=payload.email,
         external_subject=payload.external_subject,
     )
-    return user.model_dump(mode="json")
+    access_token = container.auth_sessions.issue_token(user.user_id)
+    return {
+        **user.model_dump(mode="json"),
+        "access_token": access_token,
+        "token_type": "bearer",
+    }
+
+
+@router.get("/auth/me")
+async def auth_me(
+    user_id: str = Depends(require_user_id),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    return container.accounts.get_user(user_id).model_dump(mode="json")
 
 
 @router.post("/accounts", status_code=status.HTTP_201_CREATED)

@@ -15,9 +15,14 @@ import type {
 
 export function App() {
   const [user, setUser] = useState<User | null>(null);
+  const [accessToken, setAccessToken] = useState<string>("");
   const [accounts, setAccounts] = useState<ConnectedAccount[]>([]);
   const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
   const [view, setView] = useState<"inbox" | "settings">("inbox");
+
+  const [gmailConfigured, setGmailConfigured] = useState(false);
+  const [gmailAuthStatus, setGmailAuthStatus] = useState<string>("unknown");
+  const [syncInProgress, setSyncInProgress] = useState(false);
 
   const [threads, setThreads] = useState<EmailThread[]>([]);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
@@ -46,8 +51,8 @@ export function App() {
 
   const activeAccount = accounts.find((a) => a.account_id === activeAccountId) || null;
 
-  const loadAccountScope = useCallback(async (userId: string, accountId: string) => {
-    // Partition/clear previous account state immediately before fetching new scope.
+  const loadAccountScope = useCallback(async (token: string, account: ConnectedAccount) => {
+    const accountId = account.account_id;
     setThreads([]);
     setSelectedThreadId(null);
     setThreadMessages([]);
@@ -60,11 +65,11 @@ export function App() {
     setMemorySync([]);
 
     const [thrList, syncRes, jobList, sessList, memSyncList] = await Promise.all([
-      api.listThreads(userId, accountId),
-      api.getSyncStatus(userId, accountId),
-      api.listJobs(userId, accountId),
-      api.listSessions(userId, accountId),
-      api.listMemorySyncStatus(userId, accountId),
+      api.listThreads(token, accountId),
+      api.getSyncStatus(token, accountId),
+      api.listJobs(token, accountId),
+      api.listSessions(token, accountId),
+      api.listMemorySyncStatus(token, accountId),
     ]);
     setThreads(thrList);
     setCheckpoint(syncRes.checkpoint);
@@ -72,14 +77,21 @@ export function App() {
     setSessions(sessList);
     setMemorySync(memSyncList);
 
+    if (account.provider === "gmail") {
+      const gStatus = await api.getGmailStatus(token, accountId);
+      setGmailAuthStatus(gStatus.authorization_status);
+    } else {
+      setGmailAuthStatus("simulated");
+    }
+
     if (thrList.length > 0) {
       setSelectedThreadId(thrList[0].thread_id);
-      const detail = await api.getThreadDetail(userId, accountId, thrList[0].thread_id);
+      const detail = await api.getThreadDetail(token, accountId, thrList[0].thread_id);
       setThreadMessages(detail.messages);
     }
     if (sessList.length > 0) {
       setActiveSessionId(sessList[0].session_id);
-      setChatMessages(await api.listSessionMessages(userId, accountId, sessList[0].session_id));
+      setChatMessages(await api.listSessionMessages(token, accountId, sessList[0].session_id));
     }
   }, []);
 
@@ -87,27 +99,47 @@ export function App() {
     let cancelled = false;
     async function bootstrap() {
       try {
-        const [provList, ready] = await Promise.all([api.listProviders(), api.healthReady()]);
+        const [provList, ready, connInfo] = await Promise.all([
+          api.listProviders(),
+          api.healthReady(),
+          api.listConnectors(),
+        ]);
         if (cancelled) return;
         setProviders(provList);
         setHealthInfo(ready);
+        setGmailConfigured(connInfo.gmail_oauth_configured);
 
         const createdUser = await api.createUser("Enterprise Demo User", "demo@enterprise.local");
-        const acctA = await api.connectAccount(createdUser.user_id, {
-          display_label: "Work Gmail (Mock)",
+        const token = createdUser.access_token || "";
+        const acctA = await api.connectAccount(token, {
+          display_label: "Work Gmail (Simulated)",
           email: "work@enterprise.example",
           provider: "mock_gmail",
           memory_provider: "mock_cognee",
         });
-        await api.syncEmails(createdUser.user_id, acctA.account_id);
-        await api.createSession(createdUser.user_id, acctA.account_id, "Inbox Assistant");
+        await api.syncEmails(token, acctA.account_id);
+        await api.createSession(token, acctA.account_id, "Inbox Assistant");
 
         if (cancelled) return;
         setUser(createdUser);
-        const allAccounts = await api.listAccounts(createdUser.user_id);
+        setAccessToken(token);
+        const allAccounts = await api.listAccounts(token);
         setAccounts(allAccounts);
         setActiveAccountId(acctA.account_id);
-        await loadAccountScope(createdUser.user_id, acctA.account_id);
+        await loadAccountScope(token, acctA);
+
+        // Handle OAuth callback params if returning from Google OAuth consent
+        const params = new URLSearchParams(window.location.search);
+        const oauthCode = params.get("code");
+        const oauthState = params.get("state");
+        if (oauthCode && oauthState && token) {
+          const cb = await api.completeGmailCallback(token, oauthCode, oauthState);
+          window.history.replaceState({}, "", window.location.pathname);
+          const refreshed = await api.listAccounts(token);
+          setAccounts(refreshed);
+          setActiveAccountId(cb.account.account_id);
+          await loadAccountScope(token, cb.account);
+        }
       } catch (err) {
         if (!cancelled) setErrorMsg(err instanceof Error ? err.message : "Bootstrap failed");
       }
@@ -119,117 +151,143 @@ export function App() {
   }, [loadAccountScope]);
 
   const handleSelectAccount = async (acct: ConnectedAccount) => {
-    if (!user || acct.status !== "active") return;
+    if (!accessToken || acct.status !== "active") return;
     setErrorMsg(null);
-    await api.switchAccount(user.user_id, acct.account_id);
+    await api.switchAccount(accessToken, acct.account_id);
     setActiveAccountId(acct.account_id);
-    await loadAccountScope(user.user_id, acct.account_id);
+    await loadAccountScope(accessToken, acct);
   };
 
-  const handleConnectAccount = async (e: React.FormEvent) => {
+  const handleConnectMockAccount = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user || !newLabel.trim()) return;
+    if (!accessToken || !newLabel.trim()) return;
     setErrorMsg(null);
-    const created = await api.connectAccount(user.user_id, {
+    const created = await api.connectAccount(accessToken, {
       display_label: newLabel.trim(),
       email: newEmail.trim() || undefined,
       provider: "mock_gmail",
       memory_provider: "mock_cognee",
     });
-    await api.syncEmails(user.user_id, created.account_id);
-    await api.createSession(user.user_id, created.account_id, "Inbox Assistant");
+    await api.syncEmails(accessToken, created.account_id);
+    await api.createSession(accessToken, created.account_id, "Inbox Assistant");
     setNewLabel("");
     setNewEmail("");
-    setAccounts(await api.listAccounts(user.user_id));
+    setAccounts(await api.listAccounts(accessToken));
     setActiveAccountId(created.account_id);
-    await loadAccountScope(user.user_id, created.account_id);
+    await loadAccountScope(accessToken, created);
+  };
+
+  const handleConnectGmail = async () => {
+    if (!accessToken) return;
+    setErrorMsg(null);
+    try {
+      const auth = await api.authorizeGmail(accessToken);
+      window.location.href = auth.authorization_url;
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Gmail OAuth initiation failed");
+    }
   };
 
   const handleSyncNow = async () => {
-    if (!user || !activeAccountId) return;
-    await api.syncEmails(user.user_id, activeAccountId);
-    await loadAccountScope(user.user_id, activeAccountId);
+    if (!accessToken || !activeAccount) return;
+    setErrorMsg(null);
+    setSyncInProgress(true);
+    try {
+      await api.syncEmails(accessToken, activeAccount.account_id);
+      await loadAccountScope(accessToken, activeAccount);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Email sync failed");
+    } finally {
+      setSyncInProgress(false);
+    }
   };
 
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user || !activeAccountId) return;
+    if (!accessToken || !activeAccountId) return;
     if (!searchQuery.trim()) {
-      setThreads(await api.listThreads(user.user_id, activeAccountId));
+      setThreads(await api.listThreads(accessToken, activeAccountId));
       return;
     }
-    const hits = await api.searchMessages(user.user_id, activeAccountId, searchQuery.trim());
+    const hits = await api.searchMessages(accessToken, activeAccountId, searchQuery.trim());
     setThreadMessages(hits);
     setSelectedThreadId(null);
   };
 
   const handleSelectThread = async (threadId: string) => {
-    if (!user || !activeAccountId) return;
+    if (!accessToken || !activeAccountId) return;
     setSelectedThreadId(threadId);
     setAttachmentPreview(null);
-    const detail = await api.getThreadDetail(user.user_id, activeAccountId, threadId);
+    const detail = await api.getThreadDetail(accessToken, activeAccountId, threadId);
     setThreadMessages(detail.messages);
   };
 
   const handleSwitchProvider = async (providerName: string) => {
-    if (!user || !activeAccountId) return;
+    if (!accessToken || !activeAccountId) return;
     setErrorMsg(null);
-    await api.switchProvider(user.user_id, activeAccountId, providerName, activeSessionId || undefined);
-    setAccounts(await api.listAccounts(user.user_id));
-    setMemorySync(await api.listMemorySyncStatus(user.user_id, activeAccountId));
+    await api.switchProvider(accessToken, activeAccountId, providerName, activeSessionId || undefined);
+    setAccounts(await api.listAccounts(accessToken));
+    setMemorySync(await api.listMemorySyncStatus(accessToken, activeAccountId));
   };
 
   const handleSendChat = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user || !activeAccountId || !activeSessionId || !chatInput.trim()) return;
+    if (!accessToken || !activeAccountId || !activeSessionId || !chatInput.trim()) return;
     const text = chatInput.trim();
     setChatInput("");
-    const res = await api.runTurn(user.user_id, activeAccountId, activeSessionId, text);
+    const res = await api.runTurn(accessToken, activeAccountId, activeSessionId, text);
     setChatMessages((prev) => [...prev, res.user_message, res.assistant_message]);
   };
 
   const handleDisconnect = async (acct: ConnectedAccount) => {
-    if (!user) return;
-    await api.disconnectAccount(user.user_id, acct.account_id);
-    const updated = await api.listAccounts(user.user_id);
+    if (!accessToken) return;
+    await api.disconnectAccount(accessToken, acct.account_id);
+    const updated = await api.listAccounts(accessToken);
     setAccounts(updated);
     if (activeAccountId === acct.account_id) {
-      const next = updated.find((a) => a.status === "active");
+      const next = updated.find((a) => a.status === "active") || null;
       setActiveAccountId(next ? next.account_id : null);
-      if (next) await loadAccountScope(user.user_id, next.account_id);
+      if (next) await loadAccountScope(accessToken, next);
     }
   };
 
   const handleConfirmReconnect = async () => {
-    if (!user || !reconnectTarget) return;
+    if (!accessToken || !reconnectTarget) return;
     setErrorMsg(null);
     try {
-      await api.reconnectAccount(
-        user.user_id,
+      const res = await api.reconnectAccount(
+        accessToken,
         reconnectTarget.account_id,
         reconnectAction,
         reconnectAction === "clear" ? confirmClear : false,
       );
       setReconnectTarget(null);
       setConfirmClear(false);
-      const updated = await api.listAccounts(user.user_id);
+      const updated = await api.listAccounts(accessToken);
       setAccounts(updated);
-      setActiveAccountId(reconnectTarget.account_id);
-      await loadAccountScope(user.user_id, reconnectTarget.account_id);
+      setActiveAccountId(res.account.account_id);
+      await loadAccountScope(accessToken, res.account);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Reconnect failed");
     }
   };
+
+  const latestJob = jobs[0] || null;
+  const isSimulatedAccount = activeAccount?.provider !== "gmail";
 
   return (
     <div className="app-shell">
       <header className="topbar">
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
           <strong>Enterprise AI Email Assistant</strong>
-          <span className="badge-sim">SIMULATED / MOCK MODE (STEP 1A)</span>
+          <span className="badge-sim">
+            {isSimulatedAccount ? "SIMULATED ACCOUNT DATA" : "LIVE GMAIL READ-ONLY"}
+          </span>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 13 }}>
-          <span>User: {user ? `${user.display_name} (${user.user_id.slice(0, 10)})` : "Loading..."}</span>
+          <span>
+            Authenticated: {user ? `${user.display_name} (${user.user_id.slice(0, 10)})` : "Loading..."}
+          </span>
           <button className="btn" onClick={() => setView(view === "inbox" ? "settings" : "inbox")}>
             {view === "inbox" ? "Settings & Health" : "Back to Inbox"}
           </button>
@@ -238,15 +296,16 @@ export function App() {
 
       {errorMsg && (
         <div style={{ background: "#fee2e2", color: "#991b1b", padding: "8px 16px", fontSize: 13 }}>
-          {errorMsg}
+          <strong>Connection / Action Error:</strong> {errorMsg}
         </div>
       )}
 
       {view === "settings" ? (
         <div style={{ padding: 24, overflowY: "auto", flex: 1 }}>
-          <h2>Settings, Provider Capabilities & Health</h2>
+          <h2>Settings, OAuth Status & System Health</h2>
           <p style={{ color: "#475569", fontSize: 13 }}>
-            Live Strands, Cognee, Mem0, SeaweedFS, and Gmail OAuth integrations are disabled in Step 1A.
+            Gmail OAuth configured: <strong>{String(gmailConfigured)}</strong> · Active account auth status:{" "}
+            <strong>{gmailAuthStatus}</strong>. Live Strands, Cognee, Mem0, and SeaweedFS are deferred to Step 2.
           </p>
           <pre style={{ background: "#0f172a", color: "#e2e8f0", padding: 16, borderRadius: 8, fontSize: 12 }}>
             {JSON.stringify({ activeAccount, providers, healthInfo }, null, 2)}
@@ -254,17 +313,32 @@ export function App() {
         </div>
       ) : (
         <div className="workspace">
-          {/* Column 1: Accounts, Memory Provider, Sync Status */}
+          {/* Column 1: Accounts, Gmail OAuth, Memory Provider, Sync Progress */}
           <aside className="panel panel-muted">
             <div className="section">
               <h3>Connected Accounts</h3>
+              <button
+                className="btn btn-primary"
+                style={{ width: "100%", marginBottom: 10 }}
+                onClick={() => void handleConnectGmail()}
+              >
+                Connect Gmail (Read-Only OAuth)
+              </button>
+              <div style={{ fontSize: 11, color: "#64748b", marginBottom: 10 }}>
+                Gmail OAuth status: {gmailConfigured ? "Configured" : "Not configured (Mock mode active)"}
+              </div>
               {accounts.map((acct) => (
                 <div
                   key={acct.account_id}
                   className={`account-card ${acct.account_id === activeAccountId ? "active" : ""}`}
                   onClick={() => void handleSelectAccount(acct)}
                 >
-                  <div style={{ fontWeight: 600, fontSize: 13 }}>{acct.display_label}</div>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <span style={{ fontWeight: 600, fontSize: 13 }}>{acct.display_label}</span>
+                    <span style={{ fontSize: 10, color: acct.provider === "gmail" ? "#15803d" : "#b45309" }}>
+                      {acct.provider === "gmail" ? "GMAIL" : "SIMULATED"}
+                    </span>
+                  </div>
                   <div style={{ fontSize: 11, color: "#64748b" }}>
                     {acct.email || acct.account_id} · {acct.status.toUpperCase()}
                   </div>
@@ -295,10 +369,10 @@ export function App() {
                   </div>
                 </div>
               ))}
-              <form onSubmit={handleConnectAccount} style={{ display: "grid", gap: 6, marginTop: 8 }}>
+              <form onSubmit={handleConnectMockAccount} style={{ display: "grid", gap: 6, marginTop: 8 }}>
                 <input
                   className="input"
-                  placeholder="New account label (e.g. Personal)"
+                  placeholder="Mock account label"
                   value={newLabel}
                   onChange={(e) => setNewLabel(e.target.value)}
                 />
@@ -308,7 +382,7 @@ export function App() {
                   value={newEmail}
                   onChange={(e) => setNewEmail(e.target.value)}
                 />
-                <button className="btn btn-primary" type="submit">
+                <button className="btn" type="submit">
                   + Connect Mock Account
                 </button>
               </form>
@@ -335,15 +409,22 @@ export function App() {
             </div>
 
             <div className="section">
-              <h3>Account Sync & Jobs</h3>
-              <button className="btn" onClick={() => void handleSyncNow()} disabled={!activeAccount}>
-                Sync Inbox Now
+              <h3>Authorization & Sync Progress</h3>
+              <div style={{ fontSize: 11, color: "#475569", marginBottom: 6 }}>
+                Auth state: <strong>{gmailAuthStatus}</strong>
+              </div>
+              <button
+                className="btn"
+                onClick={() => void handleSyncNow()}
+                disabled={!activeAccount || syncInProgress}
+              >
+                {syncInProgress ? "Syncing..." : "Sync Inbox Now"}
               </button>
               <div style={{ fontSize: 11, color: "#475569", marginTop: 8 }}>
                 Status: {checkpoint?.status || "not synced"} · Emails: {checkpoint?.emails_synced ?? 0}
               </div>
               <div style={{ fontSize: 11, color: "#64748b", marginTop: 4 }}>
-                Recent jobs: {jobs.length} ({jobs[0]?.status || "none"})
+                Job progress: {syncInProgress ? "50%" : latestJob ? `${latestJob.progress}% (${latestJob.status})` : "idle"}
               </div>
             </div>
           </aside>
@@ -412,9 +493,9 @@ export function App() {
                             key={att.attachment_id}
                             className="btn"
                             onClick={async () => {
-                              if (!user || !activeAccountId) return;
+                              if (!accessToken || !activeAccountId) return;
                               const res = await api.getAttachmentPreview(
-                                user.user_id,
+                                accessToken,
                                 activeAccountId,
                                 att.attachment_id,
                               );

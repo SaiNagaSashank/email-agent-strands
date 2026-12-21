@@ -43,6 +43,21 @@ class AgentTurnRequest(BaseModel):
     remember_input: bool = Field(default=True)
 
 
+class GmailAuthorizeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    account_id: str | None = Field(default=None, min_length=1)
+    redirect_uri: str | None = Field(default=None, min_length=1)
+
+
+class GmailCallbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(min_length=1)
+    state: str = Field(min_length=1)
+    display_label: str | None = Field(default=None, min_length=1, max_length=200)
+
+
 class CreateSessionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

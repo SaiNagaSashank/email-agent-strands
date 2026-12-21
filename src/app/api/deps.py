@@ -7,12 +7,15 @@ from dataclasses import dataclass
 from fastapi import Depends, Header, Request
 
 from app.agents.orchestrator import AgentOrchestrator
+from app.auth.security import AuthSessionService, TokenCipher
 from app.auth.service import AccountService
 from app.config import Settings
 from app.db.base import DatabaseManager
 from app.email.base import EmailConnector
+from app.email.gmail import GmailOAuthConnector
 from app.email.mock import MockEmailConnector
 from app.email.sync import EmailSyncService
+from app.errors import AuthenticationError
 from app.jobs.service import BackgroundJobService
 from app.memory.adapters.cognee import CogneeMemoryAdapter
 from app.memory.adapters.mem0 import Mem0MemoryAdapter
@@ -36,9 +39,12 @@ class AppContainer:
     memory_lifecycle: MemoryLifecycleService
     sync_service: ProviderSyncService
     storage: ObjectStorageProvider
+    auth_sessions: AuthSessionService
+    token_cipher: TokenCipher
     accounts: AccountService
     sessions: SessionService
     email_connector: EmailConnector
+    gmail_connector: GmailOAuthConnector
     email_sync: EmailSyncService
     jobs: BackgroundJobService
     orchestrator: AgentOrchestrator
@@ -87,9 +93,30 @@ def build_container(settings: Settings) -> AppContainer:
         storage=storage,
         default_memory_provider=settings.default_memory_provider,
     )
+    secret = settings.app_secret_key.get_secret_value() if settings.app_secret_key else None
+    token_cipher = TokenCipher(secret)
+    auth_sessions = AuthSessionService(db=db)
+
     sessions = SessionService(db=db)
     email_connector = MockEmailConnector(provider_name="mock_gmail")
-    email_sync = EmailSyncService(db=db, connector=email_connector)
+    gmail_secret = (
+        settings.gmail_client_secret.get_secret_value() if settings.gmail_client_secret else None
+    )
+    gmail_connector = GmailOAuthConnector(
+        db=db,
+        cipher=token_cipher,
+        client_id=settings.gmail_client_id,
+        client_secret=gmail_secret,
+        redirect_uri=settings.gmail_redirect_uri,
+    )
+    email_sync = EmailSyncService(
+        db=db,
+        connector=email_connector,
+        connectors={
+            email_connector.provider_name: email_connector,
+            gmail_connector.provider_name: gmail_connector,
+        },
+    )
     jobs = BackgroundJobService(db=db)
     orchestrator = AgentOrchestrator(
         sessions=sessions,
@@ -104,9 +131,12 @@ def build_container(settings: Settings) -> AppContainer:
         memory_lifecycle=memory_lifecycle,
         sync_service=sync_service,
         storage=storage,
+        auth_sessions=auth_sessions,
+        token_cipher=token_cipher,
         accounts=accounts,
         sessions=sessions,
         email_connector=email_connector,
+        gmail_connector=gmail_connector,
         email_sync=email_sync,
         jobs=jobs,
         orchestrator=orchestrator,
@@ -117,16 +147,22 @@ def get_container(request: Request) -> AppContainer:
     return request.app.state.container
 
 
-def require_user_id(x_user_id: str = Header(..., alias="X-User-Id", min_length=1)) -> str:
-    return x_user_id.strip()
+def require_user_id(
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    container: AppContainer = Depends(get_container),
+) -> str:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise AuthenticationError("Missing or invalid Authorization Bearer token")
+    raw_token = authorization[7:].strip()
+    user = container.auth_sessions.authenticate(raw_token)
+    return user.user_id
 
 
 def require_account_scope(
-    x_user_id: str = Header(..., alias="X-User-Id", min_length=1),
+    user_id: str = Depends(require_user_id),
     x_account_id: str = Header(..., alias="X-Account-Id", min_length=1),
     container: AppContainer = Depends(get_container),
 ) -> tuple[str, str]:
-    user_id = x_user_id.strip()
     account_id = x_account_id.strip()
     # Never trust a frontend-supplied account_id without verifying ownership.
     container.accounts.get_account(user_id=user_id, account_id=account_id)

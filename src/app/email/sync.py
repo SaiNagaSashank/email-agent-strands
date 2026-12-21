@@ -20,13 +20,24 @@ logger = get_logger(__name__)
 
 
 class EmailSyncService:
-    """Syncs emails into local scoped metadata and serves cached inbox queries."""
+    """Syncs emails into local scoped metadata using per-provider connectors."""
 
-    def __init__(self, db: DatabaseManager, connector: EmailConnector) -> None:
+    def __init__(
+        self,
+        db: DatabaseManager,
+        connector: EmailConnector,
+        connectors: dict[str, EmailConnector] | None = None,
+    ) -> None:
         self._db = db
-        self._connector = connector
+        self._default_connector = connector
+        self._connectors: dict[str, EmailConnector] = {connector.provider_name: connector}
+        if connectors:
+            self._connectors.update(connectors)
         self._accounts = AccountRepository()
         self._repo = EmailRepository()
+
+    def get_connector(self, provider: str) -> EmailConnector:
+        return self._connectors.get(provider, self._default_connector)
 
     def _require_active_account(self, db: object, *, user_id: str, account_id: str) -> str:
         account = self._accounts.get_scoped(db, user_id=user_id, account_id=account_id)  # type: ignore[arg-type]
@@ -34,8 +45,9 @@ class EmailSyncService:
             raise NotFoundError("Connected account not found in user scope")
         if account.status != AccountStatus.ACTIVE:
             raise AccountInactiveError("Account must be active for email operations")
-        if isinstance(self._connector, MockEmailConnector):
-            self._connector.register_mock_account_label(account.account_id, account.display_label)
+        connector = self.get_connector(account.provider)
+        if isinstance(connector, MockEmailConnector):
+            connector.register_mock_account_label(account.account_id, account.display_label)
         return account.provider
 
     async def sync_account(self, *, user_id: str, account_id: str) -> EmailSyncCheckpoint:
@@ -47,7 +59,8 @@ class EmailSyncService:
             )
             cursor = existing_chk.cursor if existing_chk else None
 
-        batch = await self._connector.sync_incremental(
+        connector = self.get_connector(provider)
+        batch = await connector.sync_incremental(
             user_id=user_id,
             account_id=account_id,
             cursor=cursor,
@@ -188,7 +201,8 @@ class EmailSyncService:
             if msg is None:
                 raise NotFoundError("Parent email not found in account scope")
 
-        payload = await self._connector.get_attachment(
+        connector = self.get_connector(msg.provider)
+        payload = await connector.get_attachment(
             user_id=user_id,
             account_id=account_id,
             external_message_id=msg.external_message_id,

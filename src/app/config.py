@@ -53,6 +53,15 @@ class Settings(BaseSettings):
     # API server
     api_host: str = Field(default="127.0.0.1", min_length=1)
     api_port: int = Field(default=8000, ge=1, le=65535)
+    app_secret_key: SecretStr | None = Field(default=None)
+
+    # Gmail OAuth2 (read-only connector)
+    gmail_client_id: str | None = Field(default=None)
+    gmail_client_secret: SecretStr | None = Field(default=None)
+    gmail_redirect_uri: str = Field(
+        default="http://127.0.0.1:5173/oauth/gmail/callback",
+        min_length=1,
+    )
 
     # Relational metadata storage (SQLite local default, PostgreSQL migration target)
     database_url: str = Field(default="sqlite:///./data/app.sqlite3", min_length=1)
@@ -170,6 +179,9 @@ class Settings(BaseSettings):
             "bedrock_embedding_model_id": self.bedrock_embedding_model_id,
             "bedrock_embedding_key_configured": _has_secret(self.bedrock_embedding_api_key),
             "embedding_dimensions": self.embedding_dimensions,
+            "gmail_oauth_configured": bool(
+                self.gmail_client_id and _has_secret(self.gmail_client_secret)
+            ),
         }
 
 

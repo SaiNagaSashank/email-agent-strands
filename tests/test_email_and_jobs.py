@@ -6,23 +6,25 @@ from fastapi.testclient import TestClient
 
 
 def test_email_sync_cross_account_isolation_and_jobs(client: TestClient) -> None:
-    user_1 = client.post("/api/v1/users", json={"display_name": "Alice"}).json()["user_id"]
-    user_2 = client.post("/api/v1/users", json={"display_name": "Eve"}).json()["user_id"]
+    u1 = client.post("/api/v1/users", json={"display_name": "Alice"}).json()
+    u2 = client.post("/api/v1/users", json={"display_name": "Eve"}).json()
+    token_1 = u1["access_token"]
+    token_2 = u2["access_token"]
 
     acct_a = client.post(
         "/api/v1/accounts",
-        headers={"X-User-Id": user_1},
+        headers={"Authorization": f"Bearer {token_1}"},
         json={"display_label": "Work Gmail", "provider": "mock_gmail"},
     ).json()
     acct_b = client.post(
         "/api/v1/accounts",
-        headers={"X-User-Id": user_1},
+        headers={"Authorization": f"Bearer {token_1}"},
         json={"display_label": "Personal Gmail", "provider": "mock_gmail"},
     ).json()
 
-    headers_a = {"X-User-Id": user_1, "X-Account-Id": acct_a["account_id"]}
-    headers_b = {"X-User-Id": user_1, "X-Account-Id": acct_b["account_id"]}
-    headers_intruder = {"X-User-Id": user_2, "X-Account-Id": acct_a["account_id"]}
+    headers_a = {"Authorization": f"Bearer {token_1}", "X-Account-Id": acct_a["account_id"]}
+    headers_b = {"Authorization": f"Bearer {token_1}", "X-Account-Id": acct_b["account_id"]}
+    headers_intruder = {"Authorization": f"Bearer {token_2}", "X-Account-Id": acct_a["account_id"]}
 
     # Sync Account A — creates scoped threads, emails, attachments, checkpoint, and job
     sync_a = client.post("/api/v1/email/sync", headers=headers_a)
@@ -56,10 +58,13 @@ def test_email_sync_cross_account_isolation_and_jobs(client: TestClient) -> None
     assert len(turn.json()["matched_email_subjects"]) >= 1
 
     # Reconnect with CLEAR without confirm_clear=True is rejected (409)
-    client.post(f"/api/v1/accounts/{acct_a['account_id']}/disconnect", headers={"X-User-Id": user_1})
+    client.post(
+        f"/api/v1/accounts/{acct_a['account_id']}/disconnect",
+        headers={"Authorization": f"Bearer {token_1}"},
+    )
     rejected = client.post(
         f"/api/v1/accounts/{acct_a['account_id']}/reconnect",
-        headers={"X-User-Id": user_1},
+        headers={"Authorization": f"Bearer {token_1}"},
         json={"retention_action": "clear", "confirm_clear": False},
     )
     assert rejected.status_code == 409
@@ -67,7 +72,7 @@ def test_email_sync_cross_account_isolation_and_jobs(client: TestClient) -> None
     # Reconnect with confirm_clear=True clears local cached emails/threads/jobs
     confirmed = client.post(
         f"/api/v1/accounts/{acct_a['account_id']}/reconnect",
-        headers={"X-User-Id": user_1},
+        headers={"Authorization": f"Bearer {token_1}"},
         json={"retention_action": "clear", "confirm_clear": True},
     )
     assert confirmed.status_code == 200

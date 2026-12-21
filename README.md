@@ -51,19 +51,26 @@ flowchart TD
 - **Bedrock split configuration:** Keep `AWS_BEARER_TOKEN_BEDROCK` + `AWS_DEFAULT_REGION` (`us-east-1`, `nvidia.nemotron-super-3-120b`) separate from `BEDROCK_EMBEDDING_API_KEY` + `BEDROCK_EMBEDDING_REGION` (`ap-south-1`, `amazon.titan-embed-text-v2:0`, `1024` dims).
 - **Docker:** Docker Desktop daemon was not running during assessment. When starting services in future steps, note that sibling POC Compose files use ports `16333/16334` (Qdrant), `7474/7687` (Neo4j), and `18333` (SeaweedFS S3) to avoid conflicts with `6333/6334/8333`.
 
-## Setup
+## Setup (Python 3.11 Dedicated Environment)
 
-1. Create/activate a Python 3.11+ virtual environment (optional if using existing Python):
+Create and install into the dedicated Python 3.11 virtual environment:
 
-   ```powershell
-   py -3.11 -m venv .venv
-   .\.venv\Scripts\Activate.ps1
-   python -m pip install -e ".[dev]"
-   ```
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+```
 
-2. Configure environment variables:
+Configure environment variables by copying `.env.example` to `.env` (do not overwrite an existing `.env` containing real tokens). Note that `APP_DEBUG` is used instead of `DEBUG` to avoid colliding with OS/tooling environment variables (e.g., `DEBUG=release`).
 
-   Copy `.env.example` to `.env` (do not overwrite an existing `.env` containing real tokens). Note that `APP_DEBUG` is used instead of `DEBUG` to avoid colliding with OS/tooling environment variables (e.g., `DEBUG=release`).
+### Manual Gmail OAuth Setup (Optional — Read-Only)
+
+If Google OAuth credentials are not configured, the app runs in **Mock / Simulated** mode (`mock_gmail`). To enable live read-only Gmail connectivity:
+
+1. In Google Cloud Console, enable the **Gmail API**.
+2. Configure an OAuth Consent Screen with the minimum read-only scope: `https://www.googleapis.com/auth/gmail.readonly`.
+3. Create an **OAuth 2.0 Client ID** (Web application) with Authorized Redirect URI `http://127.0.0.1:5173/oauth/gmail/callback`.
+4. Set `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, `GMAIL_REDIRECT_URI`, and a 32+ character `APP_SECRET_KEY` in `.env`.
 
 ## Running the API
 
