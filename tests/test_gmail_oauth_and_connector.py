@@ -265,3 +265,250 @@ async def test_gmail_oauth_flow_encryption_refresh_and_sync(container: AppContai
     with pytest.raises(AuthenticationError, match="expired or revoked"):
         await revoked_gmail._refresh_access_token(user_id=user.user_id, account_id=acct.account_id)
     assert revoked_gmail.get_token_status(user_id=user.user_id, account_id=acct.account_id) == "reauth_required"
+
+
+async def test_gmail_transient_read_error_retries_and_sync_is_idempotent(
+    container: AppContainer,
+) -> None:
+    user = container.accounts.create_user(display_name="Retry User")
+    cipher = TokenCipher("test-secret-for-retry")
+    attempts = {"thread_calls": 0}
+
+    def flaky_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.startswith("https://gmail.googleapis.com/gmail/v1/users/me/profile"):
+            return httpx.Response(200, json={"emailAddress": "retry@example.com", "historyId": "100"})
+        if url.startswith("https://gmail.googleapis.com/gmail/v1/users/me/threads?"):
+            return httpx.Response(200, json={"threads": [{"id": "gthr_retry"}]})
+        if url.startswith("https://gmail.googleapis.com/gmail/v1/users/me/threads/gthr_retry"):
+            attempts["thread_calls"] += 1
+            if attempts["thread_calls"] <= 2:
+                raise httpx.ReadError("Simulated transient TLS read drop", request=request)
+            return httpx.Response(
+                200,
+                json={
+                    "id": "gthr_retry",
+                    "messages": [
+                        {
+                            "id": "gmsg_retry_1",
+                            "threadId": "gthr_retry",
+                            "snippet": "Retry succeeded",
+                            "internalDate": "1766318400000",
+                            "labelIds": ["INBOX"],
+                            "payload": {
+                                "headers": [
+                                    {"name": "From", "value": "sender@example.com"},
+                                    {"name": "To", "value": "retry@example.com"},
+                                    {"name": "Subject", "value": "Idempotent Sync"},
+                                ],
+                                "mimeType": "text/plain",
+                                "body": {"data": _b64("No duplicates on retry.")},
+                            },
+                        }
+                    ],
+                },
+            )
+        if url.startswith("https://gmail.googleapis.com/gmail/v1/users/me/history"):
+            return httpx.Response(200, json={"historyId": "101", "history": []})
+        return httpx.Response(404)
+
+    gmail = GmailOAuthConnector(
+        db=container.db,
+        cipher=cipher,
+        client_id="cid",
+        client_secret="csec",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(flaky_handler)),
+    )
+    acct = container.accounts.connect_account(
+        user_id=user.user_id,
+        display_label="Retry Gmail",
+        provider="gmail",
+        external_account_id="retry@example.com",
+        email="retry@example.com",
+    )
+    gmail.save_account_tokens(
+        user_id=user.user_id,
+        account_id=acct.account_id,
+        external_account_id="retry@example.com",
+        access_token="ya29.valid",
+        refresh_token="1//refresh",
+        scope=GMAIL_READONLY_SCOPE,
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+
+    from app.email.sync import EmailSyncService
+
+    sync_svc = EmailSyncService(db=container.db, connector=gmail, connectors={"gmail": gmail})
+    chk1 = await sync_svc.sync_account(user_id=user.user_id, account_id=acct.account_id)
+    assert chk1.emails_synced == 1
+    assert attempts["thread_calls"] == 3
+
+    # Second sync advances progressive stage without creating duplicate emails
+    chk2 = await sync_svc.sync_account(user_id=user.user_id, account_id=acct.account_id)
+    assert chk2.stage == "historical"
+    msgs = sync_svc.list_messages(user_id=user.user_id, account_id=acct.account_id)
+    assert len(msgs) == 1
+
+
+async def test_multi_gmail_accounts_switching_disconnect_reconnect_and_remove(
+    container: AppContainer,
+) -> None:
+    from urllib.parse import unquote_plus
+
+    from app.email.sync import EmailSyncService
+    from app.models.account import AccountStatus, RetentionAction
+    from app.models.memory import MemoryCreateRequest
+
+    user = container.accounts.create_user(display_name="Multi Gmail User")
+    cipher = TokenCipher("test-secret-multi-gmail")
+
+    def multi_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        auth_hdr = request.headers.get("Authorization", "")
+        is_bob = "bob" in auth_hdr
+        if url.startswith("https://gmail.googleapis.com/gmail/v1/users/me/profile"):
+            return httpx.Response(
+                200,
+                json={
+                    "emailAddress": "bob.gmail@example.com" if is_bob else "alice.gmail@example.com",
+                    "historyId": "200" if is_bob else "100",
+                },
+            )
+        if url.startswith("https://gmail.googleapis.com/gmail/v1/users/me/threads?"):
+            tid = "thr_bob_1" if is_bob else "thr_alice_1"
+            return httpx.Response(200, json={"threads": [{"id": tid}]})
+        if "/users/me/threads/thr_alice_1" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "thr_alice_1",
+                    "messages": [
+                        {
+                            "id": "msg_alice_1",
+                            "threadId": "thr_alice_1",
+                            "snippet": "Alice confidential",
+                            "internalDate": "1766318400000",
+                            "labelIds": ["INBOX"],
+                            "payload": {
+                                "headers": [
+                                    {"name": "From", "value": "ceo@example.com"},
+                                    {"name": "To", "value": "alice.gmail@example.com"},
+                                    {"name": "Subject", "value": "Alice Secret Project"},
+                                ],
+                                "mimeType": "text/plain",
+                                "body": {"data": _b64("Alice-only body")},
+                            },
+                        }
+                    ],
+                },
+            )
+        if "/users/me/threads/thr_bob_1" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "thr_bob_1",
+                    "messages": [
+                        {
+                            "id": "msg_bob_1",
+                            "threadId": "thr_bob_1",
+                            "snippet": "Bob confidential",
+                            "internalDate": "1766318400000",
+                            "labelIds": ["INBOX"],
+                            "payload": {
+                                "headers": [
+                                    {"name": "From", "value": "ops@example.com"},
+                                    {"name": "To", "value": "bob.gmail@example.com"},
+                                    {"name": "Subject", "value": "Bob Ops Update"},
+                                ],
+                                "mimeType": "text/plain",
+                                "body": {"data": _b64("Bob-only body")},
+                            },
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    gmail = GmailOAuthConnector(
+        db=container.db,
+        cipher=cipher,
+        client_id="cid",
+        client_secret="csec",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(multi_handler)),
+    )
+    auth_info = gmail.initiate_authorization(user_id=user.user_id)
+    assert "select_account" in unquote_plus(str(auth_info["authorization_url"]))
+
+    acct_alice = container.accounts.connect_account(
+        user_id=user.user_id,
+        display_label="Alice Gmail",
+        provider="gmail",
+        external_account_id="alice.gmail@example.com",
+        email="alice.gmail@example.com",
+    )
+    gmail.save_account_tokens(
+        user_id=user.user_id,
+        account_id=acct_alice.account_id,
+        external_account_id="alice.gmail@example.com",
+        access_token="ya29.alice",
+        refresh_token="1//alice",
+        scope=GMAIL_READONLY_SCOPE,
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+
+    sync_svc = EmailSyncService(db=container.db, connector=gmail, connectors={"gmail": gmail})
+    await sync_svc.sync_account(user_id=user.user_id, account_id=acct_alice.account_id)
+    await container.memory_lifecycle.add_memory(
+        user_id=user.user_id,
+        account_id=acct_alice.account_id,
+        request=MemoryCreateRequest(content="Alice memory only"),
+    )
+
+    assert [m.subject for m in sync_svc.list_messages(user_id=user.user_id, account_id=acct_alice.account_id)] == [
+        "Alice Secret Project"
+    ]
+    assert [
+        m.content
+        for m in await container.memory_lifecycle.list_memories(
+            user_id=user.user_id, account_id=acct_alice.account_id
+        )
+    ] == ["Alice memory only"]
+
+    # Disconnect Alice -> Reconnect with RETAIN preserves Alice's Gmail emails & memory
+    disconnected = container.accounts.disconnect_account(
+        user_id=user.user_id, account_id=acct_alice.account_id
+    )
+    assert disconnected.status == AccountStatus.DISCONNECTED
+    reconnected, summary = await container.accounts.reconnect_account(
+        user_id=user.user_id,
+        account_id=acct_alice.account_id,
+        retention_action=RetentionAction.RETAIN,
+    )
+    assert summary is None
+    assert reconnected.status == AccountStatus.ACTIVE
+    assert len(sync_svc.list_messages(user_id=user.user_id, account_id=acct_alice.account_id)) == 1
+
+    # Replace Alice with Bob atomically: cancels jobs, clears Alice, activates Bob
+    acct_bob, clear_summary = await container.accounts.replace_active_gmail_account(
+        user_id=user.user_id,
+        previous_account_id=acct_alice.account_id,
+        new_email_address="bob.gmail@example.com",
+        display_label="Bob Gmail",
+    )
+    assert clear_summary.emails_deleted == 1
+    gmail.save_account_tokens(
+        user_id=user.user_id,
+        account_id=acct_bob.account_id,
+        external_account_id="bob.gmail@example.com",
+        access_token="ya29.bob",
+        refresh_token="1//bob",
+        scope=GMAIL_READONLY_SCOPE,
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+    await sync_svc.sync_account(user_id=user.user_id, account_id=acct_bob.account_id)
+    assert [m.subject for m in sync_svc.list_messages(user_id=user.user_id, account_id=acct_bob.account_id)] == [
+        "Bob Ops Update"
+    ]
+    assert [a.account_id for a in container.accounts.list_accounts(user_id=user.user_id)] == [
+        acct_bob.account_id
+    ]

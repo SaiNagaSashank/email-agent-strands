@@ -62,6 +62,7 @@ class Settings(BaseSettings):
         default="http://127.0.0.1:5173/oauth/gmail/callback",
         min_length=1,
     )
+    gmail_sync_batch_size: int = Field(default=25, ge=1, le=100)
 
     # Relational metadata storage (SQLite local default, PostgreSQL migration target)
     database_url: str = Field(default="sqlite:///./data/app.sqlite3", min_length=1)
@@ -69,6 +70,10 @@ class Settings(BaseSettings):
     # Memory provider selection (Step 1 defaults to mock providers)
     default_memory_provider: str = Field(default="mock_cognee", min_length=1)
     enable_live_memory_providers: bool = Field(default=False)
+    agent_provider_mode: Literal["mock", "live", "unavailable"] = Field(default="mock")
+    memory_provider_mode: Literal["mock", "live", "unavailable"] = Field(default="mock")
+    object_storage_mode: Literal["mock", "live", "unavailable"] = Field(default="mock")
+    allow_live_llm_for_gmail: bool = Field(default=False)
 
     # AWS Bedrock — LLM (Nemotron Super 3 120B; kept independent from embeddings)
     require_bedrock_credentials: bool = Field(default=False)
@@ -171,6 +176,10 @@ class Settings(BaseSettings):
             "database_dialect": "sqlite" if self.database_url.startswith("sqlite") else "postgresql",
             "default_memory_provider": self.default_memory_provider,
             "enable_live_memory_providers": self.enable_live_memory_providers,
+            "agent_provider_mode": self.agent_provider_mode,
+            "memory_provider_mode": self.memory_provider_mode,
+            "object_storage_mode": self.object_storage_mode,
+            "allow_live_llm_for_gmail": self.allow_live_llm_for_gmail,
             "object_storage_provider": self.object_storage_provider,
             "bedrock_llm_region": self.aws_default_region,
             "bedrock_llm_model_id": self.bedrock_llm_model_id,

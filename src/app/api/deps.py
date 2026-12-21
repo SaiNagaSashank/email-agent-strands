@@ -6,9 +6,13 @@ from dataclasses import dataclass
 
 from fastapi import Depends, Header, Request
 
+from app.agents.base import ProviderMode
+from app.agents.mock import MockAgentService
 from app.agents.orchestrator import AgentOrchestrator
+from app.agents.strands_stub import StrandsAgentBoundaryService
 from app.auth.security import AuthSessionService, TokenCipher
 from app.auth.service import AccountService
+from app.auth.workspace import WorkspaceCoordinator
 from app.config import Settings
 from app.db.base import DatabaseManager
 from app.email.base import EmailConnector
@@ -41,6 +45,7 @@ class AppContainer:
     storage: ObjectStorageProvider
     auth_sessions: AuthSessionService
     token_cipher: TokenCipher
+    workspace: WorkspaceCoordinator
     accounts: AccountService
     sessions: SessionService
     email_connector: EmailConnector
@@ -76,7 +81,7 @@ def build_container(settings: Settings) -> AppContainer:
     registry.register(CogneeMemoryAdapter())
     registry.register(Mem0MemoryAdapter())
 
-    if settings.object_storage_provider == "seaweedfs":
+    if settings.object_storage_mode == "live" or settings.object_storage_provider == "seaweedfs":
         storage: ObjectStorageProvider = SeaweedFSStorageStub(
             endpoint=settings.seaweedfs_s3_endpoint,
             bucket=settings.seaweedfs_s3_bucket,
@@ -87,11 +92,13 @@ def build_container(settings: Settings) -> AppContainer:
 
     memory_lifecycle = MemoryLifecycleService(db=db, registry=registry)
     sync_service = ProviderSyncService(db=db, registry=registry)
+    workspace = WorkspaceCoordinator(db=db)
     accounts = AccountService(
         db=db,
         memory_lifecycle=memory_lifecycle,
         storage=storage,
         default_memory_provider=settings.default_memory_provider,
+        workspace=workspace,
     )
     secret = settings.app_secret_key.get_secret_value() if settings.app_secret_key else None
     token_cipher = TokenCipher(secret)
@@ -116,12 +123,27 @@ def build_container(settings: Settings) -> AppContainer:
             email_connector.provider_name: email_connector,
             gmail_connector.provider_name: gmail_connector,
         },
+        batch_size=settings.gmail_sync_batch_size,
     )
     jobs = BackgroundJobService(db=db)
+    if settings.agent_provider_mode == "mock":
+        agent_service = MockAgentService(
+            sessions=sessions,
+            memory_lifecycle=memory_lifecycle,
+            email_sync=email_sync,
+        )
+    else:
+        agent_service = StrandsAgentBoundaryService(
+            db=db,
+            mode=ProviderMode(settings.agent_provider_mode),
+            allow_live_llm_for_gmail=settings.allow_live_llm_for_gmail,
+            workspace=workspace,
+        )
     orchestrator = AgentOrchestrator(
         sessions=sessions,
         memory_lifecycle=memory_lifecycle,
         email_sync=email_sync,
+        agent_service=agent_service,
     )
 
     return AppContainer(
@@ -133,6 +155,7 @@ def build_container(settings: Settings) -> AppContainer:
         storage=storage,
         auth_sessions=auth_sessions,
         token_cipher=token_cipher,
+        workspace=workspace,
         accounts=accounts,
         sessions=sessions,
         email_connector=email_connector,

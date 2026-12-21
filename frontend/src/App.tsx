@@ -8,7 +8,9 @@ import type {
   EmailSyncCheckpoint,
   EmailThread,
   ProviderCapability,
+  ProvidersStatusReport,
   SessionMessage,
+  SourceReference,
   SyncStatusItem,
   User,
 } from "./types";
@@ -33,17 +35,36 @@ export function App() {
   const [checkpoint, setCheckpoint] = useState<EmailSyncCheckpoint | null>(null);
   const [jobs, setJobs] = useState<BackgroundJob[]>([]);
   const [providers, setProviders] = useState<ProviderCapability[]>([]);
+  const [providersStatus, setProvidersStatus] = useState<ProvidersStatusReport | null>(null);
   const [memorySync, setMemorySync] = useState<SyncStatusItem[]>([]);
 
   const [sessions, setSessions] = useState<AgentSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [chatMessages, setChatMessages] = useState<SessionMessage[]>([]);
+  const [streamingText, setStreamingText] = useState<string | null>(null);
+  const [streamingStage, setStreamingStage] = useState<string | null>(null);
+  const [streamingSources, setStreamingSources] = useState<SourceReference[]>([]);
+  const [bedrockConsent, setBedrockConsent] = useState<{
+    authorized: boolean;
+    notice: string;
+  }>({
+    authorized: false,
+    notice: "Relevant email content will be processed by AWS Bedrock when the live AI assistant is enabled.",
+  });
   const [chatInput, setChatInput] = useState("");
 
   const [newLabel, setNewLabel] = useState("");
   const [newEmail, setNewEmail] = useState("");
-  const [reconnectTarget, setReconnectTarget] = useState<ConnectedAccount | null>(null);
-  const [reconnectAction, setReconnectAction] = useState<"retain" | "clear">("retain");
+  const [accountModal, setAccountModal] = useState<{
+    mode: "reconnect" | "remove";
+    account: ConnectedAccount;
+  } | null>(null);
+  const [pendingGmailSwitch, setPendingGmailSwitch] = useState<{
+    pendingSwitchId: string;
+    previousAccount: ConnectedAccount;
+    newEmail: string;
+  } | null>(null);
+  const [retentionAction, setRetentionAction] = useState<"retain" | "clear">("retain");
   const [confirmClear, setConfirmClear] = useState(false);
 
   const [healthInfo, setHealthInfo] = useState<Record<string, unknown> | null>(null);
@@ -53,6 +74,7 @@ export function App() {
 
   const loadAccountScope = useCallback(async (token: string, account: ConnectedAccount) => {
     const accountId = account.account_id;
+    setSearchQuery("");
     setThreads([]);
     setSelectedThreadId(null);
     setThreadMessages([]);
@@ -99,34 +121,65 @@ export function App() {
     let cancelled = false;
     async function bootstrap() {
       try {
-        const [provList, ready, connInfo] = await Promise.all([
+        const [provList, ready, connInfo, pStatus] = await Promise.all([
           api.listProviders(),
           api.healthReady(),
           api.listConnectors(),
+          api.getProvidersStatus(),
         ]);
         if (cancelled) return;
         setProviders(provList);
         setHealthInfo(ready);
         setGmailConfigured(connInfo.gmail_oauth_configured);
+        setProvidersStatus(pStatus);
 
-        const createdUser = await api.createUser("Enterprise Demo User", "demo@enterprise.local");
-        const token = createdUser.access_token || "";
-        const acctA = await api.connectAccount(token, {
-          display_label: "Work Gmail (Simulated)",
-          email: "work@enterprise.example",
-          provider: "mock_gmail",
-          memory_provider: "mock_cognee",
-        });
-        await api.syncEmails(token, acctA.account_id);
-        await api.createSession(token, acctA.account_id, "Inbox Assistant");
+        let activeUser: User | null = null;
+        let token = "";
+        let allAccounts: ConnectedAccount[] = [];
+
+        const savedRaw = window.sessionStorage.getItem("strands_auth_session");
+        if (savedRaw) {
+          try {
+            const saved = JSON.parse(savedRaw) as { user: User; accessToken: string };
+            if (saved.accessToken && saved.user) {
+              allAccounts = await api.listAccounts(saved.accessToken);
+              activeUser = saved.user;
+              token = saved.accessToken;
+            }
+          } catch {
+            window.sessionStorage.removeItem("strands_auth_session");
+          }
+        }
+
+        if (!activeUser || !token) {
+          const createdUser = await api.createUser("Enterprise Demo User", "demo@enterprise.local");
+          token = createdUser.access_token || "";
+          activeUser = createdUser;
+          window.sessionStorage.setItem(
+            "strands_auth_session",
+            JSON.stringify({ user: activeUser, accessToken: token }),
+          );
+          const acctA = await api.connectAccount(token, {
+            display_label: "Work Gmail (Simulated)",
+            email: "work@enterprise.example",
+            provider: "mock_gmail",
+            memory_provider: "mock_cognee",
+          });
+          await api.syncEmails(token, acctA.account_id);
+          await api.createSession(token, acctA.account_id, "Inbox Assistant");
+          allAccounts = await api.listAccounts(token);
+        }
 
         if (cancelled) return;
-        setUser(createdUser);
+        setUser(activeUser);
         setAccessToken(token);
-        const allAccounts = await api.listAccounts(token);
         setAccounts(allAccounts);
-        setActiveAccountId(acctA.account_id);
-        await loadAccountScope(token, acctA);
+        api
+          .getBedrockConsent(token)
+          .then((c) => {
+            if (!cancelled) setBedrockConsent({ authorized: c.bedrock_gmail_authorized, notice: c.notice });
+          })
+          .catch(() => {});
 
         // Handle OAuth callback params if returning from Google OAuth consent
         const params = new URLSearchParams(window.location.search);
@@ -135,10 +188,30 @@ export function App() {
         if (oauthCode && oauthState && token) {
           const cb = await api.completeGmailCallback(token, oauthCode, oauthState);
           window.history.replaceState({}, "", window.location.pathname);
-          const refreshed = await api.listAccounts(token);
-          setAccounts(refreshed);
-          setActiveAccountId(cb.account.account_id);
-          await loadAccountScope(token, cb.account);
+          if (cb.status === "confirmation_required" && cb.pending_switch_id && cb.previous_account) {
+            setPendingGmailSwitch({
+              pendingSwitchId: cb.pending_switch_id,
+              previousAccount: cb.previous_account,
+              newEmail: cb.verified_email,
+            });
+            setConfirmClear(false);
+          } else if (cb.account) {
+            const existingSessions = await api.listSessions(token, cb.account.account_id);
+            if (existingSessions.length === 0) {
+              await api.createSession(token, cb.account.account_id, "Gmail Assistant");
+            }
+            const refreshed = await api.listAccounts(token);
+            setAccounts(refreshed);
+            setActiveAccountId(cb.account.account_id);
+            await loadAccountScope(token, cb.account);
+            return;
+          }
+        }
+
+        const firstActive = allAccounts.find((a) => a.status === "active") || allAccounts[0];
+        if (firstActive) {
+          setActiveAccountId(firstActive.account_id);
+          await loadAccountScope(token, firstActive);
         }
       } catch (err) {
         if (!cancelled) setErrorMsg(err instanceof Error ? err.message : "Bootstrap failed");
@@ -235,8 +308,42 @@ export function App() {
     if (!accessToken || !activeAccountId || !activeSessionId || !chatInput.trim()) return;
     const text = chatInput.trim();
     setChatInput("");
-    const res = await api.runTurn(accessToken, activeAccountId, activeSessionId, text);
-    setChatMessages((prev) => [...prev, res.user_message, res.assistant_message]);
+    setErrorMsg(null);
+    const tempUserMsg: SessionMessage = {
+      message_id: `temp_${Date.now()}`,
+      role: "user",
+      content: text,
+      memory_provider: activeAccount?.active_memory_provider || null,
+      created_at: new Date().toISOString(),
+    };
+    setChatMessages((prev) => [...prev, tempUserMsg]);
+    setStreamingText("");
+    setStreamingStage("starting");
+    setStreamingSources([]);
+    try {
+      await api.streamTurn(accessToken, activeAccountId, activeSessionId, text, {
+        onStatus: (stage) => setStreamingStage(stage),
+        onDelta: (chunk) => {
+          setStreamingStage("streaming_response");
+          setStreamingText((prev) => (prev ?? "") + chunk);
+        },
+        onSources: (sources) => setStreamingSources(sources),
+        onDone: (payload) => {
+          setStreamingText(null);
+          setStreamingStage(null);
+          setStreamingSources([]);
+          setChatMessages((prev) => [
+            ...prev.filter((m) => m.message_id !== tempUserMsg.message_id),
+            payload.user_message,
+            payload.assistant_message,
+          ]);
+        },
+      });
+    } catch (err) {
+      setStreamingText(null);
+      setStreamingStage(null);
+      setErrorMsg(err instanceof Error ? err.message : "Assistant turn failed");
+    }
   };
 
   const handleDisconnect = async (acct: ConnectedAccount) => {
@@ -251,27 +358,55 @@ export function App() {
     }
   };
 
-  const handleConfirmReconnect = async () => {
-    if (!accessToken || !reconnectTarget) return;
+  const handleConfirmAccountModal = async () => {
+    if (!accessToken || !accountModal) return;
     setErrorMsg(null);
     try {
-      const res = await api.reconnectAccount(
-        accessToken,
-        reconnectTarget.account_id,
-        reconnectAction,
-        reconnectAction === "clear" ? confirmClear : false,
-      );
-      setReconnectTarget(null);
+      const target = accountModal.account;
+      if (accountModal.mode === "reconnect") {
+        const res = await api.reconnectAccount(
+          accessToken,
+          target.account_id,
+          retentionAction,
+          retentionAction === "clear" ? confirmClear : false,
+        );
+        const updated = await api.listAccounts(accessToken);
+        setAccounts(updated);
+        setActiveAccountId(res.account.account_id);
+        await loadAccountScope(accessToken, res.account);
+      } else {
+        await api.removeAccount(
+          accessToken,
+          target.account_id,
+          retentionAction,
+          retentionAction === "clear" ? confirmClear : false,
+        );
+        const updated = await api.listAccounts(accessToken);
+        setAccounts(updated);
+        if (activeAccountId === target.account_id) {
+          const next = updated.find((a) => a.status === "active") || null;
+          setActiveAccountId(next ? next.account_id : null);
+          if (next) {
+            await loadAccountScope(accessToken, next);
+          } else {
+            setThreads([]);
+            setThreadMessages([]);
+            setSessions([]);
+            setChatMessages([]);
+            setCheckpoint(null);
+          }
+        }
+      }
+      setAccountModal(null);
       setConfirmClear(false);
-      const updated = await api.listAccounts(accessToken);
-      setAccounts(updated);
-      setActiveAccountId(res.account.account_id);
-      await loadAccountScope(accessToken, res.account);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Reconnect failed");
+      setErrorMsg(err instanceof Error ? err.message : "Account action failed");
     }
   };
 
+  const activeAccounts = accounts.filter((a) => a.status === "active");
+  const disconnectedAccounts = accounts.filter((a) => a.status === "disconnected");
+  const hasGmailAccount = accounts.some((a) => a.provider === "gmail" && a.status !== "archived");
   const latestJob = jobs[0] || null;
   const isSimulatedAccount = activeAccount?.provider !== "gmail";
 
@@ -316,18 +451,18 @@ export function App() {
           {/* Column 1: Accounts, Gmail OAuth, Memory Provider, Sync Progress */}
           <aside className="panel panel-muted">
             <div className="section">
-              <h3>Connected Accounts</h3>
+              <h3>Connected Accounts ({activeAccounts.length})</h3>
               <button
                 className="btn btn-primary"
                 style={{ width: "100%", marginBottom: 10 }}
                 onClick={() => void handleConnectGmail()}
               >
-                Connect Gmail (Read-Only OAuth)
+                {hasGmailAccount ? "Connect another Gmail account" : "Connect Gmail (Read-Only OAuth)"}
               </button>
               <div style={{ fontSize: 11, color: "#64748b", marginBottom: 10 }}>
                 Gmail OAuth status: {gmailConfigured ? "Configured" : "Not configured (Mock mode active)"}
               </div>
-              {accounts.map((acct) => (
+              {activeAccounts.map((acct) => (
                 <div
                   key={acct.account_id}
                   className={`account-card ${acct.account_id === activeAccountId ? "active" : ""}`}
@@ -340,36 +475,75 @@ export function App() {
                     </span>
                   </div>
                   <div style={{ fontSize: 11, color: "#64748b" }}>
-                    {acct.email || acct.account_id} · {acct.status.toUpperCase()}
+                    {acct.email || acct.account_id} · ACTIVE
                   </div>
                   <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
-                    {acct.status === "active" ? (
-                      <button
-                        className="btn"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleDisconnect(acct);
-                        }}
-                      >
-                        Disconnect
-                      </button>
-                    ) : (
-                      <button
-                        className="btn btn-primary"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setReconnectTarget(acct);
-                          setReconnectAction("retain");
-                          setConfirmClear(false);
-                        }}
-                      >
-                        Reconnect
-                      </button>
-                    )}
+                    <button
+                      className="btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleDisconnect(acct);
+                      }}
+                    >
+                      Disconnect
+                    </button>
+                    <button
+                      className="btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setAccountModal({ mode: "remove", account: acct });
+                        setRetentionAction("retain");
+                        setConfirmClear(false);
+                      }}
+                    >
+                      Remove Account
+                    </button>
                   </div>
                 </div>
               ))}
-              <form onSubmit={handleConnectMockAccount} style={{ display: "grid", gap: 6, marginTop: 8 }}>
+              {disconnectedAccounts.length > 0 && (
+                <div style={{ marginTop: 12 }}>
+                  <h3 style={{ marginBottom: 8 }}>Disconnected Accounts ({disconnectedAccounts.length})</h3>
+                  {disconnectedAccounts.map((acct) => (
+                    <div
+                      key={acct.account_id}
+                      className="account-card"
+                      style={{ opacity: 0.85, cursor: "default" }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                        <span style={{ fontWeight: 600, fontSize: 13 }}>{acct.display_label}</span>
+                        <span style={{ fontSize: 10, color: "#64748b" }}>DISCONNECTED</span>
+                      </div>
+                      <div style={{ fontSize: 11, color: "#64748b" }}>
+                        {acct.email || acct.account_id}
+                      </div>
+                      <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                        <button
+                          className="btn btn-primary"
+                          onClick={() => {
+                            setAccountModal({ mode: "reconnect", account: acct });
+                            setRetentionAction("retain");
+                            setConfirmClear(false);
+                          }}
+                        >
+                          Reconnect
+                        </button>
+                        <button
+                          className="btn"
+                          onClick={() => {
+                            setAccountModal({ mode: "remove", account: acct });
+                            setRetentionAction("retain");
+                            setConfirmClear(false);
+                          }}
+                        >
+                          Remove Account
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <form onSubmit={handleConnectMockAccount} style={{ display: "grid", gap: 6, marginTop: 10 }}>
                 <input
                   className="input"
                   placeholder="Mock account label"
@@ -404,12 +578,53 @@ export function App() {
                   ))}
               </select>
               <div style={{ fontSize: 11, color: "#64748b", marginTop: 6 }}>
-                Switching never deletes or merges memories. Sync rows: {memorySync.length}
+                Selected: <strong>{activeAccount?.active_memory_provider || "-"}</strong> · Synced
+                emails: {checkpoint?.emails_synced ?? 0} · Pending batches:{" "}
+                {checkpoint?.pending_emails ?? 0}
+              </div>
+              <div style={{ fontSize: 11, color: "#64748b", marginTop: 2 }}>
+                Provider sync rows: {memorySync.length} (independent per provider)
+              </div>
+              {providersStatus && (
+                <div style={{ marginTop: 8, fontSize: 11, color: "#334155" }}>
+                  <div>
+                    Agent: <strong>{providersStatus.agent.provider_name}</strong> ({providersStatus.agent.mode})
+                  </div>
+                  <div>
+                    Storage: <strong>{providersStatus.object_storage.provider}</strong> ({providersStatus.object_storage.mode})
+                  </div>
+                  <div>
+                    Cognee/Mem0:{" "}
+                    <span style={{ color: "#b45309" }}>
+                      {providersStatus.memory.cognee?.mode || "unavailable"} /{" "}
+                      {providersStatus.memory.mem0?.mode || "unavailable"}
+                    </span>
+                  </div>
+                </div>
+              )}
+              <div style={{ marginTop: 10, paddingTop: 8, borderTop: "1px solid #e2e8f0" }}>
+                <label style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: 11, color: "#334155", cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={bedrockConsent.authorized}
+                    onChange={async (e) => {
+                      if (!accessToken) return;
+                      const res = await api.setBedrockConsent(accessToken, e.target.checked);
+                      setBedrockConsent({
+                        authorized: res.bedrock_gmail_authorized,
+                        notice: res.notice,
+                      });
+                    }}
+                  />
+                  <span>
+                    <strong>Bedrock Gmail Authorization:</strong> {bedrockConsent.notice}
+                  </span>
+                </label>
               </div>
             </div>
 
             <div className="section">
-              <h3>Authorization & Sync Progress</h3>
+              <h3>Authorization & Sync Coverage</h3>
               <div style={{ fontSize: 11, color: "#475569", marginBottom: 6 }}>
                 Auth state: <strong>{gmailAuthStatus}</strong>
               </div>
@@ -418,13 +633,21 @@ export function App() {
                 onClick={() => void handleSyncNow()}
                 disabled={!activeAccount || syncInProgress}
               >
-                {syncInProgress ? "Syncing..." : "Sync Inbox Now"}
+                {syncInProgress
+                  ? "Syncing batch..."
+                  : checkpoint?.stage && checkpoint.stage !== "completed" && checkpoint.stage !== "idle"
+                    ? "Sync Next Batch"
+                    : "Sync Inbox Now"}
               </button>
-              <div style={{ fontSize: 11, color: "#475569", marginTop: 8 }}>
-                Status: {checkpoint?.status || "not synced"} · Emails: {checkpoint?.emails_synced ?? 0}
+              <div style={{ fontSize: 11, color: "#334155", marginTop: 8 }}>
+                Coverage: <strong>{checkpoint?.coverage_label || "Not synced yet"}</strong>
               </div>
-              <div style={{ fontSize: 11, color: "#64748b", marginTop: 4 }}>
-                Job progress: {syncInProgress ? "50%" : latestJob ? `${latestJob.progress}% (${latestJob.status})` : "idle"}
+              <div style={{ fontSize: 11, color: "#475569", marginTop: 4 }}>
+                Stage: {checkpoint?.stage || "idle"} ({checkpoint?.progress_percent ?? 0}%) · Synced:{" "}
+                {checkpoint?.emails_synced ?? 0}
+              </div>
+              <div style={{ fontSize: 11, color: "#64748b", marginTop: 3 }}>
+                Pending: {checkpoint?.pending_emails ?? 0} · Failures: {checkpoint?.failed_count ?? 0}
               </div>
             </div>
           </aside>
@@ -530,9 +753,30 @@ export function App() {
             <div className="chat-log">
               {chatMessages.map((m) => (
                 <div key={m.message_id} className={`bubble ${m.role === "user" ? "user" : "assistant"}`}>
-                  {m.content}
+                  <div>{m.content}</div>
+                  {m.metadata?.sources && m.metadata.sources.length > 0 && (
+                    <div style={{ marginTop: 6, fontSize: 11, color: "#475569", borderTop: "1px solid #cbd5e1", paddingTop: 4 }}>
+                      Sources:{" "}
+                      {m.metadata.sources.map((s) => `${s.subject} (${s.sender})`).join(" · ")}
+                    </div>
+                  )}
                 </div>
               ))}
+              {streamingText !== null && (
+                <div className="bubble assistant">
+                  {streamingStage && (
+                    <div style={{ fontSize: 10, color: "#64748b", marginBottom: 4 }}>
+                      [{streamingStage}]
+                    </div>
+                  )}
+                  <div>{streamingText || "..."}</div>
+                  {streamingSources.length > 0 && (
+                    <div style={{ marginTop: 6, fontSize: 11, color: "#475569" }}>
+                      Sources: {streamingSources.map((s) => s.subject).join(" · ")}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
             <form onSubmit={handleSendChat} className="section" style={{ display: "flex", gap: 6 }}>
               <input
@@ -550,34 +794,90 @@ export function App() {
         </div>
       )}
 
-      {reconnectTarget && (
+      {pendingGmailSwitch && (
         <div className="modal-backdrop">
           <div className="modal-card">
-            <h3 style={{ marginTop: 0 }}>Reconnect {reconnectTarget.display_label}</h3>
+            <h3 style={{ marginTop: 0 }}>Replace Active Gmail Account</h3>
             <p style={{ fontSize: 13, color: "#475569" }}>
-              Choose whether to retain or clear local cached emails, conversations, memory namespaces,
-              and checkpoints. Original emails on the provider are never deleted.
+              Only one Gmail account may be active at a time. Connecting{" "}
+              <strong>{pendingGmailSwitch.newEmail}</strong> requires clearing local data
+              (emails, attachments, conversations, memories, checkpoints) for{" "}
+              <strong>{pendingGmailSwitch.previousAccount.display_label}</strong>. Original Gmail
+              emails are never modified or deleted.
+            </p>
+            <label style={{ display: "block", marginBottom: 12, fontSize: 12, color: "#b91c1c" }}>
+              <input
+                type="checkbox"
+                checked={confirmClear}
+                onChange={(e) => setConfirmClear(e.target.checked)}
+              />{" "}
+              I confirm clearing the previous account&apos;s local data and activating{" "}
+              {pendingGmailSwitch.newEmail}.
+            </label>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button className="btn" onClick={() => setPendingGmailSwitch(null)}>Cancel</button>
+              <button
+                className="btn btn-danger"
+                disabled={!confirmClear}
+                onClick={async () => {
+                  if (!accessToken) return;
+                  setErrorMsg(null);
+                  try {
+                    const res = await api.confirmGmailSwitch(
+                      accessToken,
+                      pendingGmailSwitch.pendingSwitchId,
+                      confirmClear,
+                    );
+                    await api.createSession(accessToken, res.account.account_id, "Gmail Assistant");
+                    setPendingGmailSwitch(null);
+                    setConfirmClear(false);
+                    const updated = await api.listAccounts(accessToken);
+                    setAccounts(updated);
+                    setActiveAccountId(res.account.account_id);
+                    await loadAccountScope(accessToken, res.account);
+                  } catch (err) {
+                    setErrorMsg(err instanceof Error ? err.message : "Account switch failed");
+                  }
+                }}
+              >
+                Clear Previous &amp; Activate
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {accountModal && (
+        <div className="modal-backdrop">
+          <div className="modal-card">
+            <h3 style={{ marginTop: 0 }}>
+              {accountModal.mode === "reconnect" ? "Reconnect" : "Remove"}{" "}
+              {accountModal.account.display_label}
+            </h3>
+            <p style={{ fontSize: 13, color: "#475569" }}>
+              Choose whether to keep or clear local cached emails, conversations, memory namespaces,
+              and checkpoints. Original emails on Gmail are never modified or deleted.
             </p>
             <label style={{ display: "block", marginBottom: 8, fontSize: 13 }}>
               <input
                 type="radio"
-                checked={reconnectAction === "retain"}
+                checked={retentionAction === "retain"}
                 onChange={() => {
-                  setReconnectAction("retain");
+                  setRetentionAction("retain");
                   setConfirmClear(false);
                 }}
               />{" "}
-              Retain existing application data
+              Keep existing application data
             </label>
             <label style={{ display: "block", marginBottom: 10, fontSize: 13 }}>
               <input
                 type="radio"
-                checked={reconnectAction === "clear"}
-                onChange={() => setReconnectAction("clear")}
+                checked={retentionAction === "clear"}
+                onChange={() => setRetentionAction("clear")}
               />{" "}
-              Clear local application data and start fresh
+              Clear existing application data and start fresh
             </label>
-            {reconnectAction === "clear" && (
+            {retentionAction === "clear" && (
               <label style={{ display: "block", marginBottom: 12, fontSize: 12, color: "#b91c1c" }}>
                 <input
                   type="checkbox"
@@ -588,13 +888,13 @@ export function App() {
               </label>
             )}
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <button className="btn" onClick={() => setReconnectTarget(null)}>Cancel</button>
+              <button className="btn" onClick={() => setAccountModal(null)}>Cancel</button>
               <button
-                className={reconnectAction === "clear" ? "btn btn-danger" : "btn btn-primary"}
-                disabled={reconnectAction === "clear" && !confirmClear}
-                onClick={() => void handleConfirmReconnect()}
+                className={retentionAction === "clear" ? "btn btn-danger" : "btn btn-primary"}
+                disabled={retentionAction === "clear" && !confirmClear}
+                onClick={() => void handleConfirmAccountModal()}
               >
-                Confirm Reconnect
+                {accountModal.mode === "reconnect" ? "Confirm Reconnect" : "Confirm Remove"}
               </button>
             </div>
           </div>

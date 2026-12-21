@@ -25,3 +25,4 @@ Path traversal (`..`) or cross-account key access must raise `ScopeIsolationErro
 
 - `delete_account_prefix` is invoked only during explicit, confirmed account clearing (`confirm_clear=True`).
 - Metadata rows in `artifact_metadata` must be reconciled alongside object deletion.
+- Supports independent `mock`, `live`, and `unavailable` modes reported via `GET /api/v1/providers/status`.

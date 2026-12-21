@@ -10,7 +10,7 @@ from app.db.repositories import (
     ProviderSyncStatusRepository,
     SessionRepository,
 )
-from app.errors import AccountInactiveError, NotFoundError
+from app.errors import AccountInactiveError, NotFoundError, ProviderUnavailableError
 from app.logging import get_logger
 from app.memory.registry import MemoryProviderRegistry
 from app.models.account import AccountStatus, ConnectedAccount
@@ -126,6 +126,11 @@ class MemoryLifecycleService:
         ns_key = build_namespace_key(user_id, account_id, target_provider)
         with self._db.session() as db:
             account = self._require_active_account(db, user_id=user_id, account_id=account_id)
+            provider = self._registry.get(target_provider)
+            if account.provider == "gmail" and not provider.capabilities.is_mock:
+                raise ProviderUnavailableError(
+                    f"Unverified memory provider '{target_provider}' cannot be enabled for real Gmail data."
+                )
             previous_provider = account.active_memory_provider
 
             ns = self._namespaces.get_or_create(

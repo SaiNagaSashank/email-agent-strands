@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import json
+
 from fastapi import APIRouter, Depends, status
+from fastapi.responses import StreamingResponse
 
 from app.api.deps import AppContainer, get_container, require_account_scope
 from app.api.schemas import AddMessageRequest, AgentTurnRequest, CreateSessionRequest
+from app.errors import AppError
 
 router = APIRouter(prefix="/api/v1/sessions", tags=["sessions"])
 
@@ -109,7 +113,37 @@ async def run_agent_turn(
         "user_message": result.user_message.model_dump(mode="json"),
         "assistant_message": result.assistant_message.model_dump(mode="json"),
         "recalled_memories": [m.model_dump(mode="json") for m in result.recalled_memories],
+        "sources": [s.model_dump(mode="json") for s in result.sources],
         "matched_email_subjects": result.matched_email_subjects,
         "memory_provider": result.memory_provider,
         "namespace_key": result.namespace_key,
+        "agent_provider": result.agent_provider,
+        "agent_mode": result.agent_mode.value,
     }
+
+
+@router.post("/{session_id}/turns/stream")
+async def stream_agent_turn(
+    session_id: str,
+    payload: AgentTurnRequest,
+    scope: tuple[str, str] = Depends(require_account_scope),
+    container: AppContainer = Depends(get_container),
+) -> StreamingResponse:
+    user_id, account_id = scope
+
+    async def event_stream():
+        try:
+            async for evt in container.orchestrator.stream_turn(
+                user_id=user_id,
+                account_id=account_id,
+                session_id=session_id,
+                user_input=payload.user_input,
+                top_k=payload.top_k,
+                remember_input=payload.remember_input,
+            ):
+                yield f"event: {evt.event}\ndata: {json.dumps(evt.data)}\n\n"
+        except AppError as exc:
+            err_payload = {"error": type(exc).__name__, "detail": str(exc)}
+            yield f"event: error\ndata: {json.dumps(err_payload)}\n\n"
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")

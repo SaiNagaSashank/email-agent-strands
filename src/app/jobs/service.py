@@ -113,3 +113,32 @@ class BackgroundJobService:
     def list_jobs(self, *, user_id: str, account_id: str) -> list[BackgroundJob]:
         with self._db.session() as db:
             return self._jobs.list_scoped(db, user_id=user_id, account_id=account_id)
+
+    def cancel_all_for_account(self, *, user_id: str, account_id: str) -> int:
+        """Invalidate and cancel all queued/running jobs for ``(user_id, account_id)``."""
+        from sqlalchemy import update
+        from app.db.orm import BackgroundJobORM
+
+        with self._db.session() as db:
+            res = db.execute(
+                update(BackgroundJobORM)
+                .where(
+                    BackgroundJobORM.user_id == user_id,
+                    BackgroundJobORM.account_id == account_id,
+                    BackgroundJobORM.status.in_([JobStatus.QUEUED.value, JobStatus.RUNNING.value]),
+                )
+                .values(
+                    status=JobStatus.CANCELLED.value,
+                    completed_at=utc_now(),
+                    updated_at=utc_now(),
+                    error_summary="Cancelled due to account replacement or removal",
+                )
+            )
+            return int(res.rowcount or 0)
+
+    def is_cancelled(self, *, user_id: str, account_id: str, job_id: str) -> bool:
+        with self._db.session() as db:
+            job = self._jobs.get_scoped(
+                db, user_id=user_id, account_id=account_id, job_id=job_id
+            )
+            return job is None or job.status == JobStatus.CANCELLED

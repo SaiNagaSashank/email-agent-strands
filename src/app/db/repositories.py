@@ -669,6 +669,12 @@ def _to_checkpoint(row: EmailSyncCheckpointORM) -> EmailSyncCheckpoint:
         account_id=row.account_id,
         provider=row.provider,
         cursor=row.cursor,
+        stage=row.stage,
+        page_token=row.page_token,
+        progress_percent=row.progress_percent,
+        pending_emails=row.pending_emails,
+        failed_count=row.failed_count,
+        coverage_label=row.coverage_label,
         status=row.status,
         emails_synced=row.emails_synced,
         last_synced_at=row.last_synced_at,
@@ -890,6 +896,12 @@ class EmailRepository:
                 account_id=checkpoint.account_id,
                 provider=checkpoint.provider,
                 cursor=checkpoint.cursor,
+                stage=checkpoint.stage,
+                page_token=checkpoint.page_token,
+                progress_percent=checkpoint.progress_percent,
+                pending_emails=checkpoint.pending_emails,
+                failed_count=checkpoint.failed_count,
+                coverage_label=checkpoint.coverage_label,
                 status=checkpoint.status,
                 emails_synced=checkpoint.emails_synced,
                 last_synced_at=checkpoint.last_synced_at,
@@ -899,6 +911,12 @@ class EmailRepository:
             db.add(row)
         else:
             row.cursor = checkpoint.cursor
+            row.stage = checkpoint.stage
+            row.page_token = checkpoint.page_token
+            row.progress_percent = checkpoint.progress_percent
+            row.pending_emails = checkpoint.pending_emails
+            row.failed_count = checkpoint.failed_count
+            row.coverage_label = checkpoint.coverage_label
             row.status = checkpoint.status
             row.emails_synced = checkpoint.emails_synced
             row.last_synced_at = checkpoint.last_synced_at

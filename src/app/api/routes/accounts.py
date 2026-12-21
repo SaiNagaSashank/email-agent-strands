@@ -8,9 +8,11 @@ from fastapi import APIRouter, Depends, status
 
 from app.api.deps import AppContainer, get_container, require_user_id
 from app.api.schemas import (
+    BedrockConsentRequest,
     ConnectAccountRequest,
     CreateUserRequest,
     ReconnectAccountRequest,
+    RemoveAccountRequest,
 )
 
 router = APIRouter(prefix="/api/v1", tags=["accounts"])
@@ -40,6 +42,40 @@ async def auth_me(
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
     return container.accounts.get_user(user_id).model_dump(mode="json")
+
+
+@router.get("/auth/bedrock-consent")
+async def get_bedrock_consent(
+    user_id: str = Depends(require_user_id),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    return {
+        "bedrock_gmail_authorized": container.workspace.is_bedrock_gmail_authorized(
+            user_id=user_id
+        ),
+        "notice": (
+            "Relevant email content will be processed by AWS Bedrock when the live AI "
+            "assistant is enabled. Disabled by default."
+        ),
+    }
+
+
+@router.post("/auth/bedrock-consent")
+async def set_bedrock_consent(
+    payload: BedrockConsentRequest,
+    user_id: str = Depends(require_user_id),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    authorized = container.workspace.set_bedrock_gmail_authorized(
+        user_id=user_id, authorized=payload.authorized
+    )
+    return {
+        "bedrock_gmail_authorized": authorized,
+        "notice": (
+            "Relevant email content will be processed by AWS Bedrock when the live AI "
+            "assistant is enabled."
+        ),
+    }
 
 
 @router.post("/accounts", status_code=status.HTTP_201_CREATED)
@@ -107,6 +143,27 @@ async def reconnect_account(
     )
     return {
         "account": account.model_dump(mode="json"),
+        "clear_summary": asdict(summary) if summary is not None else None,
+    }
+
+
+@router.delete("/accounts/{account_id}")
+async def remove_account(
+    account_id: str,
+    payload: RemoveAccountRequest | None = None,
+    user_id: str = Depends(require_user_id),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    req = payload or RemoveAccountRequest()
+    outcome, summary = await container.accounts.remove_account(
+        user_id=user_id,
+        account_id=account_id,
+        retention_action=req.retention_action,
+        confirm_clear=req.confirm_clear,
+    )
+    return {
+        "account_id": account_id,
+        "outcome": outcome,
         "clear_summary": asdict(summary) if summary is not None else None,
     }
 

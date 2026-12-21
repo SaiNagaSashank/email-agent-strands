@@ -9,6 +9,16 @@ This directory defines the stable service contracts between the application foun
 3. **No competing production adapters:** Step 1A uses mocks and contract stubs only. Production Strands, Cognee, Mem0, and SeaweedFS adapters plug into these contracts in Step 2.
 4. **Read-only email access:** Email connectors in Step 1A are strictly read-only (`gmail.readonly` minimum scope) and never send, delete, archive, or modify external emails.
 
+## Single-Active-Gmail Cleanup Order (Coordinated with Codex)
+
+When replacing an active Gmail account with a different account, the backend enforces this strict order before activating the new workspace:
+
+1. Verify the new account identity (`users/me/profile`).
+2. Require explicit user confirmation (`confirm_clear=True`).
+3. Cancel and invalidate all background jobs belonging to the previous account.
+4. Clear memory namespaces (`MemoryLifecycleService.clear_account_memories`), object storage prefixes (`ObjectStorageProvider.delete_account_prefix`), and local SQLite metadata (`emails`, `threads`, `attachments`, `checkpoints`, `sessions`, `messages`, `oauth_tokens`).
+5. Activate the new account workspace **only if cleanup succeeds**. If cleanup fails, block activation until resolved.
+
 ## Contracts
 
 - [Agent Service Contract](agent-service.md)

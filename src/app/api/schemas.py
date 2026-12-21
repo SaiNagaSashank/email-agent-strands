@@ -35,6 +35,13 @@ class ReconnectAccountRequest(BaseModel):
     confirm_clear: bool = Field(default=False)
 
 
+class RemoveAccountRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    retention_action: RetentionAction = Field(default=RetentionAction.RETAIN)
+    confirm_clear: bool = Field(default=False)
+
+
 class AgentTurnRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -56,6 +63,20 @@ class GmailCallbackRequest(BaseModel):
     code: str = Field(min_length=1)
     state: str = Field(min_length=1)
     display_label: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+class ConfirmGmailSwitchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pending_switch_id: str = Field(min_length=1)
+    confirm_clear: bool = Field(default=False)
+    display_label: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+class BedrockConsentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    authorized: bool
 
 
 class CreateSessionRequest(BaseModel):

@@ -23,6 +23,13 @@ Every provider method receives an immutable `MemoryScope`:
 - `clear_namespace(scope) -> int`
 - `health_check() -> MemoryHealthStatus`
 
+## Provider Modes & Readiness
+
+Every provider reports an independent mode (`mock`, `live`, `unavailable`) and readiness status via `GET /api/v1/providers/status`:
+
+- `mock_cognee` / `mock_mem0`: `mode="mock"`, `ready=True` for local/synthetic validation.
+- `cognee` / `mem0`: `mode="unavailable"`, `ready=False` while Cognee/Mem0 deployment & persistence issues remain unresolved. Unverified memory providers must not be enabled for real Gmail data.
+
 ## Provider Switching & Deletion Rules
 
 - Switching active providers updates only the account/session pointer and marks `ProviderSyncStatus` as `out_of_sync`. It **never** deletes, merges, or transfers memories automatically.

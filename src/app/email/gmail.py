@@ -9,6 +9,7 @@ Strictly read-only (`gmail.readonly`): never sends, deletes, or modifies emails.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -152,6 +153,7 @@ class GmailOAuthConnector(EmailConnector):
         )
         self._redirect_uri = redirect_uri
         self._http_client = http_client
+        self._owned_client: httpx.AsyncClient | None = None
         self._capabilities = EmailConnectorCapabilities(
             provider="gmail",
             is_mock=False,
@@ -175,6 +177,18 @@ class GmailOAuthConnector(EmailConnector):
 
     def is_configured(self) -> bool:
         return bool(self._client_id and self._client_secret and self._redirect_uri)
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._http_client is not None:
+            return self._http_client
+        if self._owned_client is None or self._owned_client.is_closed:
+            self._owned_client = httpx.AsyncClient(timeout=30.0)
+        return self._owned_client
+
+    async def aclose(self) -> None:
+        if self._owned_client is not None and not self._owned_client.is_closed:
+            await self._owned_client.aclose()
+            self._owned_client = None
 
     def _require_oauth_config(self) -> tuple[str, str, str]:
         if not self._client_id or not self._client_secret:
@@ -218,7 +232,7 @@ class GmailOAuthConnector(EmailConnector):
                 "response_type": "code",
                 "scope": GMAIL_READONLY_SCOPE,
                 "access_type": "offline",
-                "prompt": "consent",
+                "prompt": "consent select_account",
                 "include_granted_scopes": "true",
                 "state": state_token,
             }
@@ -232,11 +246,13 @@ class GmailOAuthConnector(EmailConnector):
         }
 
     async def _post_token_endpoint(self, data: dict[str, str]) -> dict[str, Any]:
-        if self._http_client is not None:
-            resp = await self._http_client.post(GOOGLE_TOKEN_URL, data=data, timeout=20.0)
-        else:
-            async with httpx.AsyncClient(timeout=20.0) as client:
-                resp = await client.post(GOOGLE_TOKEN_URL, data=data)
+        client = self._get_http_client()
+        try:
+            resp = await client.post(GOOGLE_TOKEN_URL, data=data, timeout=30.0)
+        except httpx.HTTPError as exc:
+            raise ProviderUnavailableError(
+                f"Gmail OAuth network error ({type(exc).__name__}); please retry."
+            ) from exc
 
         if resp.status_code >= 400:
             err_code = ""
@@ -260,12 +276,20 @@ class GmailOAuthConnector(EmailConnector):
         access_token = await self._get_valid_access_token(user_id=user_id, account_id=account_id)
         url = f"{GMAIL_API_BASE}{path}"
         headers = {"Authorization": f"Bearer {access_token}"}
+        client = self._get_http_client()
 
         async def _do_get(hdrs: dict[str, str]) -> httpx.Response:
-            if self._http_client is not None:
-                return await self._http_client.get(url, headers=hdrs, params=params, timeout=20.0)
-            async with httpx.AsyncClient(timeout=20.0) as client:
-                return await client.get(url, headers=hdrs, params=params)
+            last_exc: Exception | None = None
+            for attempt in range(3):
+                try:
+                    return await client.get(url, headers=hdrs, params=params, timeout=30.0)
+                except (httpx.TransportError, httpx.TimeoutException) as exc:
+                    last_exc = exc
+                    if attempt < 2:
+                        await asyncio.sleep(0.25 * (attempt + 1))
+            raise ProviderUnavailableError(
+                f"Gmail API network error ({type(last_exc).__name__}) while fetching {path}; please retry."
+            ) from last_exc
 
         resp = await _do_get(headers)
         if resp.status_code == 401:
@@ -321,11 +345,13 @@ class GmailOAuthConnector(EmailConnector):
         # Verify actual Gmail account identity via /users/me/profile
         profile_url = f"{GMAIL_API_BASE}/users/me/profile"
         headers = {"Authorization": f"Bearer {access_token}"}
-        if self._http_client is not None:
-            prof_resp = await self._http_client.get(profile_url, headers=headers, timeout=20.0)
-        else:
-            async with httpx.AsyncClient(timeout=20.0) as client:
-                prof_resp = await client.get(profile_url, headers=headers)
+        client = self._get_http_client()
+        try:
+            prof_resp = await client.get(profile_url, headers=headers, timeout=30.0)
+        except httpx.HTTPError as exc:
+            raise ProviderUnavailableError(
+                f"Failed to contact Gmail profile endpoint ({type(exc).__name__}); please retry."
+            ) from exc
         if prof_resp.status_code >= 400:
             raise AuthenticationError("Failed to verify Gmail account identity")
 
@@ -683,3 +709,112 @@ class GmailOAuthConnector(EmailConnector):
                 )
             )
         return ConnectorSyncBatch(threads=threads, next_cursor=latest_history_id or None)
+
+    async def sync_progressive_stage(
+        self,
+        *,
+        user_id: str,
+        account_id: str,
+        stage: str,
+        page_token: str | None = None,
+        cursor: str | None = None,
+        batch_size: int = 25,
+    ) -> dict[str, Any]:
+        """Execute one resumable progressive sync batch.
+
+        Stages: ``latest_100`` -> ``recent_30d`` -> ``historical`` -> ``completed`` (``incremental``).
+        """
+        _, profile = await self._gmail_get(
+            user_id=user_id, account_id=account_id, path="/users/me/profile"
+        )
+        latest_history_id = str(profile.get("historyId") or cursor or "")
+        current_stage = "latest_100" if stage in ("", "idle") else stage
+
+        if current_stage in ("completed", "incremental") and cursor:
+            batch = await self.sync_incremental(
+                user_id=user_id, account_id=account_id, cursor=cursor
+            )
+            return {
+                "threads": batch.threads,
+                "next_cursor": batch.next_cursor or latest_history_id,
+                "next_stage": "completed",
+                "next_page_token": None,
+                "progress_percent": 100,
+                "pending_emails": 0,
+                "failed_count": 0,
+                "coverage_label": "Full history synced (incremental active)",
+            }
+
+        params: dict[str, Any] = {"maxResults": min(batch_size, 100)}
+        if page_token:
+            params["pageToken"] = page_token
+        if current_stage == "recent_30d":
+            params["q"] = "newer_than:30d"
+        elif current_stage == "historical":
+            params["q"] = "older_than:30d"
+
+        _, listed = await self._gmail_get(
+            user_id=user_id,
+            account_id=account_id,
+            path="/users/me/threads",
+            params=params,
+        )
+        thread_ids = [str(t["id"]) for t in (listed.get("threads") or []) if t.get("id")]
+        next_page = str(listed["nextPageToken"]) if listed.get("nextPageToken") else None
+        est_total = int(listed.get("resultSizeEstimate") or len(thread_ids))
+
+        threads: list[ConnectorThreadPayload] = []
+        failed_count = 0
+        for tid in thread_ids:
+            try:
+                threads.append(
+                    await self.get_thread(
+                        user_id=user_id, account_id=account_id, external_thread_id=tid
+                    )
+                )
+            except Exception:
+                failed_count += 1
+
+        if current_stage == "latest_100":
+            next_stage = "recent_30d"
+            next_page_token = None
+            progress = 35
+            pending = max(0, est_total - len(thread_ids))
+            coverage = "Latest batch synced; recent 30 days & historical pending"
+        elif current_stage == "recent_30d":
+            if next_page:
+                next_stage = "recent_30d"
+                next_page_token = next_page
+                progress = 55
+                pending = max(1, est_total - len(thread_ids))
+                coverage = "Syncing recent 30 days..."
+            else:
+                next_stage = "historical"
+                next_page_token = None
+                progress = 70
+                pending = 1
+                coverage = "Recent 30 days synced; historical emails pending"
+        else:  # historical
+            if next_page:
+                next_stage = "historical"
+                next_page_token = next_page
+                progress = 85
+                pending = max(1, est_total - len(thread_ids))
+                coverage = "Syncing historical emails..."
+            else:
+                next_stage = "completed"
+                next_page_token = None
+                progress = 100
+                pending = 0
+                coverage = "Full history synced (incremental active)"
+
+        return {
+            "threads": threads,
+            "next_cursor": latest_history_id or None,
+            "next_stage": next_stage,
+            "next_page_token": next_page_token,
+            "progress_percent": progress,
+            "pending_emails": pending,
+            "failed_count": failed_count,
+            "coverage_label": coverage,
+        }

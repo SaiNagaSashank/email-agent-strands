@@ -85,7 +85,7 @@ class EmailAttachment(BaseModel):
 
 
 class EmailSyncCheckpoint(BaseModel):
-    """Incremental synchronization checkpoint for one connected email account."""
+    """Resumable progressive + incremental sync checkpoint for one account."""
 
     model_config = ConfigDict(extra="forbid", from_attributes=True)
 
@@ -94,6 +94,12 @@ class EmailSyncCheckpoint(BaseModel):
     account_id: str = Field(min_length=1)
     provider: str = Field(min_length=1, max_length=64)
     cursor: str | None = Field(default=None, max_length=255)
+    stage: str = Field(default="idle", max_length=32)
+    page_token: str | None = Field(default=None, max_length=512)
+    progress_percent: int = Field(default=0, ge=0, le=100)
+    pending_emails: int = Field(default=0, ge=0)
+    failed_count: int = Field(default=0, ge=0)
+    coverage_label: str = Field(default="Not synced yet", max_length=255)
     status: str = Field(default="idle", max_length=32)
     emails_synced: int = Field(default=0, ge=0)
     last_synced_at: datetime | None = Field(default=None)

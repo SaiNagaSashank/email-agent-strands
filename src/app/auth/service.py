@@ -78,11 +78,15 @@ class AccountService:
         storage: ObjectStorageProvider,
         *,
         default_memory_provider: str,
+        workspace: "WorkspaceCoordinator | None" = None,
     ) -> None:
+        from app.auth.workspace import WorkspaceCoordinator
+
         self._db = db
         self._memory_lifecycle = memory_lifecycle
         self._storage = storage
         self._default_memory_provider = default_memory_provider
+        self._workspace = workspace or WorkspaceCoordinator(db)
         self._users = UserRepository()
         self._accounts = AccountRepository()
         self._sessions = SessionRepository()
@@ -135,6 +139,16 @@ class AccountService:
         with self._db.session() as db:
             if self._users.get_by_id(db, user_id) is None:
                 raise NotFoundError("User not found")
+            if provider == "gmail":
+                existing_gmail = [
+                    a
+                    for a in self._accounts.list_for_user(db, user_id=user_id)
+                    if a.provider == "gmail" and a.status in (AccountStatus.ACTIVE, AccountStatus.CLEARING)
+                ]
+                if existing_gmail:
+                    raise ConflictError(
+                        "Only one real Gmail account may be active at a time; replace the existing account first."
+                    )
             account = self._accounts.create(
                 db,
                 ConnectedAccount(
@@ -155,6 +169,10 @@ class AccountService:
         )
         if set_active:
             self._active_account_by_user[user_id] = account.account_id
+            if provider == "gmail":
+                self._workspace.mark_active_account(
+                    user_id=user_id, account_id=account.account_id
+                )
         logger.info(
             "account_connected",
             user_id=user_id,
@@ -260,6 +278,127 @@ class AccountService:
             retention_action=retention_action.value,
         )
         return account, clear_summary
+
+    async def remove_account(
+        self,
+        *,
+        user_id: str,
+        account_id: str,
+        retention_action: RetentionAction = RetentionAction.RETAIN,
+        confirm_clear: bool = False,
+    ) -> tuple[str, AccountClearSummary | None]:
+        """Remove an account from active/disconnected views.
+
+        - ``RETAIN`` archives the account record so local emails, conversations,
+          and memories remain preserved in the database without touching Gmail.
+        - ``CLEAR`` requires ``confirm_clear=True``, clears all local data for
+          this account only, and deletes the account record.
+        """
+        self.get_account(user_id=user_id, account_id=account_id)
+        if self._active_account_by_user.get(user_id) == account_id:
+            self._active_account_by_user.pop(user_id, None)
+
+        if retention_action == RetentionAction.CLEAR:
+            if not confirm_clear:
+                raise ConflictError(
+                    "Explicit confirmation (confirm_clear=true) is required before clearing account data"
+                )
+            summary = await self.clear_account_data(user_id=user_id, account_id=account_id)
+            with self._db.session() as db:
+                from app.db.orm import ConnectedAccountORM
+
+                db.execute(
+                    delete(ConnectedAccountORM).where(
+                        ConnectedAccountORM.user_id == user_id,
+                        ConnectedAccountORM.account_id == account_id,
+                    )
+                )
+            logger.info("account_removed_and_cleared", user_id=user_id, account_id=account_id)
+            return ("cleared_and_deleted", summary)
+
+        with self._db.session() as db:
+            self._accounts.update_state(
+                db,
+                user_id=user_id,
+                account_id=account_id,
+                status=AccountStatus.ARCHIVED,
+                disconnected_at=utc_now(),
+            )
+            db.execute(
+                delete(OAuthTokenORM).where(
+                    OAuthTokenORM.user_id == user_id,
+                    OAuthTokenORM.account_id == account_id,
+                )
+            )
+        logger.info("account_removed_retained_data", user_id=user_id, account_id=account_id)
+        return ("archived_data_retained", None)
+
+    async def replace_active_gmail_account(
+        self,
+        *,
+        user_id: str,
+        previous_account_id: str,
+        new_email_address: str,
+        display_label: str | None = None,
+    ) -> tuple[ConnectedAccount, AccountClearSummary]:
+        """Atomically cancel jobs, clear previous Gmail account data, and activate new one.
+
+        If cleanup fails, the previous account remains in ``CLEARING`` state and
+        the new workspace is NOT activated.
+        """
+        from app.jobs.service import BackgroundJobService
+
+        self.get_account(user_id=user_id, account_id=previous_account_id)
+        BackgroundJobService(self._db).cancel_all_for_account(
+            user_id=user_id, account_id=previous_account_id
+        )
+        with self._db.session() as db:
+            self._accounts.update_state(
+                db,
+                user_id=user_id,
+                account_id=previous_account_id,
+                status=AccountStatus.CLEARING,
+            )
+
+        try:
+            summary_holder: list[AccountClearSummary] = []
+
+            async def _cleanup() -> None:
+                _, summary = await self.remove_account(
+                    user_id=user_id,
+                    account_id=previous_account_id,
+                    retention_action=RetentionAction.CLEAR,
+                    confirm_clear=True,
+                )
+                assert summary is not None
+                summary_holder.append(summary)
+
+            await self._workspace.execute_reset_and_activate(
+                user_id=user_id,
+                previous_account_id=previous_account_id,
+                new_account_id=None,
+                cleanup_fn=_cleanup,
+            )
+            summary = summary_holder[0]
+        except Exception as exc:
+            logger.error(
+                "account_replacement_cleanup_failed",
+                user_id=user_id,
+                previous_account_id=previous_account_id,
+                error=type(exc).__name__,
+            )
+            raise ConflictError(
+                "Previous account cleanup failed; new workspace is blocked until resolved."
+            ) from exc
+
+        new_account = self.connect_account(
+            user_id=user_id,
+            display_label=display_label or f"Gmail ({new_email_address})",
+            provider="gmail",
+            external_account_id=new_email_address,
+            email=new_email_address,
+        )
+        return new_account, summary
 
     async def clear_account_data(self, *, user_id: str, account_id: str) -> AccountClearSummary:
         """Delete all retained data belonging ONLY to ``(user_id, account_id)``."""

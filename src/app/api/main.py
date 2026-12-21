@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.deps import build_container
-from app.api.routes import accounts, email, health, jobs, memory, sessions
+from app.api.routes import accounts, email, health, jobs, memory, providers, sessions
 from app.config import Settings, get_settings
 from app.errors import (
     AccountInactiveError,
@@ -49,6 +49,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
+            await container.gmail_connector.aclose()
             container.db.dispose()
             logger.info("application_stopped", app_name=app_settings.app_name)
 
@@ -90,6 +91,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(memory.router)
     app.include_router(email.router)
     app.include_router(jobs.router)
+    app.include_router(providers.router)
 
     return app
 
@@ -114,3 +116,15 @@ def _register_exception_handlers(app: FastAPI) -> None:
             )
 
         app.add_exception_handler(exc_type, _handler)
+
+    async def _unhandled_handler(_: Request, exc: Exception) -> JSONResponse:
+        logger.error("unhandled_application_error", error_type=type(exc).__name__)
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={
+                "error": type(exc).__name__,
+                "detail": f"Unexpected server error ({type(exc).__name__}). Check server logs for details.",
+            },
+        )
+
+    app.add_exception_handler(Exception, _unhandled_handler)

@@ -24,6 +24,7 @@ def new_id(prefix: str) -> str:
 class AccountStatus(StrEnum):
     ACTIVE = "active"
     DISCONNECTED = "disconnected"
+    ARCHIVED = "archived"
     CLEARING = "clearing"
 
 

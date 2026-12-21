@@ -332,6 +332,12 @@ class EmailSyncCheckpointORM(Base):
     )
     provider: Mapped[str] = mapped_column(String(64), nullable=False)
     cursor: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    stage: Mapped[str] = mapped_column(String(32), nullable=False, default="idle")
+    page_token: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    progress_percent: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    pending_emails: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    failed_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    coverage_label: Mapped[str] = mapped_column(String(255), nullable=False, default="Not synced yet")
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="idle")
     emails_synced: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -420,4 +426,34 @@ class OAuthTokenORM(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="active")
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+
+class PendingAccountSwitchORM(Base):
+    __tablename__ = "pending_account_switches"
+    __table_args__ = (Index("ix_pending_switch_user", "user_id"),)
+
+    switch_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False
+    )
+    previous_account_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    new_email_address: Mapped[str] = mapped_column(String(320), nullable=False)
+    encrypted_access_token: Mapped[str] = mapped_column(Text, nullable=False)
+    encrypted_refresh_token: Mapped[str | None] = mapped_column(Text, nullable=True)
+    scope: Mapped[str] = mapped_column(String(500), nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+
+class WorkspaceLeaseORM(Base):
+    __tablename__ = "workspace_leases"
+
+    user_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("users.user_id", ondelete="CASCADE"), primary_key=True
+    )
+    active_account_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    pending_reset_account_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    generation: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    bedrock_gmail_authorized: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)

@@ -19,7 +19,7 @@ export interface ConnectedAccount {
   provider: string;
   display_label: string;
   email: string | null;
-  status: "active" | "disconnected" | "clearing";
+  status: "active" | "disconnected" | "archived" | "clearing";
   retention_policy: string;
   active_memory_provider: string;
   last_connected_at: string;
@@ -63,6 +63,12 @@ export interface EmailSyncCheckpoint {
   checkpoint_id: string;
   provider: string;
   cursor: string | null;
+  stage: string;
+  page_token: string | null;
+  progress_percent: number;
+  pending_emails: number;
+  failed_count: number;
+  coverage_label: string;
   status: string;
   emails_synced: number;
   last_synced_at: string | null;
@@ -85,12 +91,54 @@ export interface AgentSession {
   created_at: string;
 }
 
+export interface SourceReference {
+  email_id: string;
+  thread_id: string;
+  subject: string;
+  sender: string;
+  sent_at: string;
+  attachment_id?: string | null;
+  filename?: string | null;
+}
+
 export interface SessionMessage {
   message_id: string;
   role: "user" | "assistant" | "system" | "tool";
   content: string;
   memory_provider: string | null;
+  metadata?: { sources?: SourceReference[] };
   created_at: string;
+}
+
+export interface ProvidersStatusReport {
+  agent: {
+    provider_name: string;
+    mode: string;
+    healthy: boolean;
+    ready: boolean;
+    status: string;
+    reason?: string | null;
+  };
+  memory: Record<
+    string,
+    {
+      provider_name: string;
+      mode: string;
+      healthy: boolean;
+      ready: boolean;
+      status: string;
+      is_mock: boolean;
+      details?: Record<string, unknown>;
+    }
+  >;
+  object_storage: {
+    provider: string;
+    mode: string;
+    healthy: boolean;
+    ready: boolean;
+    status: string;
+  };
+  email: Record<string, { provider: string; mode: string; ready: boolean }>;
 }
 
 export interface ProviderCapability {

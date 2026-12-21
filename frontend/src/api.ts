@@ -7,7 +7,9 @@ import type {
   EmailThread,
   GmailAuthorizeResponse,
   ProviderCapability,
+  ProvidersStatusReport,
   SessionMessage,
+  SourceReference,
   SyncStatusItem,
   User,
 } from "./types";
@@ -31,8 +33,15 @@ async function request<T>(
   }
   const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail || `Request failed (${res.status})`);
+    let detail = res.statusText || `Request failed (${res.status})`;
+    try {
+      const err = (await res.json()) as { detail?: string; error?: string };
+      detail = err.detail || err.error || detail;
+    } catch {
+      const text = await res.text().catch(() => "");
+      if (text) detail = text.slice(0, 300);
+    }
+    throw new Error(detail);
   }
   return res.json() as Promise<T>;
 }
@@ -44,6 +53,18 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ display_name: displayName, email }),
     }),
+  getBedrockConsent: (accessToken: string) =>
+    request<{ bedrock_gmail_authorized: boolean; notice: string }>(
+      "/api/v1/auth/bedrock-consent",
+      {},
+      { accessToken },
+    ),
+  setBedrockConsent: (accessToken: string, authorized: boolean) =>
+    request<{ bedrock_gmail_authorized: boolean; notice: string }>(
+      "/api/v1/auth/bedrock-consent",
+      { method: "POST", body: JSON.stringify({ authorized }) },
+      { accessToken },
+    ),
   listAccounts: (accessToken: string) =>
     request<ConnectedAccount[]>("/api/v1/accounts", {}, { accessToken }),
   connectAccount: (
@@ -84,6 +105,23 @@ export const api = {
       },
       { accessToken },
     ),
+  removeAccount: (
+    accessToken: string,
+    accountId: string,
+    retentionAction: "retain" | "clear",
+    confirmClear: boolean,
+  ) =>
+    request<{ account_id: string; outcome: string; clear_summary: Record<string, unknown> | null }>(
+      `/api/v1/accounts/${accountId}`,
+      {
+        method: "DELETE",
+        body: JSON.stringify({
+          retention_action: retentionAction,
+          confirm_clear: confirmClear,
+        }),
+      },
+      { accessToken },
+    ),
   listConnectors: () =>
     request<{ connectors: Record<string, unknown>[]; gmail_oauth_configured: boolean }>(
       "/api/v1/email/connectors",
@@ -95,9 +133,25 @@ export const api = {
       { accessToken },
     ),
   completeGmailCallback: (accessToken: string, code: string, state: string) =>
-    request<{ account: ConnectedAccount; verified_email: string; authorization_status: string }>(
+    request<{
+      status: "connected" | "confirmation_required";
+      account?: ConnectedAccount;
+      pending_switch_id?: string;
+      previous_account?: ConnectedAccount;
+      verified_email: string;
+      authorization_status?: string;
+    }>(
       "/api/v1/email/gmail/callback",
       { method: "POST", body: JSON.stringify({ code, state }) },
+      { accessToken },
+    ),
+  confirmGmailSwitch: (accessToken: string, pendingSwitchId: string, confirmClear: boolean) =>
+    request<{ status: string; account: ConnectedAccount; verified_email: string }>(
+      "/api/v1/email/gmail/confirm-switch",
+      {
+        method: "POST",
+        body: JSON.stringify({ pending_switch_id: pendingSwitchId, confirm_clear: confirmClear }),
+      },
       { accessToken },
     ),
   getGmailStatus: (accessToken: string, accountId: string) =>
@@ -141,6 +195,7 @@ export const api = {
   listJobs: (accessToken: string, accountId: string) =>
     request<BackgroundJob[]>("/api/v1/jobs", {}, { accessToken, accountId }),
   listProviders: () => request<ProviderCapability[]>("/api/v1/memory/providers"),
+  getProvidersStatus: () => request<ProvidersStatusReport>("/api/v1/providers/status"),
   switchProvider: (
     accessToken: string,
     accountId: string,
@@ -175,6 +230,7 @@ export const api = {
     request<{
       user_message: SessionMessage;
       assistant_message: SessionMessage;
+      sources: SourceReference[];
       memory_provider: string;
       namespace_key: string;
     }>(
@@ -182,4 +238,55 @@ export const api = {
       { method: "POST", body: JSON.stringify({ user_input: userInput }) },
       { accessToken, accountId },
     ),
+  streamTurn: async (
+    accessToken: string,
+    accountId: string,
+    sessionId: string,
+    userInput: string,
+    handlers: {
+      onStatus?: (stage: string) => void;
+      onDelta: (chunk: string) => void;
+      onSources: (sources: SourceReference[]) => void;
+      onDone: (payload: { user_message: SessionMessage; assistant_message: SessionMessage }) => void;
+    },
+  ) => {
+    const res = await fetch(`/api/v1/sessions/${sessionId}/turns/stream`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${accessToken}`,
+        "X-Account-Id": accountId,
+      },
+      body: JSON.stringify({ user_input: userInput }),
+    });
+    if (!res.ok || !res.body) {
+      const text = await res.text().catch(() => res.statusText);
+      throw new Error(text || `Stream failed (${res.status})`);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split("\n\n");
+      buffer = frames.pop() || "";
+      for (const frame of frames) {
+        let eventName = "message";
+        let dataStr = "";
+        for (const line of frame.split("\n")) {
+          if (line.startsWith("event:")) eventName = line.slice(6).trim();
+          else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
+        }
+        if (!dataStr) continue;
+        const parsed = JSON.parse(dataStr);
+        if (eventName === "status") handlers.onStatus?.(String(parsed.stage || ""));
+        else if (eventName === "delta") handlers.onDelta(String(parsed.text || ""));
+        else if (eventName === "sources") handlers.onSources(parsed.sources || []);
+        else if (eventName === "done") handlers.onDone(parsed);
+        else if (eventName === "error") throw new Error(parsed.detail || "Streaming error");
+      }
+    }
+  },
 };

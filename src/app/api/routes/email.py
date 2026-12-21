@@ -5,7 +5,14 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Query
 
 from app.api.deps import AppContainer, get_container, require_account_scope, require_user_id
-from app.api.schemas import GmailAuthorizeRequest, GmailCallbackRequest
+from app.api.schemas import (
+    ConfirmGmailSwitchRequest,
+    GmailAuthorizeRequest,
+    GmailCallbackRequest,
+)
+from app.db.orm import PendingAccountSwitchORM
+from app.errors import ConflictError, NotFoundError, ScopeIsolationError
+from app.models.account import AccountStatus, RetentionAction, new_id, utc_now
 
 router = APIRouter(prefix="/api/v1/email", tags=["email"])
 
@@ -58,21 +65,59 @@ async def gmail_callback(
         state=payload.state,
     )
     email_address = str(oauth_result["email_address"])
-    target_account_id = oauth_result.get("target_account_id")
-
-    if target_account_id:
-        account = container.accounts.get_account(
-            user_id=user_id, account_id=str(target_account_id)
-        )
-    else:
-        existing = [
+    gmail_accounts = [
+        a for a in container.accounts.list_accounts(user_id=user_id) if a.provider == "gmail"
+    ]
+    same_account = next(
+        (a for a in gmail_accounts if a.external_account_id == email_address),
+        None,
+    )
+    other_existing = next(
+        (
             a
-            for a in container.accounts.list_accounts(user_id=user_id)
-            if a.provider == "gmail" and a.external_account_id == email_address
-        ]
-        if existing:
-            account = existing[0]
-        else:
+            for a in gmail_accounts
+            if a.external_account_id != email_address
+            and a.status in (AccountStatus.ACTIVE, AccountStatus.DISCONNECTED, AccountStatus.CLEARING)
+        ),
+        None,
+    )
+
+    # Different Gmail account exists -> require explicit confirmation before clearing it
+    if other_existing is not None:
+        switch_id = new_id("sw")
+        enc_access = container.token_cipher.encrypt(str(oauth_result["access_token"]))
+        raw_refresh = oauth_result.get("refresh_token")
+        enc_refresh = container.token_cipher.encrypt(str(raw_refresh)) if raw_refresh else None
+        with container.db.session() as db:
+            db.add(
+                PendingAccountSwitchORM(
+                    switch_id=switch_id,
+                    user_id=user_id,
+                    previous_account_id=other_existing.account_id,
+                    new_email_address=email_address,
+                    encrypted_access_token=enc_access,
+                    encrypted_refresh_token=enc_refresh,
+                    scope=str(oauth_result["scope"]),
+                    expires_at=oauth_result.get("expires_at"),
+                    created_at=utc_now(),
+                )
+            )
+        return {
+            "status": "confirmation_required",
+            "pending_switch_id": switch_id,
+            "previous_account": other_existing.model_dump(mode="json"),
+            "verified_email": email_address,
+        }
+
+    if same_account is not None:
+        if same_account.status == AccountStatus.ARCHIVED:
+            # Previously removed account starts fresh synchronization
+            await container.accounts.remove_account(
+                user_id=user_id,
+                account_id=same_account.account_id,
+                retention_action=RetentionAction.CLEAR,
+                confirm_clear=True,
+            )
             account = container.accounts.connect_account(
                 user_id=user_id,
                 display_label=payload.display_label or f"Gmail ({email_address})",
@@ -80,6 +125,22 @@ async def gmail_callback(
                 external_account_id=email_address,
                 email=email_address,
             )
+        elif same_account.status != AccountStatus.ACTIVE:
+            account, _ = await container.accounts.reconnect_account(
+                user_id=user_id,
+                account_id=same_account.account_id,
+                retention_action=RetentionAction.RETAIN,
+            )
+        else:
+            account = same_account
+    else:
+        account = container.accounts.connect_account(
+            user_id=user_id,
+            display_label=payload.display_label or f"Gmail ({email_address})",
+            provider="gmail",
+            external_account_id=email_address,
+            email=email_address,
+        )
 
     container.gmail_connector.save_account_tokens(
         user_id=user_id,
@@ -91,10 +152,73 @@ async def gmail_callback(
         expires_at=oauth_result.get("expires_at"),
     )
     return {
+        "status": "connected",
         "account": account.model_dump(mode="json"),
         "verified_email": email_address,
         "authorization_status": container.gmail_connector.get_token_status(
             user_id=user_id, account_id=account.account_id
+        ),
+    }
+
+
+@router.post("/gmail/confirm-switch")
+async def confirm_gmail_switch(
+    payload: ConfirmGmailSwitchRequest,
+    user_id: str = Depends(require_user_id),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    if not payload.confirm_clear:
+        raise ConflictError(
+            "Explicit confirmation (confirm_clear=true) is required to clear the previous Gmail account."
+        )
+    with container.db.session() as db:
+        row = db.get(PendingAccountSwitchORM, payload.pending_switch_id)
+        if row is None:
+            raise NotFoundError("Pending Gmail account switch not found")
+        if row.user_id != user_id:
+            raise ScopeIsolationError("Pending switch does not belong to the authenticated user")
+        prev_account_id = row.previous_account_id
+        new_email = row.new_email_address
+        access_token = container.token_cipher.decrypt(row.encrypted_access_token)
+        refresh_token = (
+            container.token_cipher.decrypt(row.encrypted_refresh_token)
+            if row.encrypted_refresh_token
+            else None
+        )
+        scope = row.scope
+        expires_at = row.expires_at
+
+    new_account, clear_summary = await container.accounts.replace_active_gmail_account(
+        user_id=user_id,
+        previous_account_id=prev_account_id,
+        new_email_address=new_email,
+        display_label=payload.display_label,
+    )
+    container.gmail_connector.save_account_tokens(
+        user_id=user_id,
+        account_id=new_account.account_id,
+        external_account_id=new_email,
+        access_token=access_token,
+        refresh_token=refresh_token,
+        scope=scope,
+        expires_at=expires_at,
+    )
+    with container.db.session() as db:
+        row = db.get(PendingAccountSwitchORM, payload.pending_switch_id)
+        if row is not None:
+            db.delete(row)
+
+    return {
+        "status": "connected",
+        "account": new_account.model_dump(mode="json"),
+        "verified_email": new_email,
+        "previous_cleared": {
+            "emails_deleted": clear_summary.emails_deleted,
+            "threads_deleted": clear_summary.threads_deleted,
+            "jobs_deleted": clear_summary.jobs_deleted,
+        },
+        "authorization_status": container.gmail_connector.get_token_status(
+            user_id=user_id, account_id=new_account.account_id
         ),
     }
 
