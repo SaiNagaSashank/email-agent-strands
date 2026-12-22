@@ -146,15 +146,24 @@ class LiveStrandsAgentAdapter(AgentService):
             allow_live_llm_for_gmail=self._allow_gmail,
         )
         try:
-            async for evt in self._inner.stream_turn(
-                user_id=user_id,
-                account_id=account_id,
-                session_id=session_id,
-                user_input=user_input,
-                top_k=top_k,
-                remember_input=remember_input,
-                cancel_signal=cancel_signal,
-            ):
+            lease = self._workspace.get_lease(user_id=user_id)
+            if lease is not None and lease.account_id != account_id:
+                raise ScopeIsolationError("Active workspace lease does not match account")
+            def source():
+                return self._inner.stream_turn(
+                    user_id=user_id,
+                    account_id=account_id,
+                    session_id=session_id,
+                    user_input=user_input,
+                    top_k=top_k,
+                    remember_input=remember_input,
+                    cancel_signal=cancel_signal,
+                )
+
+            fenced_stream = (
+                self._workspace.stream_fenced_write(lease, source) if lease is not None else source()
+            )
+            async for evt in fenced_stream:
                 data = dict(evt.data)
                 if evt.event == "status" and "stream_mode" not in data:
                     data["stream_mode"] = "upstream_bedrock"

@@ -10,21 +10,26 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib.metadata
 import json
+import re
 import shutil
 import sqlite3
+import stat
 import tempfile
 import zipfile
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Awaitable, Callable
 
 from sqlalchemy import delete, select
 
+from app.auth.security import TokenCipher
 from app.db.base import DatabaseManager
 from app.db.orm import (
     AgentSessionORM,
+    AuthoritativeMemoryDeletionORM,
     ArtifactMetadataORM,
     ConnectedAccountORM,
     EmailAttachmentORM,
@@ -54,7 +59,139 @@ from app.storage.base import ObjectStorageProvider
 
 logger = get_logger(__name__)
 
-SNAPSHOT_FORMAT = "strands-workspace-snapshot-v1"
+SNAPSHOT_FORMAT = "strands-workspace-snapshot-v2"
+SNAPSHOT_SCHEMA_VERSION = "0004_authoritative_memory_deletions"
+MAX_SNAPSHOT_FILES = 10_000
+MAX_SNAPSHOT_UNCOMPRESSED_BYTES = 8 * 1024 * 1024 * 1024
+
+
+def _provider_versions() -> dict[str, str]:
+    versions: dict[str, str] = {}
+    for package in ("cognee", "mem0ai", "qdrant-client", "lancedb", "real-ladybug"):
+        try:
+            versions[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            versions[package] = "not-installed"
+    return versions
+
+
+def _safe_metadata(value: Any) -> Any:
+    """Remove credential-shaped keys from serialized application metadata."""
+    blocked = {
+        "access_token", "refresh_token", "client_secret", "client_secret_key",
+        "api_key", "authorization", "password", "private_key", "secret_key",
+        "aws_bearer_token_bedrock", "seaweedfs_access_key", "seaweedfs_secret_key",
+    }
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for key, child in value.items():
+            normalized = re.sub(r"[^a-z0-9]+", "_", str(key).casefold()).strip("_")
+            if normalized in blocked:
+                continue
+            cleaned[str(key)] = _safe_metadata(child)
+        return cleaned
+    if isinstance(value, list):
+        return [_safe_metadata(child) for child in value]
+    return value
+
+
+def _safe_extract_zip(bundle: Path, destination: Path) -> set[str]:
+    """Extract a bounded ZIP without allowing traversal, links, or duplicate paths."""
+    destination = destination.resolve()
+    extracted: set[str] = set()
+    total_size = 0
+    with zipfile.ZipFile(bundle, "r") as archive:
+        members = archive.infolist()
+        if len(members) > MAX_SNAPSHOT_FILES:
+            raise RuntimeError("Snapshot contains too many files")
+        for info in members:
+            raw_name = info.filename
+            if not raw_name or "\\" in raw_name or "\x00" in raw_name:
+                raise RuntimeError("Snapshot contains an unsafe archive path")
+            rel = PurePosixPath(raw_name)
+            if rel.is_absolute() or any(part in {"", ".", ".."} for part in rel.parts):
+                raise RuntimeError("Snapshot contains an unsafe archive path")
+            if rel.parts and ":" in rel.parts[0]:
+                raise RuntimeError("Snapshot contains a drive-qualified archive path")
+            normalized = rel.as_posix().rstrip("/")
+            if not normalized:
+                continue
+            target = (destination / Path(*rel.parts)).resolve()
+            if not target.is_relative_to(destination):
+                raise RuntimeError("Snapshot archive path escapes the restore stage")
+            mode = (info.external_attr >> 16) & 0xFFFF
+            if stat.S_ISLNK(mode):
+                raise RuntimeError("Snapshot archive links are not allowed")
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            if normalized in extracted:
+                raise RuntimeError("Snapshot contains duplicate archive paths")
+            total_size += info.file_size
+            if info.file_size < 0 or total_size > MAX_SNAPSHOT_UNCOMPRESSED_BYTES:
+                raise RuntimeError("Snapshot exceeds the configured extraction size limit")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(info, "r") as source, target.open("xb") as output:
+                shutil.copyfileobj(source, output, length=1024 * 1024)
+            if target.stat().st_size != info.file_size:
+                raise RuntimeError("Snapshot member size changed during extraction")
+            extracted.add(normalized)
+    return extracted
+
+
+def _install_provider_trees(
+    source_roots: dict[str, Path], destinations: dict[str, Path], *, operation_id: str
+) -> list[tuple[Path, Path | None]]:
+    """Stage on destination volumes, then atomically replace each provider root."""
+    prepared: list[tuple[Path, Path, Path | None]] = []
+    installed: list[tuple[Path, Path | None]] = []
+    try:
+        for label, source in source_roots.items():
+            destination = destinations[label]
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            staged = destination.parent / f".{destination.name}.{operation_id}.restore-stage"
+            backup = destination.parent / f".{destination.name}.{operation_id}.restore-backup"
+            if staged.exists():
+                shutil.rmtree(staged)
+            if backup.exists():
+                raise RuntimeError(f"Unresolved previous restore backup exists for {label}")
+            shutil.copytree(source, staged)
+            prepared.append((destination, staged, backup if destination.exists() else None))
+        for destination, staged, backup in prepared:
+            if backup is not None:
+                os.replace(destination, backup)
+            try:
+                os.replace(staged, destination)
+            except Exception:
+                if backup is not None and backup.exists() and not destination.exists():
+                    os.replace(backup, destination)
+                raise
+            installed.append((destination, backup))
+        return installed
+    except Exception:
+        for destination, backup in reversed(installed):
+            if destination.exists():
+                shutil.rmtree(destination)
+            if backup is not None and backup.exists():
+                os.replace(backup, destination)
+        for _, staged, _ in prepared:
+            if staged.exists():
+                shutil.rmtree(staged)
+        raise
+
+
+def _rollback_provider_trees(installed: list[tuple[Path, Path | None]]) -> None:
+    for destination, backup in reversed(installed):
+        if destination.exists():
+            shutil.rmtree(destination)
+        if backup is not None and backup.exists():
+            os.replace(backup, destination)
+
+
+def _commit_provider_trees(installed: list[tuple[Path, Path | None]]) -> None:
+    for _, backup in installed:
+        if backup is not None and backup.exists():
+            shutil.rmtree(backup)
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -161,6 +298,8 @@ class WorkspaceSnapshotService:
         cognee_data_root: str | None = None,
         mem0_qdrant_path: str | None = None,
         reinit_providers_fn: Callable[[], Awaitable[None]] | None = None,
+        snapshot_cipher: TokenCipher | None = None,
+        model_config_ids: dict[str, str] | None = None,
     ) -> None:
         self._db = db
         self._workspace = workspace
@@ -171,9 +310,21 @@ class WorkspaceSnapshotService:
         self._cognee_data_root = cognee_data_root
         self._mem0_qdrant_path = mem0_qdrant_path
         self._reinit_providers_fn = reinit_providers_fn
+        self._snapshot_cipher = snapshot_cipher
+        self._model_config_ids = dict(model_config_ids or {})
         # Authoritative deletion markers retained across snapshot restorations:
         # (user_id, account_id, provider_name) -> set[source_id]
         self._authoritative_tombstones: dict[tuple[str, str, str], set[str]] = {}
+
+    def _encrypt_snapshot_payload(self, payload: bytes) -> bytes:
+        if self._snapshot_cipher is None or not self._snapshot_cipher.has_stable_key:
+            raise RuntimeError("A stable APP_SECRET_KEY is required to create or restore workspace snapshots")
+        return self._snapshot_cipher.encrypt_bytes(payload)
+
+    def _decrypt_snapshot_payload(self, payload: bytes) -> bytes:
+        if self._snapshot_cipher is None or not self._snapshot_cipher.has_stable_key:
+            raise RuntimeError("A stable APP_SECRET_KEY is required to create or restore workspace snapshots")
+        return self._snapshot_cipher.decrypt_bytes(payload)
 
     def record_authoritative_tombstone(
         self, *, user_id: str, account_id: str, provider_name: str, source_id: str
@@ -181,11 +332,34 @@ class WorkspaceSnapshotService:
         self._authoritative_tombstones.setdefault((user_id, account_id, provider_name), set()).add(
             source_id
         )
+        marker_id = hashlib.sha256(
+            json.dumps([user_id, account_id, provider_name, source_id], separators=(",", ":")).encode()
+        ).hexdigest()
+        with self._db.session() as db:
+            existing = db.get(AuthoritativeMemoryDeletionORM, marker_id)
+            if existing is None:
+                db.add(AuthoritativeMemoryDeletionORM(
+                    marker_id=marker_id,
+                    user_id=user_id,
+                    account_id=account_id,
+                    provider_name=provider_name,
+                    source_id=source_id,
+                    deleted_at=utc_now(),
+                ))
 
     def _collect_authoritative_tombstones(
         self, *, user_id: str, account_id: str, provider_name: str
     ) -> set[str]:
         markers = set(self._authoritative_tombstones.get((user_id, account_id, provider_name), set()))
+        with self._db.session() as db:
+            durable = db.execute(
+                select(AuthoritativeMemoryDeletionORM.source_id).where(
+                    AuthoritativeMemoryDeletionORM.user_id == user_id,
+                    AuthoritativeMemoryDeletionORM.account_id == account_id,
+                    AuthoritativeMemoryDeletionORM.provider_name == provider_name,
+                )
+            ).scalars().all()
+            markers.update(str(source_id) for source_id in durable)
         ns = build_namespace_key(user_id, account_id, provider_name)
         prov = self._registry.get(provider_name) if provider_name in self._registry.list_names() else None
         if isinstance(prov, MockMemoryProvider):
@@ -203,7 +377,7 @@ class WorkspaceSnapshotService:
                     select(WorkspaceSnapshotORM)
                     .where(
                         WorkspaceSnapshotORM.user_id == user_id,
-                        WorkspaceSnapshotORM.status != "deleted",
+                        WorkspaceSnapshotORM.status.notin_(("deleted", "deleting")),
                     )
                     .order_by(WorkspaceSnapshotORM.created_at.desc())
                 )
@@ -234,11 +408,258 @@ class WorkspaceSnapshotService:
     def get_snapshot(self, *, user_id: str, snapshot_id: str) -> WorkspaceSnapshotInfo:
         with self._db.session() as db:
             row = db.get(WorkspaceSnapshotORM, snapshot_id)
-            if row is None or row.status == "deleted":
+            if row is None or row.status in {"deleted", "deleting"}:
                 raise NotFoundError("Workspace snapshot not found")
             if row.user_id != user_id:
                 raise ScopeIsolationError("Workspace snapshot does not belong to the authenticated user")
             return WorkspaceSnapshotInfo.from_orm(row)
+
+    def list_account_snapshots(self, *, user_id: str, account_id: str) -> list[WorkspaceSnapshotInfo]:
+        return [item for item in self.list_snapshots(user_id=user_id) if item.account_id == account_id]
+
+    async def validate_snapshot(
+        self, *, user_id: str, snapshot_id: str, _allow_archiving: bool = False
+    ) -> dict[str, Any]:
+        """Authenticate, decrypt, inventory-check, and verify all snapshot references."""
+        snapshot = self.get_snapshot(user_id=user_id, snapshot_id=snapshot_id)
+        if snapshot.status != "archived" and not (_allow_archiving and snapshot.status == "archiving"):
+            raise ConflictError(f"Snapshot is not restorable (status={snapshot.status})")
+        if self._snapshot_cipher is None or not self._snapshot_cipher.has_stable_key:
+            raise ConflictError("Configure the original stable APP_SECRET_KEY before validating snapshots")
+        encrypted_manifest = await self._storage.get_snapshot_object(snapshot_key=snapshot.manifest_key)
+        if _sha256_bytes(encrypted_manifest) != snapshot.manifest_sha256:
+            raise RuntimeError("Snapshot manifest checksum verification failed")
+        manifest = json.loads(self._decrypt_snapshot_payload(encrypted_manifest).decode("utf-8"))
+        if (manifest.get("format") != SNAPSHOT_FORMAT
+                or manifest.get("completion_status") != "complete"
+                or manifest.get("snapshot_id") != snapshot_id
+                or manifest.get("user_id") != user_id
+                or manifest.get("account_id") != snapshot.account_id):
+            raise RuntimeError("Snapshot manifest identity, format, or completion state is invalid")
+        if manifest.get("schema_versions", {}).get("application") != SNAPSHOT_SCHEMA_VERSION:
+            raise RuntimeError("Snapshot application schema is incompatible")
+        if manifest.get("provider_versions") != _provider_versions():
+            raise RuntimeError("Snapshot provider versions are incompatible with this application")
+        if manifest.get("model_config_ids", {}) != self._model_config_ids:
+            raise RuntimeError("Snapshot model configuration is incompatible with this application")
+        encrypted_bundle = await self._storage.get_snapshot_object(snapshot_key=snapshot.object_key)
+        if _sha256_bytes(encrypted_bundle) != manifest.get("bundle_sha256"):
+            raise RuntimeError("Snapshot archive checksum verification failed")
+        plain_bundle = self._decrypt_snapshot_payload(encrypted_bundle)
+        with tempfile.TemporaryDirectory(prefix=f"validate_{snapshot_id}_") as tmp:
+            root = Path(tmp)
+            archive_path = root / "workspace.zip"
+            archive_path.write_bytes(plain_bundle)
+            stage = root / "stage"
+            stage.mkdir()
+            extracted = _safe_extract_zip(archive_path, stage)
+            entries = manifest.get("files")
+            if not isinstance(entries, list) or len(entries) > MAX_SNAPSHOT_FILES:
+                raise RuntimeError("Snapshot file inventory is missing or exceeds limits")
+            expected = {str(entry.get("path", "")) for entry in entries if isinstance(entry, dict)}
+            if len(expected) != len(entries) or extracted != expected:
+                raise RuntimeError("Snapshot archive does not match its file inventory")
+            for entry in entries:
+                file_path = stage / Path(entry["path"])
+                if (not file_path.is_file() or file_path.stat().st_size != int(entry["size"])
+                        or _sha256_file(file_path) != entry["sha256"]):
+                    raise RuntimeError(f"Corrupt or missing file in snapshot: {entry['path']}")
+        from app.storage.base import assert_key_in_account_scope
+        for obj in manifest.get("seaweedfs_objects", []):
+            key = str(obj["object_key"])
+            assert_key_in_account_scope(user_id, snapshot.account_id, key)
+            expected_prefix = f"users/{user_id}/accounts/{snapshot.account_id}/"
+            if str(obj["relative_path"]) != key.removeprefix(expected_prefix):
+                raise RuntimeError("Snapshot artifact reference is outside its account prefix")
+            body = await self._storage.get_object(
+                user_id=user_id, account_id=snapshot.account_id, object_key=key
+            )
+            if _sha256_bytes(body) != obj.get("sha256"):
+                raise RuntimeError(f"Referenced artifact checksum mismatch: {obj['relative_path']}")
+        return manifest
+
+    async def inspect_snapshot_metadata(self, *, user_id: str, snapshot_id: str) -> dict[str, Any]:
+        return await self.validate_snapshot(user_id=user_id, snapshot_id=snapshot_id)
+
+    async def recover_interrupted_operations(self) -> dict[str, int]:
+        """Reconcile incomplete archive/delete/restore records and keep workspaces fenced."""
+        result = {"archives_completed": 0, "archives_failed": 0, "restores_fenced": 0,
+                  "deletions_completed": 0, "deletions_pending": 0}
+        async with self._workspace._gate:
+            with self._db.session() as db:
+                rows = db.execute(select(WorkspaceSnapshotORM).where(
+                    WorkspaceSnapshotORM.status.in_(("archiving", "deleting"))
+                )).scalars().all()
+                interrupted_leases = db.execute(select(WorkspaceLeaseORM).where(
+                    WorkspaceLeaseORM.workspace_state.in_(("archiving", "restoring"))
+                )).scalars().all()
+                interrupted_restore_rows = db.execute(select(WorkspaceSnapshotORM).where(
+                    WorkspaceSnapshotORM.status == "archived",
+                    WorkspaceSnapshotORM.progress_stage.in_((
+                        "validating_restore", "staging_restore", "verifying_providers",
+                        "restoring_account_data", "activating", "restore_failed",
+                    )),
+                )).scalars().all()
+
+            for snapshot in rows:
+                if snapshot.status == "deleting":
+                    try:
+                        await self._storage.delete_snapshot_object(snapshot_key=snapshot.object_key)
+                        await self._storage.delete_snapshot_object(snapshot_key=snapshot.manifest_key)
+                    except Exception as exc:
+                        with self._db.session() as db:
+                            row = db.get(WorkspaceSnapshotORM, snapshot.snapshot_id)
+                            if row is not None:
+                                row.error_message = f"Snapshot deletion pending ({type(exc).__name__})"
+                                row.updated_at = utc_now()
+                        result["deletions_pending"] += 1
+                    else:
+                        with self._db.session() as db:
+                            row = db.get(WorkspaceSnapshotORM, snapshot.snapshot_id)
+                            if row is not None:
+                                row.status = "deleted"
+                                row.progress_stage = "deleted"
+                                row.error_message = None
+                                row.updated_at = utc_now()
+                        result["deletions_completed"] += 1
+                    continue
+
+                try:
+                    await self.validate_snapshot(
+                        user_id=snapshot.user_id, snapshot_id=snapshot.snapshot_id, _allow_archiving=True
+                    )
+                except Exception:
+                    stage = snapshot.progress_stage or ""
+                    was_unloading = stage == "unloading_workspace"
+                    with self._db.session() as db:
+                        row = db.get(WorkspaceSnapshotORM, snapshot.snapshot_id)
+                        if row is not None:
+                            row.status = "failed"
+                            row.progress_stage = "recovery_failed"
+                            row.error_message = "Interrupted archive has no authenticated complete manifest"
+                            row.updated_at = utc_now()
+                        account = db.get(ConnectedAccountORM, snapshot.account_id)
+                        lease = self._workspace._get_or_create_row(db, snapshot.user_id)
+                        if was_unloading:
+                            if account is not None:
+                                account.status = AccountStatus.ARCHIVED.value
+                            lease.active_account_id = None
+                            lease.workspace_state = "failed"
+                            lease.operation_stage = "archive_recovery_required"
+                            result["archives_failed"] += 1
+                        else:
+                            if account is not None:
+                                account.status = AccountStatus.ACTIVE.value
+                            lease.active_account_id = snapshot.account_id
+                            lease.workspace_state = "active"
+                            lease.operation_stage = "recovered_archive_abort"
+                            result["archives_failed"] += 1
+                        lease.generation += 1
+                        lease.pending_reset_account_id = None
+                        lease.operation_error = "Interrupted snapshot archive was not committed"
+                        lease.updated_at = utc_now()
+                    continue
+                with self._db.session() as db:
+                    row = db.get(WorkspaceSnapshotORM, snapshot.snapshot_id)
+                    if row is not None:
+                        row.status = "archived"
+                        row.progress_stage = "recovered_complete"
+                        row.error_message = None
+                        row.updated_at = utc_now()
+                    account = db.get(ConnectedAccountORM, snapshot.account_id)
+                    if account is not None:
+                        account.status = AccountStatus.ARCHIVED.value
+                    lease = self._workspace._get_or_create_row(db, snapshot.user_id)
+                    lease.active_account_id = None
+                    lease.pending_reset_account_id = None
+                    lease.generation += 1
+                    lease.workspace_state = "archived"
+                    lease.operation_stage = "recovered_archive_complete"
+                    lease.operation_error = None
+                    lease.updated_at = utc_now()
+                result["archives_completed"] += 1
+
+            for lease_snapshot in interrupted_leases:
+                # A process may die after replacing one provider tree. Never
+                # expose it automatically; the authenticated snapshot remains
+                # available for an explicit staged restore retry.
+                if lease_snapshot.workspace_state == "archiving":
+                    with self._db.session() as db:
+                        account_id = lease_snapshot.active_account_id
+                        archive_row = db.execute(select(WorkspaceSnapshotORM).where(
+                            WorkspaceSnapshotORM.user_id == lease_snapshot.user_id,
+                            WorkspaceSnapshotORM.account_id == account_id,
+                            WorkspaceSnapshotORM.status == "archived",
+                        ).order_by(WorkspaceSnapshotORM.created_at.desc())).scalars().first() if account_id else None
+                    valid_archive = False
+                    if archive_row is not None:
+                        try:
+                            await self.validate_snapshot(user_id=archive_row.user_id,
+                                snapshot_id=archive_row.snapshot_id)
+                            valid_archive = True
+                        except Exception:
+                            valid_archive = False
+                    with self._db.session() as db:
+                        lease = self._workspace._get_or_create_row(db, lease_snapshot.user_id)
+                        if valid_archive and archive_row is not None:
+                            account = db.get(ConnectedAccountORM, archive_row.account_id)
+                            if account is not None:
+                                account.status = AccountStatus.ARCHIVED.value
+                            lease.active_account_id = None
+                            lease.workspace_state = "archived"
+                            lease.operation_stage = "recovered_archive_complete"
+                            result["archives_completed"] += 1
+                        else:
+                            account = db.get(ConnectedAccountORM, account_id) if account_id else None
+                            if account is not None and account.status != AccountStatus.CLEARING.value:
+                                account.status = AccountStatus.ACTIVE.value
+                                lease.active_account_id = account.account_id
+                                lease.workspace_state = "active"
+                                lease.operation_stage = "recovered_archive_abort"
+                            else:
+                                lease.active_account_id = None
+                                lease.workspace_state = "failed"
+                                lease.operation_stage = "archive_recovery_required"
+                            result["archives_failed"] += 1
+                        lease.pending_reset_account_id = None
+                        lease.generation += 1
+                        lease.operation_error = None if lease.workspace_state == "archived" else "Interrupted archive needs review"
+                        lease.updated_at = utc_now()
+                    continue
+                if lease_snapshot.workspace_state != "restoring":
+                    continue
+                with self._db.session() as db:
+                    lease = self._workspace._get_or_create_row(db, lease_snapshot.user_id)
+                    account_id = lease.active_account_id
+                    if account_id:
+                        account = db.get(ConnectedAccountORM, account_id)
+                        if account is not None:
+                            account.status = AccountStatus.ARCHIVED.value
+                    lease.active_account_id = None
+                    lease.pending_reset_account_id = None
+                    lease.generation += 1
+                    lease.workspace_state = "failed"
+                    lease.operation_stage = "restore_interrupted"
+                    lease.operation_error = "Interrupted restore must be retried from an authenticated snapshot"
+                    lease.updated_at = utc_now()
+                result["restores_fenced"] += 1
+
+            for restore_row in interrupted_restore_rows:
+                with self._db.session() as db:
+                    account = db.get(ConnectedAccountORM, restore_row.account_id)
+                    if account is not None and account.status == AccountStatus.RESTORING.value:
+                        account.status = AccountStatus.ARCHIVED.value
+                    lease = self._workspace._get_or_create_row(db, restore_row.user_id)
+                    if lease.workspace_state == "restoring":
+                        lease.active_account_id = None
+                        lease.pending_reset_account_id = None
+                        lease.generation += 1
+                        lease.workspace_state = "failed"
+                        lease.operation_stage = "restore_interrupted"
+                        lease.operation_error = "Interrupted restore must be retried from an authenticated snapshot"
+                        lease.updated_at = utc_now()
+                        result["restores_fenced"] += 1
+            return result
 
     def _export_account_sql(self, *, user_id: str, account_id: str) -> tuple[dict[str, Any], datetime | None]:
         """Export account-scoped SQLite tables, explicitly excluding OAuth tokens and AI consent."""
@@ -314,7 +735,7 @@ class WorkspaceSnapshotService:
                         "title": s.title,
                         "active_memory_provider": s.active_memory_provider,
                         "status": s.status,
-                        "metadata_json": s.metadata_json,
+                        "metadata_json": _safe_metadata(s.metadata_json),
                         "created_at": _dt_to_iso(s.created_at),
                         "updated_at": _dt_to_iso(s.updated_at),
                     }
@@ -329,7 +750,7 @@ class WorkspaceSnapshotService:
                         "role": m.role,
                         "content": m.content,
                         "memory_provider": m.memory_provider,
-                        "metadata_json": m.metadata_json,
+                        "metadata_json": _safe_metadata(m.metadata_json),
                         "created_at": _dt_to_iso(m.created_at),
                     }
                     for m in messages
@@ -342,7 +763,7 @@ class WorkspaceSnapshotService:
                         "provider_name": c.provider_name,
                         "is_active": c.is_active,
                         "namespace_key": c.namespace_key,
-                        "settings_json": c.settings_json,
+                        "settings_json": _safe_metadata(c.settings_json),
                         "created_at": _dt_to_iso(c.created_at),
                         "updated_at": _dt_to_iso(c.updated_at),
                     }
@@ -373,7 +794,7 @@ class WorkspaceSnapshotService:
                         "content_type": a.content_type,
                         "size_bytes": a.size_bytes,
                         "checksum_sha256": a.checksum_sha256,
-                        "metadata_json": a.metadata_json,
+                        "metadata_json": _safe_metadata(a.metadata_json),
                         "created_at": _dt_to_iso(a.created_at),
                     }
                     for a in artifacts
@@ -427,7 +848,7 @@ class WorkspaceSnapshotService:
                         "content_type": att.content_type,
                         "size_bytes": att.size_bytes,
                         "storage_artifact_id": att.storage_artifact_id,
-                        "metadata_json": att.metadata_json,
+                        "metadata_json": _safe_metadata(att.metadata_json),
                         "created_at": _dt_to_iso(att.created_at),
                     }
                     for att in attachments
@@ -476,32 +897,31 @@ class WorkspaceSnapshotService:
 
     def _clear_active_account_sql(self, *, user_id: str, account_id: str) -> None:
         with self._db.session() as db:
-            for orm_cls in (
-                MessageORM,
-                AgentSessionORM,
-                ArtifactMetadataORM,
-                ProviderSyncStatusORM,
-                MemoryNamespaceORM,
-                MemoryProviderConfigORM,
-                EmailAttachmentORM,
-                EmailMessageORM,
-                EmailThreadORM,
-                EmailSyncCheckpointORM,
-                OAuthTokenORM,
-                OAuthStateORM,
-            ):
-                db.execute(
-                    delete(orm_cls).where(
-                        orm_cls.user_id == user_id,
-                        orm_cls.account_id == account_id,
-                    )
-                )
+            self._delete_active_account_sql_rows(db, user_id=user_id, account_id=account_id)
+
+    @staticmethod
+    def _delete_active_account_sql_rows(db: Any, *, user_id: str, account_id: str) -> None:
+        for orm_cls in (
+            MessageORM,
+            AgentSessionORM,
+            ArtifactMetadataORM,
+            ProviderSyncStatusORM,
+            MemoryNamespaceORM,
+            MemoryProviderConfigORM,
+            EmailAttachmentORM,
+            EmailMessageORM,
+            EmailThreadORM,
+            EmailSyncCheckpointORM,
+            OAuthTokenORM,
+            OAuthStateORM,
+        ):
+            db.execute(delete(orm_cls).where(orm_cls.user_id == user_id, orm_cls.account_id == account_id))
 
     def _restore_account_sql(
         self, *, user_id: str, account_id: str, data: dict[str, Any]
     ) -> None:
-        self._clear_active_account_sql(user_id=user_id, account_id=account_id)
         with self._db.session() as db:
+            self._delete_active_account_sql_rows(db, user_id=user_id, account_id=account_id)
             for s in data.get("agent_sessions", []):
                 db.add(
                     AgentSessionORM(
@@ -675,6 +1095,8 @@ class WorkspaceSnapshotService:
         account_id: str,
     ) -> WorkspaceSnapshotInfo:
         """Archive an active workspace into SeaweedFS/ObjectStorage, then unload it."""
+        if self._snapshot_cipher is None or not self._snapshot_cipher.has_stable_key:
+            raise ConflictError("Configure a stable APP_SECRET_KEY before creating workspace snapshots")
         async with self._workspace._gate:
             with self._db.session() as db:
                 acct = db.get(ConnectedAccountORM, account_id)
@@ -733,6 +1155,8 @@ class WorkspaceSnapshotService:
                 )
 
             closed_live_providers = False
+            archive_committed = False
+            unload_started = False
             try:
                 # Step 2: Drain or safely cancel in-flight jobs
                 self._workspace.set_workspace_operation(
@@ -752,14 +1176,43 @@ class WorkspaceSnapshotService:
                     scope = MemoryScope.create(
                         user_id=user_id, account_id=account_id, provider_name=provider_name
                     )
+                    operation_journal = getattr(prov, "_operations", None)
+                    if operation_journal is not None:
+                        unresolved = operation_journal.list_unresolved(scope.namespace_key)
+                        if unresolved:
+                            ids = ", ".join(str(row["operation_id"]) for row in unresolved[:8])
+                            raise ConflictError(
+                                f"Cannot snapshot provider {provider_name} with unresolved memory operations: {ids}"
+                            )
                     items: list[dict[str, Any]] = []
                     if prov.capabilities.supports_list:
                         try:
                             records = await prov.list_memories(scope, limit=10000)
                             for rec in records:
                                 items.append(rec.model_dump(mode="json"))
-                        except Exception:
-                            items = []
+                        except Exception as exc:
+                            root_by_provider = {
+                                "cognee": self._cognee_data_root,
+                                "mem0": self._mem0_qdrant_path,
+                            }
+                            provider_root = root_by_provider.get(provider_name)
+                            has_persisted_state = False
+                            if provider_root:
+                                root_path = Path(provider_root)
+                                has_persisted_state = root_path.exists() and any(
+                                    item.is_file() for item in root_path.rglob("*")
+                                )
+                            if prov.capabilities.is_mock or not has_persisted_state:
+                                # Test adapters may intentionally omit durable listing;
+                                # an unavailable provider with no on-disk state has no
+                                # persisted memory to export. A populated live store
+                                # must fail closed rather than omit its coverage.
+                                records = []
+                            else:
+                                raise ConflictError(
+                                    f"Cannot snapshot provider {provider_name}: scoped memory export failed "
+                                    f"({type(exc).__name__})"
+                                ) from exc
                     tombstones = sorted(
                         self._collect_authoritative_tombstones(
                             user_id=user_id, account_id=account_id, provider_name=provider_name
@@ -795,6 +1248,11 @@ class WorkspaceSnapshotService:
                 sql_export, last_sync_at = self._export_account_sql(
                     user_id=user_id, account_id=account_id
                 )
+                ingestion_export = (
+                    await asyncio.to_thread(self._ingestor.export_account_state, user_id, account_id)
+                    if self._ingestor is not None
+                    else {"schema_version": 1, "user_id": user_id, "account_id": account_id, "tables": {}}
+                )
 
                 with tempfile.TemporaryDirectory(prefix=f"snap_{snapshot_id}_") as tmp_dir:
                     stage = Path(tmp_dir) / "stage"
@@ -804,6 +1262,9 @@ class WorkspaceSnapshotService:
                     )
                     (stage / "memory_export.json").write_text(
                         json.dumps(memory_export, indent=2), encoding="utf-8"
+                    )
+                    (stage / "ingestion_ledger.json").write_text(
+                        json.dumps(ingestion_export, indent=2), encoding="utf-8"
                     )
 
                     # Copy closed live provider trees if configured (excluding .env* and *.log)
@@ -820,7 +1281,13 @@ class WorkspaceSnapshotService:
                                 ignore=lambda _d, names: {
                                     n
                                     for n in names
-                                    if n.startswith(".env") or n.endswith(".log")
+                                    if n.startswith(".env")
+                                    or n.casefold().endswith(".log")
+                                    or n.casefold() in {
+                                        "credentials", "credentials.json", "client_secret.json",
+                                        "token.json", "oauth-token.json", "oauth-token.db",
+                                    }
+                                    or Path(n).suffix.casefold() in {".pem", ".p12", ".pfx", ".key"}
                                 },
                             )
                             for db_file in src_root.rglob("*.sqlite3"):
@@ -835,19 +1302,21 @@ class WorkspaceSnapshotService:
                     for obj in objects:
                         obj_key = str(obj["object_key"])
                         rel_path = str(obj["relative_path"])
+                        from app.storage.base import assert_key_in_account_scope
+                        assert_key_in_account_scope(user_id, account_id, obj_key)
                         body = await self._storage.get_object(
                             user_id=user_id, account_id=account_id, object_key=obj_key
                         )
-                        target = stage / "seaweedfs-objects" / rel_path
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        target.write_bytes(body)
+                        reported_size = obj.get("size_bytes")
+                        if reported_size is not None and int(reported_size) != len(body):
+                            raise RuntimeError(f"Artifact size mismatch during snapshot: {rel_path}")
                         seaweed_entries.append(
                             {
                                 "object_key": obj_key,
                                 "relative_path": rel_path,
                                 "sha256": _sha256_bytes(body),
                                 "content_type": obj.get("content_type", "application/octet-stream"),
-                                "metadata": obj.get("metadata", {}),
+                                "metadata": _safe_metadata(obj.get("metadata", {})),
                             }
                         )
 
@@ -862,6 +1331,7 @@ class WorkspaceSnapshotService:
                     ]
                     manifest = {
                         "format": SNAPSHOT_FORMAT,
+                        "completion_status": "complete",
                         "snapshot_id": snapshot_id,
                         "user_id": user_id,
                         "account_id": account_id,
@@ -871,21 +1341,29 @@ class WorkspaceSnapshotService:
                         "active_memory_provider": acct_snapshot["active_memory_provider"],
                         "generation": prev_generation,
                         "created_at": utc_now().isoformat(),
+                        "provider_versions": _provider_versions(),
+                        "schema_versions": {
+                            "application": SNAPSHOT_SCHEMA_VERSION,
+                            "snapshot": SNAPSHOT_FORMAT,
+                        },
+                        "model_config_ids": self._model_config_ids,
                         "providers_quiesced": True,
                         "memory_coverage": memory_coverage,
                         "seaweedfs_objects": seaweed_entries,
                         "files": files_manifest,
                     }
-                    manifest_bytes = json.dumps(manifest, indent=2).encode("utf-8")
-                    manifest_sha = _sha256_bytes(manifest_bytes)
-
                     bundle_path = Path(tmp_dir) / "workspace.zip"
                     with zipfile.ZipFile(bundle_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                         for p in sorted(stage.rglob("*")):
                             if p.is_file():
                                 zf.write(p, p.relative_to(stage).as_posix())
-                    bundle_bytes = bundle_path.read_bytes()
+                    plain_bundle_bytes = bundle_path.read_bytes()
+                    bundle_bytes = self._encrypt_snapshot_payload(plain_bundle_bytes)
                     bundle_sha = _sha256_bytes(bundle_bytes)
+                    manifest["bundle_sha256"] = bundle_sha
+                    manifest_plain_bytes = json.dumps(manifest, indent=2).encode("utf-8")
+                    manifest_bytes = self._encrypt_snapshot_payload(manifest_plain_bytes)
+                    manifest_sha = _sha256_bytes(manifest_bytes)
 
                     # Verify uploaded bytes via temp key before publishing final manifest
                     self._workspace.set_workspace_operation(
@@ -909,12 +1387,18 @@ class WorkspaceSnapshotService:
                         content_type="application/zip",
                         metadata={"snapshot_id": snapshot_id, "sha256": bundle_sha},
                     )
+                    committed_bundle = await self._storage.get_snapshot_object(snapshot_key=object_key)
+                    if _sha256_bytes(committed_bundle) != bundle_sha:
+                        raise RuntimeError("Committed snapshot archive checksum verification failed")
                     await self._storage.put_snapshot_object(
                         snapshot_key=manifest_key,
                         data=manifest_bytes,
                         content_type="application/json",
                         metadata={"snapshot_id": snapshot_id, "sha256": manifest_sha},
                     )
+                    committed_manifest = await self._storage.get_snapshot_object(snapshot_key=manifest_key)
+                    if _sha256_bytes(committed_manifest) != manifest_sha:
+                        raise RuntimeError("Committed snapshot manifest checksum verification failed")
                     await self._storage.delete_snapshot_object(snapshot_key=tmp_object_key)
 
                 # Step 5: Commit archive manifest
@@ -934,6 +1418,15 @@ class WorkspaceSnapshotService:
                         snap_row.status = "archived"
                         snap_row.progress_stage = "completed"
                         snap_row.updated_at = utc_now()
+                archive_committed = True
+
+                # Reopen provider handles before namespace cleanup; close() is
+                # terminal for embedded Qdrant and may leave a Cognee SDK closed.
+                if closed_live_providers:
+                    if self._reinit_providers_fn is None:
+                        raise RuntimeError("Provider shutdown completed but no provider reopen hook is configured")
+                    await self._reinit_providers_fn()
+                    closed_live_providers = False
 
                 # Step 6: Unload active workspace ONLY after successful archiving
                 self._workspace.set_workspace_operation(
@@ -941,10 +1434,15 @@ class WorkspaceSnapshotService:
                     workspace_state="archiving",
                     operation_stage="unloading_workspace",
                 )
+                with self._db.session() as db:
+                    snap_row = db.get(WorkspaceSnapshotORM, snapshot_id)
+                    if snap_row is not None:
+                        snap_row.progress_stage = "unloading_workspace"
+                        snap_row.updated_at = utc_now()
+                unload_started = True
                 await self._memory_lifecycle.clear_account_memories(
                     user_id=user_id, account_id=account_id
                 )
-                await self._storage.delete_account_prefix(user_id=user_id, account_id=account_id)
                 if self._ingestor is not None:
                     await self._ingestor.clear_account(user_id, account_id)
                 self._clear_active_account_sql(user_id=user_id, account_id=account_id)
@@ -964,13 +1462,15 @@ class WorkspaceSnapshotService:
                     lease_row.operation_error = None
                     lease_row.generation += 1
                     lease_row.updated_at = utc_now()
-
-                if closed_live_providers and self._reinit_providers_fn is not None:
-                    await self._reinit_providers_fn()
+                    snap_row = db.get(WorkspaceSnapshotORM, snapshot_id)
+                    if snap_row is not None:
+                        snap_row.progress_stage = "completed"
+                        snap_row.error_message = None
+                        snap_row.updated_at = utc_now()
 
                 return self.get_snapshot(user_id=user_id, snapshot_id=snapshot_id)
 
-            except Exception as exc:
+            except BaseException as exc:
                 logger.error(
                     "workspace_archive_failed",
                     user_id=user_id,
@@ -978,34 +1478,59 @@ class WorkspaceSnapshotService:
                     snapshot_id=snapshot_id,
                     error=str(exc),
                 )
+                reopen_ok = not closed_live_providers
+                if not archive_committed and not unload_started and closed_live_providers:
+                    if self._reinit_providers_fn is not None:
+                        try:
+                            await self._reinit_providers_fn()
+                            reopen_ok = True
+                            closed_live_providers = False
+                        except Exception:
+                            reopen_ok = False
                 try:
                     await self._storage.delete_snapshot_object(snapshot_key=tmp_object_key)
                 except Exception:
                     pass
+                if not archive_committed:
+                    for incomplete_key in (object_key, manifest_key):
+                        try:
+                            await self._storage.delete_snapshot_object(snapshot_key=incomplete_key)
+                        except Exception:
+                            pass
                 with self._db.session() as db:
                     snap_row = db.get(WorkspaceSnapshotORM, snapshot_id)
-                    if snap_row is not None:
+                    if snap_row is not None and not archive_committed:
                         snap_row.status = "failed"
                         snap_row.progress_stage = "failed"
                         snap_row.error_message = str(exc)
                         snap_row.updated_at = utc_now()
-                    # Preserve previous active workspace on failed archive
                     acct = db.get(ConnectedAccountORM, account_id)
-                    if acct is not None:
-                        acct.status = AccountStatus.ACTIVE.value
-                        acct.updated_at = utc_now()
                     lease_row = self._workspace._get_or_create_row(db, user_id)
-                    lease_row.active_account_id = account_id
-                    lease_row.workspace_state = "active"
-                    lease_row.operation_stage = "failed"
+                    if unload_started or archive_committed:
+                        if acct is not None:
+                            acct.status = AccountStatus.ARCHIVED.value
+                        lease_row.active_account_id = None
+                        lease_row.pending_reset_account_id = None
+                        lease_row.generation += 1
+                        lease_row.workspace_state = "failed"
+                        lease_row.operation_stage = "archive_recovery_required"
+                    else:
+                        # Pre-unload failures preserve the original workspace,
+                        # but only reactivate it after provider reopen succeeds.
+                        if acct is not None:
+                            acct.status = (
+                                AccountStatus.ACTIVE.value if reopen_ok else AccountStatus.ARCHIVING.value
+                            )
+                            acct.updated_at = utc_now()
+                        lease_row.active_account_id = account_id if reopen_ok else None
+                        lease_row.generation += 1
+                        lease_row.workspace_state = "active" if reopen_ok else "failed"
+                        lease_row.operation_stage = "failed" if reopen_ok else "provider_reopen_required"
                     lease_row.operation_error = str(exc)
                     lease_row.updated_at = utc_now()
-                if closed_live_providers and self._reinit_providers_fn is not None:
-                    try:
-                        await self._reinit_providers_fn()
-                    except Exception:
-                        pass
-                raise ConflictError(f"Workspace archive failed; previous workspace preserved: {exc}") from exc
+                if not isinstance(exc, Exception):
+                    raise
+                raise ConflictError(f"Workspace archive failed; inspect workspace recovery status: {type(exc).__name__}") from exc
 
     async def restore_workspace(
         self,
@@ -1014,6 +1539,8 @@ class WorkspaceSnapshotService:
         snapshot_id: str,
     ) -> WorkspaceSnapshotInfo:
         """Validate, stage, verify, and activate an archived workspace snapshot."""
+        if self._snapshot_cipher is None or not self._snapshot_cipher.has_stable_key:
+            raise ConflictError("Configure the original stable APP_SECRET_KEY before restoring snapshots")
         async with self._workspace._gate:
             # Step 1: Verify account ownership and workspace availability
             with self._db.session() as db:
@@ -1042,19 +1569,37 @@ class WorkspaceSnapshotService:
                 lease_row.operation_stage = "validating_snapshot"
                 lease_row.operation_error = None
                 lease_row.updated_at = utc_now()
+                snap_row.progress_stage = "validating_restore"
+                snap_row.updated_at = utc_now()
 
+            installed_provider_trees: list[tuple[Path, Path | None]] = []
+            providers_closed = False
             try:
                 # Step 2: Validate snapshot compatibility and integrity
                 manifest_bytes = await self._storage.get_snapshot_object(snapshot_key=manifest_key)
                 if _sha256_bytes(manifest_bytes) != expected_manifest_sha:
                     raise RuntimeError("Snapshot manifest checksum verification failed")
-                manifest = json.loads(manifest_bytes.decode("utf-8"))
+                manifest_plain = self._decrypt_snapshot_payload(manifest_bytes)
+                manifest = json.loads(manifest_plain.decode("utf-8"))
                 if manifest.get("format") != SNAPSHOT_FORMAT:
                     raise RuntimeError(f"Unsupported snapshot format: {manifest.get('format')}")
+                if manifest.get("completion_status") != "complete":
+                    raise RuntimeError("Snapshot manifest is not marked complete")
                 if manifest.get("user_id") != user_id or manifest.get("account_id") != target_account_id:
                     raise ScopeIsolationError("Snapshot identity mismatch")
+                if manifest.get("snapshot_id") != snapshot_id:
+                    raise ScopeIsolationError("Snapshot identifier mismatch")
+                if manifest.get("schema_versions", {}).get("application") != SNAPSHOT_SCHEMA_VERSION:
+                    raise RuntimeError("Snapshot application schema is incompatible")
+                if manifest.get("provider_versions") != _provider_versions():
+                    raise RuntimeError("Snapshot provider versions are incompatible with this application")
+                if manifest.get("model_config_ids", {}) != self._model_config_ids:
+                    raise RuntimeError("Snapshot model configuration is incompatible with this application")
 
-                bundle_bytes = await self._storage.get_snapshot_object(snapshot_key=object_key)
+                encrypted_bundle = await self._storage.get_snapshot_object(snapshot_key=object_key)
+                if _sha256_bytes(encrypted_bundle) != manifest.get("bundle_sha256"):
+                    raise RuntimeError("Snapshot archive checksum verification failed")
+                bundle_bytes = self._decrypt_snapshot_payload(encrypted_bundle)
 
                 # Step 3: Restore into a separate staging directory and verify hashes
                 self._workspace.set_workspace_operation(
@@ -1068,10 +1613,15 @@ class WorkspaceSnapshotService:
                     bundle_path.write_bytes(bundle_bytes)
                     stage = tmp_path / "stage"
                     stage.mkdir(parents=True, exist_ok=True)
-                    with zipfile.ZipFile(bundle_path, "r") as zf:
-                        zf.extractall(stage)
+                    extracted_paths = _safe_extract_zip(bundle_path, stage)
 
-                    for entry in manifest.get("files", []):
+                    entries = manifest.get("files")
+                    if not isinstance(entries, list) or len(entries) > MAX_SNAPSHOT_FILES:
+                        raise RuntimeError("Snapshot file inventory is missing or exceeds limits")
+                    expected_paths = {str(entry.get("path", "")) for entry in entries if isinstance(entry, dict)}
+                    if len(expected_paths) != len(entries) or extracted_paths != expected_paths:
+                        raise RuntimeError("Snapshot archive does not match its file inventory")
+                    for entry in entries:
                         file_path = stage / Path(entry["path"])
                         if (
                             not file_path.is_file()
@@ -1082,6 +1632,23 @@ class WorkspaceSnapshotService:
 
                     sql_data = json.loads((stage / "account_export.json").read_text(encoding="utf-8"))
                     mem_data = json.loads((stage / "memory_export.json").read_text(encoding="utf-8"))
+                    ingestion_data = json.loads((stage / "ingestion_ledger.json").read_text(encoding="utf-8"))
+
+                    # Validate all retained object references before changing
+                    # provider roots or application rows.
+                    for obj in manifest.get("seaweedfs_objects", []):
+                        rel_path = str(obj["relative_path"])
+                        object_key = str(obj["object_key"])
+                        from app.storage.base import assert_key_in_account_scope
+                        assert_key_in_account_scope(user_id, target_account_id, object_key)
+                        expected_prefix = f"users/{user_id}/accounts/{target_account_id}/"
+                        if rel_path != object_key.removeprefix(expected_prefix):
+                            raise RuntimeError("Snapshot artifact reference is outside its account prefix")
+                        body = await self._storage.get_object(
+                            user_id=user_id, account_id=target_account_id, object_key=object_key
+                        )
+                        if _sha256_bytes(body) != obj.get("sha256"):
+                            raise RuntimeError(f"Referenced SeaweedFS artifact checksum mismatch: {rel_path}")
 
                     # Step 4: Initialize and verify restored providers & SeaweedFS objects
                     self._workspace.set_workspace_operation(
@@ -1104,33 +1671,20 @@ class WorkspaceSnapshotService:
                             close_fn = getattr(prov, "close", None)
                             if close_fn is not None and not prov.capabilities.is_mock:
                                 await close_fn()
-                        for label, root_str in (
-                            ("cognee", self._cognee_data_root),
-                            ("mem0", self._mem0_qdrant_path),
-                        ):
+                        providers_closed = True
+                        source_roots: dict[str, Path] = {}
+                        destinations: dict[str, Path] = {}
+                        for label, root_str in (("cognee", self._cognee_data_root), ("mem0", self._mem0_qdrant_path)):
                             staged_tree = stage / "providers" / label
                             if root_str and staged_tree.exists():
-                                dst_root = Path(root_str)
-                                if dst_root.exists():
-                                    shutil.rmtree(dst_root)
-                                shutil.copytree(staged_tree, dst_root)
+                                source_roots[label] = staged_tree
+                                destinations[label] = Path(root_str)
+                        installed_provider_trees = _install_provider_trees(
+                            source_roots, destinations, operation_id=snapshot_id
+                        )
                         if self._reinit_providers_fn is not None:
                             await self._reinit_providers_fn()
-
-                    # Restore SeaweedFS / ObjectStorage objects under their original scoped keys
-                    for obj in manifest.get("seaweedfs_objects", []):
-                        rel_path = str(obj["relative_path"])
-                        body = (stage / "seaweedfs-objects" / rel_path).read_bytes()
-                        if _sha256_bytes(body) != obj["sha256"]:
-                            raise RuntimeError(f"SeaweedFS artifact checksum mismatch: {rel_path}")
-                        await self._storage.put_object(
-                            user_id=user_id,
-                            account_id=target_account_id,
-                            relative_path=rel_path,
-                            data=body,
-                            content_type=str(obj.get("content_type", "application/octet-stream")),
-                            metadata=dict(obj.get("metadata", {})),
-                        )
+                        providers_closed = False
 
                     # Restore provider memories while enforcing authoritative deletion markers
                     for provider_name, pdata in mem_data.items():
@@ -1178,6 +1732,11 @@ class WorkspaceSnapshotService:
                                 for sid in merged_tombstones:
                                     tombstones_obj.begin(scope.namespace_key, sid)
                                     tombstones_obj.finish(scope.namespace_key, sid)
+                            if merged_tombstones and prov.capabilities.supports_list and prov.capabilities.supports_delete:
+                                live_rows = await prov.list_memories(scope, limit=10000)
+                                for record in live_rows:
+                                    if str(record.metadata.get("source_id", "")) in merged_tombstones:
+                                        await prov.delete_memory(scope, record.memory_id)
 
                     # Ensure ConnectedAccountORM row exists (in RESTORING state) before restoring child FK tables
                     with self._db.session() as db:
@@ -1202,6 +1761,13 @@ class WorkspaceSnapshotService:
                     self._restore_account_sql(
                         user_id=user_id, account_id=target_account_id, data=sql_data
                     )
+                    if self._ingestor is not None:
+                        await asyncio.to_thread(
+                            self._ingestor.restore_account_state,
+                            user_id=user_id,
+                            account_id=target_account_id,
+                            payload=ingestion_data,
+                        )
 
                 # Step 5: Activate restored workspace with a fresh generation and closed AI gate
                 self._workspace.set_workspace_operation(
@@ -1249,15 +1815,33 @@ class WorkspaceSnapshotService:
                         snap_row.error_message = None
                         snap_row.updated_at = utc_now()
 
+                _commit_provider_trees(installed_provider_trees)
+
                 return self.get_snapshot(user_id=user_id, snapshot_id=snapshot_id)
 
-            except Exception as exc:
+            except BaseException as exc:
                 logger.error(
                     "workspace_restore_failed",
                     user_id=user_id,
                     snapshot_id=snapshot_id,
                     error=str(exc),
                 )
+                if providers_closed and self._reinit_providers_fn is not None:
+                    try:
+                        await self._reinit_providers_fn()
+                    except Exception:
+                        pass
+                if installed_provider_trees:
+                    try:
+                        for provider_name in self._registry.list_names():
+                            close_fn = getattr(self._registry.get(provider_name), "close", None)
+                            if close_fn is not None and not self._registry.get(provider_name).capabilities.is_mock:
+                                await close_fn()
+                        _rollback_provider_trees(installed_provider_trees)
+                        if self._reinit_providers_fn is not None:
+                            await self._reinit_providers_fn()
+                    except Exception:
+                        logger.error("workspace_restore_rollback_failed", user_id=user_id, snapshot_id=snapshot_id)
                 with self._db.session() as db:
                     acct = db.get(ConnectedAccountORM, target_account_id)
                     if acct is not None and acct.status == AccountStatus.RESTORING.value:
@@ -1270,6 +1854,13 @@ class WorkspaceSnapshotService:
                     lease_row.operation_stage = "failed"
                     lease_row.operation_error = str(exc)
                     lease_row.updated_at = utc_now()
+                    snap_row = db.get(WorkspaceSnapshotORM, snapshot_id)
+                    if snap_row is not None and snap_row.status == "archived":
+                        snap_row.progress_stage = "restore_failed"
+                        snap_row.error_message = str(exc)
+                        snap_row.updated_at = utc_now()
+                if not isinstance(exc, Exception):
+                    raise
                 raise ConflictError(f"Workspace restore failed; partial data was not exposed: {exc}") from exc
 
     async def delete_snapshot(
@@ -1287,15 +1878,22 @@ class WorkspaceSnapshotService:
         async with self._workspace._gate:
             with self._db.session() as db:
                 row = db.get(WorkspaceSnapshotORM, snapshot_id)
-                if row is None or row.status == "deleted":
+                if row is None or row.status in {"deleted", "deleting"}:
                     raise NotFoundError("Workspace snapshot not found")
                 if row.user_id != user_id:
                     raise ScopeIsolationError("Workspace snapshot does not belong to the authenticated user")
-                object_key = row.object_key
-                manifest_key = row.manifest_key
-
-            await self._storage.delete_snapshot_object(snapshot_key=object_key)
-            await self._storage.delete_snapshot_object(snapshot_key=manifest_key)
+                row.status = "deleting"
+                row.progress_stage = "deleting_objects"
+                row.updated_at = utc_now()
+            try:
+                await self._delete_snapshot_objects(row.object_key, row.manifest_key)
+            except Exception as exc:
+                with self._db.session() as db:
+                    row = db.get(WorkspaceSnapshotORM, snapshot_id)
+                    if row is not None:
+                        row.error_message = f"Snapshot deletion pending ({type(exc).__name__})"
+                        row.updated_at = utc_now()
+                raise ConflictError("Snapshot is invalidated; object cleanup is pending recovery") from exc
 
             with self._db.session() as db:
                 row = db.get(WorkspaceSnapshotORM, snapshot_id)
@@ -1305,3 +1903,45 @@ class WorkspaceSnapshotService:
                     row.updated_at = utc_now()
 
             return {"snapshot_id": snapshot_id, "deleted": True}
+
+    async def _delete_snapshot_objects(self, object_key: str, manifest_key: str) -> None:
+        await self._storage.delete_snapshot_object(snapshot_key=object_key)
+        await self._storage.delete_snapshot_object(snapshot_key=manifest_key)
+
+    async def invalidate_account_snapshots(self, user_id: str, account_id: str) -> None:
+        """Invalidate every archive before account purge, then remove its objects."""
+        with self._db.session() as db:
+            rows = db.execute(select(WorkspaceSnapshotORM).where(
+                WorkspaceSnapshotORM.user_id == user_id,
+                WorkspaceSnapshotORM.account_id == account_id,
+                WorkspaceSnapshotORM.status != "deleted",
+            )).scalars().all()
+            snapshot_ids = [row.snapshot_id for row in rows]
+            for row in rows:
+                row.status = "deleting"
+                row.progress_stage = "permanent_account_deletion"
+                row.error_message = None
+                row.updated_at = utc_now()
+        failures: list[str] = []
+        for snapshot_id in snapshot_ids:
+            with self._db.session() as db:
+                row = db.get(WorkspaceSnapshotORM, snapshot_id)
+                if row is None:
+                    continue
+                object_key, manifest_key = row.object_key, row.manifest_key
+            try:
+                await self._delete_snapshot_objects(object_key, manifest_key)
+            except Exception as exc:
+                failures.append(f"{snapshot_id}:{type(exc).__name__}")
+                continue
+            with self._db.session() as db:
+                row = db.get(WorkspaceSnapshotORM, snapshot_id)
+                if row is not None:
+                    row.status = "deleted"
+                    row.progress_stage = "deleted"
+                    row.error_message = None
+                    row.updated_at = utc_now()
+        if failures:
+            raise ConflictError(
+                "Account data was cleared and snapshots were invalidated, but object deletion needs recovery"
+            )

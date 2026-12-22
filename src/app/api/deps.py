@@ -175,6 +175,8 @@ def build_container(settings: Settings) -> AppContainer:
         workspace=workspace,
         ingestor=ingestor,
     )
+    secret = settings.app_secret_key.get_secret_value() if settings.app_secret_key else None
+    token_cipher = TokenCipher(secret)
     snapshots = WorkspaceSnapshotService(
         db=db,
         workspace=workspace,
@@ -184,9 +186,13 @@ def build_container(settings: Settings) -> AppContainer:
         ingestor=ingestor,
         cognee_data_root=settings.cognee_data_root if settings.memory_provider_mode == "live" else None,
         mem0_qdrant_path=settings.mem0_qdrant_path if settings.memory_provider_mode == "live" else None,
+        snapshot_cipher=token_cipher,
+        model_config_ids={
+            "llm_model_id": settings.bedrock_llm_model_id,
+            "embedding_model_id": settings.bedrock_embedding_model_id,
+        },
     )
-    secret = settings.app_secret_key.get_secret_value() if settings.app_secret_key else None
-    token_cipher = TokenCipher(secret)
+    accounts.set_snapshot_cleanup(snapshots.invalidate_account_snapshots)
     auth_sessions = AuthSessionService(db=db)
 
     sessions = SessionService(db=db)

@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import io
+import zipfile
+import hashlib
 
 import pytest
 from fastapi.testclient import TestClient
@@ -10,6 +14,7 @@ from fastapi.testclient import TestClient
 from app.api.main import create_app
 from app.config import Settings
 from app.models.account import AccountStatus
+from app.db.orm import WorkspaceSnapshotORM
 from app.models.memory import MemoryCreateRequest, MemoryScope
 
 
@@ -24,6 +29,9 @@ def _make_client(tmp_path) -> tuple[TestClient, object]:
         object_storage_mode="mock",
         default_memory_provider="mock_cognee",
         allow_live_llm_for_gmail=False,
+        app_secret_key="synthetic-workspace-snapshot-test-key",
+        cognee_data_root=str(tmp_path / "cognee"),
+        mem0_qdrant_path=str(tmp_path / "mem0-qdrant"),
     )
     app = create_app(settings)
     client = TestClient(app)
@@ -118,6 +126,10 @@ async def test_archive_switch_restore_and_privacy_isolation(tmp_path) -> None:
         headers=_auth_headers(token, acct_a.account_id),
     )
     assert del_res.status_code == 200 and del_res.json()["deleted"] is True
+    container.snapshots._authoritative_tombstones.clear()
+    assert "src-deleted-1" in container.snapshots._collect_authoritative_tombstones(
+        user_id=user_id, account_id=acct_a.account_id, provider_name="mock_cognee"
+    )
 
     lease_before_archive = container.workspace.get_lease(user_id=user_id)
     assert lease_before_archive is not None
@@ -132,11 +144,18 @@ async def test_archive_switch_restore_and_privacy_isolation(tmp_path) -> None:
     assert snap["status"] == "archived"
     assert snap["size_bytes"] > 0
 
-    # Verify OAuth tokens & AI consent are NOT in snapshot bundle
+    # Snapshot objects are authenticated ciphertext; decrypted contents also
+    # exclude OAuth tokens and AI consent state.
     raw_bundle = await container.storage.get_snapshot_object(snapshot_key=snap["object_key"])
-    assert b"secret-oauth-access-a" not in raw_bundle
-    assert b"secret-oauth-refresh-a" not in raw_bundle
-    assert b"bedrock_gmail_authorized" not in raw_bundle
+    plaintext_bundle = container.token_cipher.decrypt_bytes(raw_bundle)
+    assert b"secret-oauth-access-a" not in plaintext_bundle
+    assert b"secret-oauth-refresh-a" not in plaintext_bundle
+    assert b"bedrock_gmail_authorized" not in plaintext_bundle
+    manifest_ciphertext = await container.storage.get_snapshot_object(snapshot_key=snap["manifest_key"])
+    manifest = json.loads(container.token_cipher.decrypt_bytes(manifest_ciphertext))
+    assert manifest["completion_status"] == "complete"
+    assert manifest["provider_versions"]
+    assert manifest["schema_versions"]["application"]
 
     # Archived account cannot be accessed by active agent
     blocked = client.get("/api/v1/sessions", headers=_auth_headers(token, acct_a.account_id))
@@ -362,16 +381,19 @@ async def test_older_snapshot_restore_cannot_resurrect_deleted_memory(tmp_path) 
     )
     items_before_del = client.get("/api/v1/memory/items", headers=_auth_headers(token, acct.account_id)).json()
     del_target = next(i for i in items_before_del if i["metadata"].get("source_id") == "src-later-del")
-    client.delete(f"/api/v1/memory/items/{del_target['memory_id']}", headers=_auth_headers(token, acct.account_id))
-
-    # Clear active workspace and restore the OLDER snapshot again
-    await container.accounts.remove_account(
-        user_id=user_id,
-        account_id=acct.account_id,
-        retention_action="clear",
-        confirm_clear=True,
+    delete_response = client.delete(
+        f"/api/v1/memory/items/{del_target['memory_id']}", headers=_auth_headers(token, acct.account_id)
     )
-    # Re-mark older_snap archived for test restoration
+    assert delete_response.status_code == 200
+    container.snapshots._authoritative_tombstones.clear()
+    assert "src-later-del" in container.snapshots._collect_authoritative_tombstones(
+        user_id=user_id, account_id=acct.account_id, provider_name="mock_cognee"
+    )
+
+    # Archive the current active workspace, but retain the account and its
+    # durable deletion ledger; restoring the older snapshot must still filter
+    # the intentionally deleted source.
+    await container.snapshots.archive_workspace(user_id=user_id, account_id=acct.account_id)
     res = client.post(
         f"/api/v1/accounts/snapshots/{older_snap['snapshot_id']}/restore",
         headers=_auth_headers(token),
@@ -382,3 +404,145 @@ async def test_older_snapshot_restore_cannot_resurrect_deleted_memory(tmp_path) 
     assert "src-keep" in sources
     assert "src-later-del" not in sources
     assert mem_keep.memory_id != mem_del.memory_id
+
+
+@pytest.mark.asyncio
+async def test_snapshot_rejects_incompatible_manifest_and_path_traversal(tmp_path) -> None:
+    client, container = _make_client(tmp_path)
+    user = client.post("/api/v1/users", json={"display_name": "Eve", "email": "eve@example.com"}).json()
+    token, user_id = user["access_token"], user["user_id"]
+    account = container.accounts.connect_account(
+        user_id=user_id, display_label="Eve synthetic", provider="mock_gmail",
+        external_account_id="eve@example.com", email="eve@example.com", memory_provider="mock_cognee",
+    )
+    snapshot = client.post(f"/api/v1/accounts/{account.account_id}/archive", headers=_auth_headers(token)).json()
+    encrypted_manifest = await container.storage.get_snapshot_object(snapshot_key=snapshot["manifest_key"])
+    manifest = json.loads(container.token_cipher.decrypt_bytes(encrypted_manifest))
+
+    manifest["schema_versions"]["application"] = "incompatible-schema"
+    changed_manifest = container.token_cipher.encrypt_bytes(json.dumps(manifest).encode())
+    await container.storage.put_snapshot_object(snapshot_key=snapshot["manifest_key"], data=changed_manifest)
+    with container.db.session() as db:
+        row = db.get(WorkspaceSnapshotORM, snapshot["snapshot_id"])
+        row.manifest_sha256 = hashlib.sha256(changed_manifest).hexdigest()
+    incompatible = client.post(
+        f"/api/v1/accounts/snapshots/{snapshot['snapshot_id']}/restore", headers=_auth_headers(token)
+    )
+    assert incompatible.status_code == 409
+    assert container.workspace.get_lease(user_id=user_id) is None
+
+    manifest["schema_versions"]["application"] = "0004_authoritative_memory_deletions"
+    malicious_zip = io.BytesIO()
+    with zipfile.ZipFile(malicious_zip, "w") as archive:
+        archive.writestr("../outside.txt", b"must not escape stage")
+    encrypted_bundle = container.token_cipher.encrypt_bytes(malicious_zip.getvalue())
+    manifest["bundle_sha256"] = hashlib.sha256(encrypted_bundle).hexdigest()
+    changed_manifest = container.token_cipher.encrypt_bytes(json.dumps(manifest).encode())
+    await container.storage.put_snapshot_object(snapshot_key=snapshot["object_key"], data=encrypted_bundle)
+    await container.storage.put_snapshot_object(snapshot_key=snapshot["manifest_key"], data=changed_manifest)
+    with container.db.session() as db:
+        row = db.get(WorkspaceSnapshotORM, snapshot["snapshot_id"])
+        row.manifest_sha256 = hashlib.sha256(changed_manifest).hexdigest()
+    traversal = client.post(
+        f"/api/v1/accounts/snapshots/{snapshot['snapshot_id']}/restore", headers=_auth_headers(token)
+    )
+    assert traversal.status_code == 409
+    assert container.workspace.get_lease(user_id=user_id) is None
+    assert container.accounts.get_account(user_id=user_id, account_id=account.account_id).status == AccountStatus.ARCHIVED
+
+
+@pytest.mark.asyncio
+async def test_failed_snapshot_delete_is_not_restorable_and_recovers(tmp_path) -> None:
+    client, container = _make_client(tmp_path)
+    user = client.post("/api/v1/users", json={"display_name": "Finn", "email": "finn@example.com"}).json()
+    token, user_id = user["access_token"], user["user_id"]
+    account = container.accounts.connect_account(
+        user_id=user_id, display_label="Finn synthetic", provider="mock_gmail",
+        external_account_id="finn@example.com", email="finn@example.com", memory_provider="mock_cognee",
+    )
+    snapshot = client.post(f"/api/v1/accounts/{account.account_id}/archive", headers=_auth_headers(token)).json()
+    original_delete = container.storage.delete_snapshot_object
+    calls = 0
+
+    async def fail_once(*, snapshot_key: str):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("synthetic deletion interruption")
+        return await original_delete(snapshot_key=snapshot_key)
+
+    container.storage.delete_snapshot_object = fail_once  # type: ignore[method-assign]
+    with pytest.raises(Exception, match="cleanup is pending recovery"):
+        await container.snapshots.delete_snapshot(
+            user_id=user_id, snapshot_id=snapshot["snapshot_id"], confirm_delete=True
+        )
+    with pytest.raises(Exception, match="not found"):
+        container.snapshots.get_snapshot(user_id=user_id, snapshot_id=snapshot["snapshot_id"])
+    container.storage.delete_snapshot_object = original_delete  # type: ignore[method-assign]
+    recovered = await container.snapshots.recover_interrupted_operations()
+    assert recovered["deletions_completed"] == 1
+    with pytest.raises(Exception, match="not found"):
+        await container.storage.get_snapshot_object(snapshot_key=snapshot["object_key"])
+
+
+@pytest.mark.asyncio
+async def test_permanent_account_delete_invalidates_only_its_snapshots(tmp_path) -> None:
+    client, container = _make_client(tmp_path)
+    user = client.post("/api/v1/users", json={"display_name": "Gail", "email": "gail@example.com"}).json()
+    token, user_id = user["access_token"], user["user_id"]
+    account_a = container.accounts.connect_account(
+        user_id=user_id, display_label="Gail A", provider="mock_gmail",
+        external_account_id="gail-a@example.com", email="gail-a@example.com", memory_provider="mock_cognee",
+    )
+    snap_a = client.post(f"/api/v1/accounts/{account_a.account_id}/archive", headers=_auth_headers(token)).json()
+    account_b = container.accounts.connect_account(
+        user_id=user_id, display_label="Gail B", provider="mock_gmail",
+        external_account_id="gail-b@example.com", email="gail-b@example.com", memory_provider="mock_cognee",
+    )
+    snap_b = client.post(f"/api/v1/accounts/{account_b.account_id}/archive", headers=_auth_headers(token)).json()
+
+    deleted = client.request(
+        "DELETE", f"/api/v1/accounts/{account_a.account_id}", headers=_auth_headers(token),
+        json={"retention_action": "clear", "confirm_clear": True},
+    )
+    assert deleted.status_code == 200, deleted.text
+    with pytest.raises(Exception, match="not found"):
+        container.snapshots.get_snapshot(user_id=user_id, snapshot_id=snap_a["snapshot_id"])
+    assert (await container.snapshots.validate_snapshot(user_id=user_id, snapshot_id=snap_b["snapshot_id"]))["completion_status"] == "complete"
+
+
+@pytest.mark.asyncio
+async def test_restore_cancellation_leaves_workspace_unavailable_and_recoverable(tmp_path) -> None:
+    client, container = _make_client(tmp_path)
+    user = client.post("/api/v1/users", json={"display_name": "Hank", "email": "hank@example.com"}).json()
+    token, user_id = user["access_token"], user["user_id"]
+    account = container.accounts.connect_account(
+        user_id=user_id, display_label="Hank synthetic", provider="mock_gmail",
+        external_account_id="hank@example.com", email="hank@example.com", memory_provider="mock_cognee",
+    )
+    archived = client.post(
+        f"/api/v1/accounts/{account.account_id}/archive", headers=_auth_headers(token)
+    )
+    assert archived.status_code == 200, archived.text
+
+    original_get = container.storage.get_snapshot_object
+
+    async def cancel_during_download(*, snapshot_key: str):
+        raise asyncio.CancelledError()
+
+    container.storage.get_snapshot_object = cancel_during_download  # type: ignore[method-assign]
+    with pytest.raises(asyncio.CancelledError):
+        await container.snapshots.restore_workspace(
+            user_id=user_id, snapshot_id=archived.json()["snapshot_id"]
+        )
+    container.storage.get_snapshot_object = original_get  # type: ignore[method-assign]
+
+    workspace = container.workspace.get_workspace_status(user_id=user_id)
+    assert workspace["active_account_id"] is None
+    assert workspace["workspace_state"] == "failed"
+    assert workspace["operation_stage"] == "failed"
+    assert container.accounts.get_account(user_id=user_id, account_id=account.account_id).status == AccountStatus.ARCHIVED
+
+    recovered = await container.snapshots.recover_interrupted_operations()
+    assert recovered["restores_fenced"] == 0
+    assert container.workspace.get_workspace_status(user_id=user_id)["active_account_id"] is None

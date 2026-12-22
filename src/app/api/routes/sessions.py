@@ -11,9 +11,25 @@ from fastapi.responses import StreamingResponse
 
 from app.api.deps import AppContainer, get_container, require_account_scope
 from app.api.schemas import AddMessageRequest, AgentTurnRequest, CreateSessionRequest
-from app.errors import AppError
+from app.errors import AppError, ScopeIsolationError
 
 router = APIRouter(prefix="/api/v1/sessions", tags=["sessions"])
+
+
+async def _fenced_session_write(container: AppContainer, user_id: str, account_id: str, write):
+    lease = container.workspace.get_lease(user_id=user_id)
+    if lease is not None and lease.account_id != account_id:
+        raise ScopeIsolationError("Active workspace lease does not match account")
+    if lease is not None:
+        return await container.workspace.run_fenced_write(lease, write)
+    # Synthetic/local accounts do not always allocate a durable Gmail lease.
+    # Still hold the same coordinator gate and re-check account state so an
+    # archive cannot race a request that passed the dependency just beforehand.
+    async with container.workspace._gate:
+        account = container.accounts.get_account(user_id=user_id, account_id=account_id)
+        if account.status.value != "active":
+            raise ScopeIsolationError("Account workspace stopped being active before the write")
+        return await write()
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -23,13 +39,16 @@ async def create_session(
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
     user_id, account_id = scope
-    session = container.sessions.create_session(
-        user_id=user_id,
-        account_id=account_id,
-        title=payload.title,
-        memory_provider=payload.memory_provider,
-        metadata=payload.metadata,
-    )
+    async def write_session():
+        return container.sessions.create_session(
+            user_id=user_id,
+            account_id=account_id,
+            title=payload.title,
+            memory_provider=payload.memory_provider,
+            metadata=payload.metadata,
+        )
+
+    session = await _fenced_session_write(container, user_id, account_id, write_session)
     return session.model_dump(mode="json")
 
 
@@ -67,14 +86,17 @@ async def add_message(
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
     user_id, account_id = scope
-    msg = container.sessions.add_message(
-        user_id=user_id,
-        account_id=account_id,
-        session_id=session_id,
-        role=payload.role,
-        content=payload.content,
-        metadata=payload.metadata,
-    )
+    async def write_message():
+        return container.sessions.add_message(
+            user_id=user_id,
+            account_id=account_id,
+            session_id=session_id,
+            role=payload.role,
+            content=payload.content,
+            metadata=payload.metadata,
+        )
+
+    msg = await _fenced_session_write(container, user_id, account_id, write_message)
     return msg.model_dump(mode="json")
 
 
@@ -103,14 +125,17 @@ async def run_agent_turn(
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
     user_id, account_id = scope
-    result = await container.orchestrator.handle_turn(
-        user_id=user_id,
-        account_id=account_id,
-        session_id=session_id,
-        user_input=payload.user_input,
-        top_k=payload.top_k,
-        remember_input=payload.remember_input,
-    )
+    async def run_turn():
+        return await container.orchestrator.handle_turn(
+            user_id=user_id,
+            account_id=account_id,
+            session_id=session_id,
+            user_input=payload.user_input,
+            top_k=payload.top_k,
+            remember_input=payload.remember_input,
+        )
+
+    result = await _fenced_session_write(container, user_id, account_id, run_turn)
     return {
         "user_message": result.user_message.model_dump(mode="json"),
         "assistant_message": result.assistant_message.model_dump(mode="json"),
@@ -137,15 +162,32 @@ async def stream_agent_turn(
 
     async def event_stream():
         try:
-            async for evt in container.orchestrator.stream_turn(
-                user_id=user_id,
-                account_id=account_id,
-                session_id=session_id,
-                user_input=payload.user_input,
-                top_k=payload.top_k,
-                remember_input=payload.remember_input,
-                cancel_signal=cancel_signal,
-            ):
+            def source():
+                return container.orchestrator.stream_turn(
+                    user_id=user_id,
+                    account_id=account_id,
+                    session_id=session_id,
+                    user_input=payload.user_input,
+                    top_k=payload.top_k,
+                    remember_input=payload.remember_input,
+                    cancel_signal=cancel_signal,
+                )
+
+            lease = container.workspace.get_lease(user_id=user_id)
+            if lease is not None and lease.account_id != account_id:
+                raise ScopeIsolationError("Active workspace lease does not match account")
+            if lease is not None:
+                stream = container.workspace.stream_fenced_write(lease, source)
+            else:
+                async def no_lease_stream():
+                    async with container.workspace._gate:
+                        account = container.accounts.get_account(user_id=user_id, account_id=account_id)
+                        if account.status.value != "active":
+                            raise ScopeIsolationError("Account workspace stopped being active before the stream")
+                        async for event in source():
+                            yield event
+                stream = no_lease_stream()
+            async for evt in stream:
                 if await request.is_disconnected():
                     cancel_signal.set()
                     break

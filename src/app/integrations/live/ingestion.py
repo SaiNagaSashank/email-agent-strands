@@ -456,3 +456,52 @@ class EmailMemoryIngestor:
             return n
 
         return await asyncio.to_thread(clear)
+
+    def export_account_state(self, user_id: str, account_id: str) -> dict[str, Any]:
+        """Export only the checkpoint/ledger rows owned by one account."""
+        tables = {
+            "ingestion": ("user_id", "account_id", "provider", "source_id", "content_hash", "object_key"),
+            "cursors": ("user_id", "account_id", "provider", "cursor", "complete"),
+            "ingestion_stats": ("user_id", "account_id", "provider", "failed_batches", "retried_batches", "last_error"),
+            "artifacts_ledger": ("user_id", "account_id", "source_id", "object_key"),
+        }
+        with sqlite3.connect(self._path) as db:
+            db.row_factory = sqlite3.Row
+            data = {
+                name: [dict(row) for row in db.execute(
+                    f"SELECT {','.join(columns)} FROM {name} WHERE user_id=? AND account_id=?",
+                    (user_id, account_id),
+                )]
+                for name, columns in tables.items()
+            }
+        return {"schema_version": 1, "user_id": user_id, "account_id": account_id, "tables": data}
+
+    def restore_account_state(self, *, user_id: str, account_id: str, payload: dict[str, Any]) -> None:
+        """Atomically replace one account's ledger rows from a validated export."""
+        if payload.get("schema_version") != 1 or payload.get("user_id") != user_id or payload.get("account_id") != account_id:
+            raise ValueError("Ingestion ledger snapshot identity or schema mismatch")
+        tables = {
+            "ingestion": ("user_id", "account_id", "provider", "source_id", "content_hash", "object_key"),
+            "cursors": ("user_id", "account_id", "provider", "cursor", "complete"),
+            "ingestion_stats": ("user_id", "account_id", "provider", "failed_batches", "retried_batches", "last_error"),
+            "artifacts_ledger": ("user_id", "account_id", "source_id", "object_key"),
+        }
+        table_data = payload.get("tables")
+        if not isinstance(table_data, dict):
+            raise ValueError("Ingestion ledger snapshot tables are invalid")
+        with sqlite3.connect(self._path, timeout=30) as db:
+            db.execute("PRAGMA busy_timeout=30000")
+            for name in tables:
+                db.execute(f"DELETE FROM {name} WHERE user_id=? AND account_id=?", (user_id, account_id))
+            for name, columns in tables.items():
+                rows = table_data.get(name, [])
+                if not isinstance(rows, list):
+                    raise ValueError(f"Ingestion ledger table {name} is invalid")
+                placeholders = ",".join("?" for _ in columns)
+                for row in rows:
+                    if not isinstance(row, dict) or row.get("user_id") != user_id or row.get("account_id") != account_id:
+                        raise ValueError(f"Ingestion ledger row escapes account scope in {name}")
+                    db.execute(
+                        f"INSERT INTO {name}({','.join(columns)}) VALUES({placeholders})",
+                        tuple(row.get(column) for column in columns),
+                    )

@@ -238,3 +238,42 @@ async def test_exceptions_cancellation_generation_and_reset_recovery(tmp_path) -
     assert recovered_for == ["acct_a"]
     lease_b = ws.mark_active_account(user_id=user_id, account_id="acct_b")
     assert lease_b.account_id == "acct_b"
+
+
+@pytest.mark.asyncio
+async def test_stream_fence_blocks_archive_barrier_until_stream_finishes(tmp_path) -> None:
+    _, ws, user_id = _make_workspace(tmp_path)
+    lease = ws.mark_active_account(user_id=user_id, account_id="acct_a")
+    started = asyncio.Event()
+    release = asyncio.Event()
+    order: list[str] = []
+
+    async def source():
+        async def record_stream_write() -> None:
+            order.append("stream-write")
+
+        await ws.run_fenced_write(lease, record_stream_write)
+        started.set()
+        yield "first"
+        await release.wait()
+        yield "last"
+
+    async def consume():
+        return [item async for item in ws.stream_fenced_write(lease, source)]
+
+    stream_task = asyncio.create_task(consume())
+    await asyncio.wait_for(started.wait(), timeout=2)
+    archive_entered = asyncio.Event()
+
+    async def archive_barrier() -> None:
+        async with ws._gate:
+            archive_entered.set()
+            order.append("archive")
+
+    archive_task = asyncio.create_task(archive_barrier())
+    await asyncio.sleep(0.02)
+    assert not archive_entered.is_set()
+    release.set()
+    assert await stream_task == ["first", "last"]
+    await asyncio.wait_for(archive_task, timeout=2)
+    assert order == ["stream-write", "archive"]

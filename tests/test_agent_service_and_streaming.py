@@ -57,6 +57,12 @@ def test_streaming_turn_and_source_references_end_to_end(client: TestClient) -> 
     assert client.post("/api/v1/email/sync", headers=h_a).status_code == 200
     assert client.post("/api/v1/email/sync", headers=h_b).status_code == 200
 
+    # The mock-account fixture creates two independent namespaces for this
+    # routing test. Rebind its coordinator lease to A before A-scoped writes.
+    client.app.state.container.workspace.mark_active_account(
+        user_id=u["user_id"], account_id=acct_a["account_id"]
+    )
+
     sess_a = client.post("/api/v1/sessions", headers=h_a, json={"title": "SSE Chat"}).json()
 
     # Synchronous turn returns source citations

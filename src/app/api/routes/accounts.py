@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Query, status
 
 from app.api.deps import AppContainer, get_container, require_user_id
 from app.api.schemas import (
@@ -156,12 +156,13 @@ async def remove_account(
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
     req = payload or RemoveAccountRequest()
-    outcome, summary = await container.accounts.remove_account(
-        user_id=user_id,
-        account_id=account_id,
-        retention_action=req.retention_action,
-        confirm_clear=req.confirm_clear,
-    )
+    async with container.workspace._gate:
+        outcome, summary = await container.accounts.remove_account(
+            user_id=user_id,
+            account_id=account_id,
+            retention_action=req.retention_action,
+            confirm_clear=req.confirm_clear,
+        )
     return {
         "account_id": account_id,
         "outcome": outcome,
@@ -192,10 +193,35 @@ async def get_workspace_status(
 
 @router.get("/accounts/snapshots")
 async def list_workspace_snapshots(
+    account_id: str | None = Query(default=None),
     user_id: str = Depends(require_user_id),
     container: AppContainer = Depends(get_container),
 ) -> list[dict[str, object]]:
-    return [asdict(item) for item in container.snapshots.list_snapshots(user_id=user_id)]
+    rows = (
+        container.snapshots.list_account_snapshots(user_id=user_id, account_id=account_id)
+        if account_id is not None
+        else container.snapshots.list_snapshots(user_id=user_id)
+    )
+    return [asdict(item) for item in rows]
+
+
+@router.get("/accounts/snapshots/{snapshot_id}")
+async def inspect_workspace_snapshot(
+    snapshot_id: str,
+    user_id: str = Depends(require_user_id),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    return await container.snapshots.inspect_snapshot_metadata(user_id=user_id, snapshot_id=snapshot_id)
+
+
+@router.post("/accounts/snapshots/{snapshot_id}/validate")
+async def validate_workspace_snapshot(
+    snapshot_id: str,
+    user_id: str = Depends(require_user_id),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    manifest = await container.snapshots.validate_snapshot(user_id=user_id, snapshot_id=snapshot_id)
+    return {"snapshot_id": snapshot_id, "valid": True, "completion_status": manifest["completion_status"]}
 
 
 @router.post("/accounts/{account_id}/archive")

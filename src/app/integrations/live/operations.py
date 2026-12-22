@@ -70,6 +70,16 @@ class MemoryOperationJournal:
             ).fetchone()
             return dict(row) if row else None
 
+    def list_unresolved(self, namespace_key: str) -> list[dict[str, Any]]:
+        with self._connect() as db:
+            db.row_factory = sqlite3.Row
+            return [dict(row) for row in db.execute(
+                "SELECT operation_id, kind, source_id, memory_id, version, status "
+                "FROM memory_operations WHERE namespace_key=? "
+                "AND status IN ('pending','uncertain') ORDER BY updated_at",
+                (namespace_key,),
+            )]
+
     def begin(self, namespace_key: str, op_id: str, *, kind: str, source_id: str,
               memory_id: str | None = None, version: int | None = None,
               digest: str | None = None) -> dict[str, Any]:

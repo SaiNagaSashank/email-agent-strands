@@ -39,6 +39,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         container = build_container(app_settings)
         await container.initialize_live_providers()
+        await container.snapshots.recover_interrupted_operations()
         app.state.container = container
         logger.info(
             "application_started",

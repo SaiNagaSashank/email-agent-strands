@@ -31,8 +31,24 @@ class TokenCipher:
     """Symmetric Fernet cipher for encrypting OAuth tokens at rest."""
 
     def __init__(self, secret: str | None = None) -> None:
+        self._has_stable_key = bool(secret and secret.strip())
         raw_secret = secret.strip() if secret and secret.strip() else secrets.token_urlsafe(32)
         self._fernet = Fernet(_derive_fernet_key(raw_secret))
+
+    @property
+    def has_stable_key(self) -> bool:
+        """Whether ciphertext remains decryptable after an application restart."""
+        return self._has_stable_key
+
+    def encrypt_bytes(self, plaintext: bytes) -> bytes:
+        """Authenticated encryption for opaque application archives."""
+        return self._fernet.encrypt(plaintext)
+
+    def decrypt_bytes(self, ciphertext: bytes) -> bytes:
+        try:
+            return self._fernet.decrypt(ciphertext)
+        except InvalidToken as exc:
+            raise AuthenticationError("Encrypted workspace snapshot could not be authenticated") from exc
 
     def encrypt(self, plaintext: str) -> str:
         return self._fernet.encrypt(plaintext.encode("utf-8")).decode("ascii")

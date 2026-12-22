@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
 
 from sqlalchemy import delete
 
@@ -100,6 +101,11 @@ class AccountService:
         self._jobs = BackgroundJobRepository()
         # Local active selection map: user_id -> account_id (for single-user/dev UX)
         self._active_account_by_user: dict[str, str] = {}
+        self._snapshot_cleanup: Callable[[str, str], Awaitable[None]] | None = None
+
+    def set_snapshot_cleanup(self, cleanup: Callable[[str, str], Awaitable[None]]) -> None:
+        """Connect permanent account removal to durable snapshot invalidation."""
+        self._snapshot_cleanup = cleanup
 
     def create_user(
         self,
@@ -306,6 +312,8 @@ class AccountService:
                     "Explicit confirmation (confirm_clear=true) is required before clearing account data"
                 )
             summary = await self.clear_account_data(user_id=user_id, account_id=account_id)
+            if self._snapshot_cleanup is not None:
+                await self._snapshot_cleanup(user_id, account_id)
             with self._db.session() as db:
                 from app.db.orm import ConnectedAccountORM, WorkspaceLeaseORM
 

@@ -493,3 +493,27 @@ class WorkspaceSnapshotORM(Base):
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+
+class AuthoritativeMemoryDeletionORM(Base):
+    """Durable deletion intent that older workspace archives cannot undo."""
+
+    __tablename__ = "authoritative_memory_deletions"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id", "account_id", "provider_name", "source_id",
+            name="uq_authoritative_memory_deletion_source",
+        ),
+        Index("ix_authoritative_memory_deletions_account", "user_id", "account_id"),
+    )
+
+    marker_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False
+    )
+    account_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("connected_accounts.account_id", ondelete="CASCADE"), nullable=False
+    )
+    provider_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_id: Mapped[str] = mapped_column(Text, nullable=False)
+    deleted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)

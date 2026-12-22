@@ -289,3 +289,43 @@ class WorkspaceCoordinator:
                     self._held_owner.reset(token)
                 self._owner_task = None
                 self._owner_lease = None
+
+    async def stream_fenced_write(
+        self,
+        lease: WorkspaceLease,
+        stream_fn: Callable[[], Any],
+    ):
+        """Keep the workspace barrier held for the full lifetime of a stream."""
+        lease_key = (lease.user_id, lease.account_id, lease.generation)
+        current_task = asyncio.current_task()
+        inherited_owner = self._held_owner.get()
+        if inherited_owner is not None:
+            inherited_task, inherited_lease = inherited_owner
+            if current_task is inherited_task:
+                if (not self._gate.locked() or self._owner_task is not current_task
+                        or self._owner_lease != inherited_lease or inherited_lease != lease_key):
+                    raise ScopeIsolationError("Workspace stream re-entrant owner is no longer active")
+                self._assert_lease_active(lease)
+                async for item in stream_fn():
+                    yield item
+                return
+            if (self._gate.locked() and self._owner_task is inherited_task
+                    and self._owner_lease == inherited_lease):
+                raise ScopeIsolationError("A child task cannot inherit an active workspace stream fence")
+
+        await self._gate.acquire()
+        token = None
+        try:
+            self._assert_lease_active(lease)
+            self._owner_task = current_task
+            self._owner_lease = lease_key
+            if current_task is not None:
+                token = self._held_owner.set((current_task, lease_key))
+            async for item in stream_fn():
+                yield item
+        finally:
+            if token is not None:
+                self._held_owner.reset(token)
+            self._owner_task = None
+            self._owner_lease = None
+            self._gate.release()
