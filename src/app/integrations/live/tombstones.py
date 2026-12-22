@@ -16,6 +16,7 @@ class MemoryTombstones:
 
     def __init__(self, path: str | Path) -> None:
         self._path = str(path)
+        self._memory_db = sqlite3.connect(":memory:", timeout=10, check_same_thread=False) if self._path == ":memory:" else None
         if self._path != ":memory:":
             Path(self._path).parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as db:
@@ -27,6 +28,8 @@ class MemoryTombstones:
             )
 
     def _connect(self) -> sqlite3.Connection:
+        if self._memory_db is not None:
+            return self._memory_db
         db = sqlite3.connect(self._path, timeout=10)
         db.execute("PRAGMA busy_timeout=10000")
         return db
