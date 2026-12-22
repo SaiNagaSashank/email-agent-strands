@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from app.auth.workspace import WorkspaceCoordinator
 from app.db.base import DatabaseManager
 from app.db.repositories import AccountRepository, BackgroundJobRepository, EmailRepository
@@ -27,8 +29,14 @@ from app.models.email import (
 )
 from app.models.job import JobStatus
 from app.models.memory import MemoryScope
+from app.storage.base import build_account_object_key
 
 logger = get_logger(__name__)
+
+
+def _utc_iso(dt: datetime) -> str:
+    """Normalize naive or aware datetimes to UTC ISO-8601 strings."""
+    return (dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)).isoformat()
 
 
 class EmailSyncService:
@@ -264,7 +272,7 @@ class EmailSyncService:
                                         thread_id=msg_payload.external_thread_id,
                                         subject=msg_payload.subject,
                                         sender=msg_payload.sender,
-                                        sent_at=msg_payload.sent_at.isoformat(),
+                                        sent_at=_utc_iso(msg_payload.sent_at),
                                         body=msg_payload.body_text,
                                         attachments=att_inputs,
                                     )
@@ -428,6 +436,16 @@ class EmailSyncService:
             assert account is not None
             target = provider_name or account.active_memory_provider
             messages = self._repo.list_messages_scoped(db, user_id=user_id, account_id=account_id)
+            ext_threads = {
+                t.thread_id: t.external_thread_id
+                for t in self._repo.list_threads_scoped(db, user_id=user_id, account_id=account_id)
+            }
+            atts_by_email = {
+                m.email_id: self._repo.list_attachments_for_email(
+                    db, user_id=user_id, account_id=account_id, email_id=m.email_id
+                )
+                for m in messages
+            }
             chk = self._repo.get_checkpoint_scoped(
                 db, user_id=user_id, account_id=account_id, provider=account.provider
             )
@@ -443,17 +461,43 @@ class EmailSyncService:
                 allow_live_llm_for_gmail=self._allow_live_llm_for_gmail,
             )
 
-        email_inputs = [
-            EmailInput(
-                message_id=m.external_message_id,
-                thread_id=m.thread_id,
-                subject=m.subject,
-                sender=m.sender,
-                sent_at=m.sent_at.isoformat(),
-                body=m.body_text,
+        email_inputs: list[EmailInput] = []
+        storage = getattr(self._ingestor, "_storage", None)
+        for m in messages:
+            att_inputs: list[EmailAttachmentInput] = []
+            for att in atts_by_email.get(m.email_id, ()):
+                data = b""
+                if storage is not None:
+                    key = build_account_object_key(
+                        user_id,
+                        account_id,
+                        f"email/{m.external_message_id}/attachments/{att.external_attachment_id}/{att.filename}",
+                    )
+                    try:
+                        data = await storage.get_object(
+                            user_id=user_id, account_id=account_id, object_key=key
+                        )
+                    except Exception:
+                        data = b""
+                att_inputs.append(
+                    EmailAttachmentInput(
+                        attachment_id=att.external_attachment_id,
+                        filename=att.filename,
+                        data=data,
+                        content_type=att.content_type,
+                    )
+                )
+            email_inputs.append(
+                EmailInput(
+                    message_id=m.external_message_id,
+                    thread_id=ext_threads.get(m.thread_id, m.thread_id),
+                    subject=m.subject,
+                    sender=m.sender,
+                    sent_at=_utc_iso(m.sent_at),
+                    body=m.body_text,
+                    attachments=tuple(att_inputs),
+                )
             )
-            for m in messages
-        ]
         batch = EmailBatch(
             account_id=account_id,
             messages=tuple(email_inputs),

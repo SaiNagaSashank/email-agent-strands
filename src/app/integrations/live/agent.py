@@ -95,7 +95,7 @@ class StrandsAgentService:
         if self._email_sync is None: return []
         return self._email_sync.list_messages(user_id=user_id, account_id=account_id, query=query)[:5]
 
-    def _agent(self, user_id: str, account_id: str) -> Any:
+    def _agent(self, user_id: str, account_id: str, collected_hits: list[Any] | None = None) -> Any:
         factory = self._factory
         if factory is None:
             from strands import Agent
@@ -108,6 +108,8 @@ class StrandsAgentService:
             def search_emails(query: str) -> str:
                 """Search cached email for this active account."""
                 hits = self._email_hits(user_id, account_id, query)
+                if collected_hits is not None:
+                    collected_hits.extend(hits)
                 return "\n".join(f"id={m.email_id} thread={m.thread_id} subject={m.subject} from={m.sender} date={m.sent_at}\n{m.body_text[:5000]}" for m in hits) or "No matching cached email."
             tools = [search_emails]
         else: tools = []
@@ -130,7 +132,8 @@ class StrandsAgentService:
         if remember_input:
             await self._memory.add_memory(user_id=user_id, account_id=account_id, session_id=session_id,
                 provider_name=scope.provider_name, request=MemoryCreateRequest(content=user_input))
-        agent = self._agent(user_id, account_id)
+        tool_hits: list[Any] = []
+        agent = self._agent(user_id, account_id, collected_hits=tool_hits)
         result = await asyncio.wait_for(asyncio.to_thread(agent, prompt), timeout=180)
         text = str(getattr(result, "message", result))
         # AgentResult's final message is structured; extract assistant text safely.
@@ -139,8 +142,9 @@ class StrandsAgentService:
             if isinstance(message, dict):
                 blocks = message.get("content", [])
                 text = "\n".join(str(b.get("text", "")) for b in blocks if isinstance(b, dict) and b.get("text")) or str(message)
+        dedup_hits = list({m.email_id: m for m in (*hits, *tool_hits)}.values())
         sources = [AgentSource(email_id=m.email_id, thread_id=m.thread_id, subject=m.subject,
-            sender=m.sender, sent_at=m.sent_at if isinstance(m.sent_at, datetime) else datetime.now(timezone.utc)) for m in hits]
+            sender=m.sender, sent_at=m.sent_at if isinstance(m.sent_at, datetime) else datetime.now(timezone.utc)) for m in dedup_hits]
         assistant = self._sessions.add_message(user_id=user_id, account_id=account_id,
             session_id=session_id, role=MessageRole.ASSISTANT, content=text,
             metadata={"sources": [s.model_dump(mode="json") for s in sources]})

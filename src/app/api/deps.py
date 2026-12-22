@@ -85,6 +85,7 @@ class AppContainer:
             llm_region=self.settings.aws_default_region,
             embedding_model=self.settings.bedrock_embedding_model_id,
             embedding_region=self.settings.bedrock_embedding_region,
+            timeout=180,
         )
         mem0 = Mem0MemoryProvider.from_env()
         self.memory_registry.replace(cognee)
@@ -161,6 +162,7 @@ def build_container(settings: Settings) -> AppContainer:
         ledger_path=settings.ingestion_ledger_path,
         storage=storage,
         providers={name: registry.get(name) for name in registry.list_names()},
+        timeout=240,
     )
     accounts = AccountService(
         db=db,

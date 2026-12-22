@@ -387,6 +387,8 @@ class CogneeMemoryProvider(_ProviderBase):
             litellm.aembedding = region_aware_aembedding
             litellm._cognee_region_wrapper_installed = True
         import cognee
+        from cognee.infrastructure.databases.relational import create_db_and_tables
+        await create_db_and_tables()
         provider = cls(cognee, timeout=timeout)
         return provider
 
@@ -476,4 +478,12 @@ class CogneeMemoryProvider(_ProviderBase):
             await self._call(self._sdk.datasets.list_datasets, deadline=10)
             return MemoryHealthStatus(provider_name=self.provider_name, healthy=True, status="ready")
         except Exception as exc:
+            if type(exc).__name__ == "DatabaseNotCreatedError":
+                try:
+                    from cognee.infrastructure.databases.relational import create_db_and_tables
+                    await self._call(create_db_and_tables, deadline=10)
+                    await self._call(self._sdk.datasets.list_datasets, deadline=10)
+                    return MemoryHealthStatus(provider_name=self.provider_name, healthy=True, status="ready")
+                except Exception as retry_exc:
+                    exc = retry_exc
             return MemoryHealthStatus(provider_name=self.provider_name, healthy=False, status="unavailable", details={"error_type": type(exc).__name__})

@@ -11,6 +11,7 @@ Coordinates with Codex's `SingleActiveWorkspace` contract:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TypeVar
@@ -38,6 +39,9 @@ class WorkspaceCoordinator:
     def __init__(self, db: DatabaseManager) -> None:
         self._db = db
         self._gate = asyncio.Lock()
+        self._held_lease: contextvars.ContextVar[tuple[str, str, int] | None] = (
+            contextvars.ContextVar("workspace_held_lease", default=None)
+        )
 
     def _get_or_create_row(self, db: object, user_id: str) -> WorkspaceLeaseORM:
         row = db.get(WorkspaceLeaseORM, user_id)  # type: ignore[attr-defined]
@@ -180,7 +184,9 @@ class WorkspaceCoordinator:
         write_fn: Callable[[], Awaitable[T]],
     ) -> T:
         """Execute a write only while holding the barrier and matching the durable generation."""
-        async with self._gate:
+        lease_key = (lease.user_id, lease.account_id, lease.generation)
+
+        async def _check_and_run() -> T:
             with self._db.session() as db:
                 row = db.get(WorkspaceLeaseORM, lease.user_id)
                 if (
@@ -193,3 +199,15 @@ class WorkspaceCoordinator:
                         "Workspace lease is stale or blocked by pending reset."
                     )
             return await write_fn()
+
+        # Allow re-entrant fenced writes in the same task for the same lease
+        # (e.g. LiveStrandsAgentAdapter.run_turn calling MemoryLifecycleService.add_memory).
+        if self._held_lease.get() == lease_key:
+            return await _check_and_run()
+
+        async with self._gate:
+            token = self._held_lease.set(lease_key)
+            try:
+                return await _check_and_run()
+            finally:
+                self._held_lease.reset(token)
