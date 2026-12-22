@@ -20,6 +20,9 @@ from app.models.memory import (MemoryCreateRequest,
     MemoryHealthStatus, MemoryRecord, MemoryScope, MemorySearchResult,
     MemoryUpdateRequest, OperationSupportMode, ProviderCapabilities, build_namespace_key)
 from app.integrations.live.tombstones import MemoryTombstones
+from app.integrations.live.operations import (
+    MemoryOperationJournal, UncertainMemoryOperationError, content_digest, operation_id,
+)
 
 
 class RetryableMemoryProviderError(RuntimeError):
@@ -106,11 +109,13 @@ class _ProviderBase(MemoryProvider):
 class Mem0MemoryProvider(_ProviderBase):
     """Mem0 OSS over embedded Qdrant; never opens a remote Qdrant endpoint."""
     def __init__(self, memory: Any, *, timeout: float = 60,
-                 tombstone_path: str | Path = ":memory:") -> None:
+                 tombstone_path: str | Path = ":memory:",
+                 operation_path: str | Path = ":memory:") -> None:
         super().__init__("mem0", timeout)
         self._memory = memory
         self._lock = asyncio.Lock()
         self._tombstones = MemoryTombstones(tombstone_path)
+        self._operations = MemoryOperationJournal(operation_path)
 
     async def close(self) -> None:
         """Release both Mem0's primary and telemetry Qdrant local handles."""
@@ -188,7 +193,8 @@ class Mem0MemoryProvider(_ProviderBase):
 
         memory.llm.generate_response = validated_generate
         return cls(memory, timeout=timeout,
-                   tombstone_path=Path(path) / "memory-tombstones.sqlite3")
+                   tombstone_path=Path(path) / "memory-tombstones.sqlite3",
+                   operation_path=Path(path) / "memory-operations.sqlite3")
 
     async def add_memory(self, scope: MemoryScope, request: MemoryCreateRequest) -> MemoryRecord:
         self._scope(scope)
@@ -197,15 +203,29 @@ class Mem0MemoryProvider(_ProviderBase):
             "namespace_key": scope.namespace_key, "session_id": scope.session_id or ""}
         source_id = str(metadata.get("source_id") or hashlib.sha256(request.content.encode()).hexdigest())
         metadata["source_id"] = source_id
+        digest = content_digest(request.content)
+        op_id = operation_id(scope.namespace_key, "create", source_id, 1, digest)
+        metadata.update({"memory_version": 1, "memory_content_digest": digest,
+                         "operation_id": op_id})
         if self._tombstones.contains(scope.namespace_key, source_id):
             raise PermanentMemoryProviderError(
                 "This memory source was intentionally deleted and cannot be restored by sync replay."
             )
         async with self._lock:
+            operation = self._operations.begin(scope.namespace_key, op_id, kind="create",
+                source_id=source_id, version=1, digest=digest)
             existing = await self.list_memories(scope, limit=10000)
             found = next((r for r in existing if r.metadata.get("source_id") == source_id), None)
             if found:
+                actual = found.metadata.get("memory_content_digest") or content_digest(found.content)
+                if actual != digest and int(found.metadata.get("memory_version", 1)) <= 1:
+                    self._operations.set_status(scope.namespace_key, op_id, "uncertain", memory_id=found.memory_id,
+                                                error_type="source_content_conflict")
+                    raise UncertainMemoryOperationError(op_id, "Mem0 has different content for the same source")
+                self._operations.set_status(scope.namespace_key, op_id, "succeeded", memory_id=found.memory_id)
                 return found
+            if operation["status"] == "uncertain":
+                raise UncertainMemoryOperationError(op_id, "Previous Mem0 create is unresolved; duplicate write blocked")
             try:
                 receipt = await self._call(self._memory.add, [{"role": "user", "content": request.content}],
                     user_id=scope.user_id, agent_id="email-assistant", run_id=scope.session_id,
@@ -216,7 +236,14 @@ class Mem0MemoryProvider(_ProviderBase):
                 existing = await self.list_memories(scope, limit=10000)
                 found = next((r for r in existing if r.metadata.get("source_id") == source_id), None)
                 if found:
-                    return found
+                    actual = found.metadata.get("memory_content_digest") or content_digest(found.content)
+                    if actual == digest or int(found.metadata.get("memory_version", 1)) > 1:
+                        self._operations.set_status(scope.namespace_key, op_id, "succeeded", memory_id=found.memory_id)
+                        return found
+                    self._operations.set_status(scope.namespace_key, op_id, "uncertain", memory_id=found.memory_id,
+                                                error_type=type(exc).__name__)
+                    raise UncertainMemoryOperationError(op_id, "Mem0 create outcome conflicts with stored source") from exc
+                self._operations.set_status(scope.namespace_key, op_id, "failed", error_type=type(exc).__name__)
                 if isinstance(exc, RetryableMemoryProviderError):
                     raise
                 if _error_is_permanent(exc):
@@ -231,9 +258,13 @@ class Mem0MemoryProvider(_ProviderBase):
             existing = await self.list_memories(scope, limit=10000)
             found = next((r for r in existing if r.metadata.get("source_id") == source_id), None)
             if found:
+                self._operations.set_status(scope.namespace_key, op_id, "succeeded", memory_id=found.memory_id)
                 return found
+            self._operations.set_status(scope.namespace_key, op_id, "failed", error_type="missing_receipt")
             raise RetryableMemoryProviderError("Mem0 returned no confirmed memory for this source id.")
-        return self._record(scope, str(rows[0]["id"]), request.content, metadata, request.tags)
+        memory_id = str(rows[0]["id"])
+        self._operations.set_status(scope.namespace_key, op_id, "succeeded", memory_id=memory_id)
+        return self._record(scope, memory_id, request.content, metadata, request.tags)
 
     async def search_memories(self, scope: MemoryScope, query: str, *, top_k: int = 5) -> list[MemorySearchResult]:
         self._scope(scope)
@@ -270,20 +301,90 @@ class Mem0MemoryProvider(_ProviderBase):
         row = await self._get(scope, memory_id)
         if row is None: raise LookupError("Memory not found in this account namespace")
         old = row.get("metadata") or {}; content = request.content or str(row.get("memory", ""))
-        meta = {**old, **(request.metadata or {}), "tags": request.tags if request.tags is not None else old.get("tags", [])}
-        await self._call(self._memory.update, memory_id, text=content, metadata=meta)
+        source_id = str(old.get("source_id") or memory_id)
+        digest = content_digest(content)
+        old_version = int(old.get("memory_version", 1))
+        current_op_id = operation_id(scope.namespace_key, "update", source_id, old_version,
+                                     old.get("memory_content_digest") or content_digest(str(row.get("memory", ""))))
+        if old.get("operation_id") == current_op_id and old.get("memory_content_digest") == digest:
+            self._operations.set_status(scope.namespace_key, current_op_id, "succeeded", memory_id=memory_id)
+            return self._record(scope, memory_id, content, old, list(old.get("tags", [])))
+        version = old_version + 1
+        op_id = operation_id(scope.namespace_key, "update", source_id, version, digest)
+        meta = {**old, **(request.metadata or {}), "source_id": source_id,
+                "memory_version": version, "memory_content_digest": digest, "operation_id": op_id,
+                "tags": request.tags if request.tags is not None else old.get("tags", [])}
+        operation = self._operations.begin(scope.namespace_key, op_id, kind="update",
+            source_id=source_id, memory_id=memory_id, version=version, digest=digest)
+        if operation["status"] == "succeeded":
+            self._operations.set_status(scope.namespace_key, op_id, "uncertain", memory_id=memory_id,
+                                        error_type="successful_operation_not_in_current_source")
+            raise UncertainMemoryOperationError(op_id, "Mem0 journal reports success but the source version differs")
+        old_digest = old.get("memory_content_digest") or content_digest(str(row.get("memory", "")))
+        if (operation["status"] in {"pending", "uncertain"}
+                and (int(old.get("memory_version", 1)) != int(operation["version"]) - 1
+                     or (old.get("memory_content_digest") and old_digest != old.get("memory_content_digest")))):
+            self._operations.set_status(scope.namespace_key, op_id, "uncertain", memory_id=memory_id)
+            raise UncertainMemoryOperationError(op_id, "Mem0 update source version changed during reconciliation")
+        try:
+            await self._call(self._memory.update, memory_id, text=content, metadata=meta)
+        except Exception as exc:
+            current = await self._get(scope, memory_id)
+            current_meta = (current or {}).get("metadata") or {}
+            if current and current_meta.get("operation_id") == op_id and current_meta.get("memory_content_digest") == digest:
+                self._operations.set_status(scope.namespace_key, op_id, "succeeded", memory_id=memory_id)
+                return self._record(scope, memory_id, content, current_meta, list(current_meta.get("tags", [])))
+            current_digest = current_meta.get("memory_content_digest") or content_digest(str((current or {}).get("memory", "")))
+            if current and int(current_meta.get("memory_version", 1)) == int(old.get("memory_version", 1)) and current_digest == old_digest:
+                self._operations.set_status(scope.namespace_key, op_id, "failed", memory_id=memory_id,
+                                            error_type=type(exc).__name__)
+                raise RetryableMemoryProviderError(f"Mem0 update was not stored ({type(exc).__name__}); retry is safe") from exc
+            self._operations.set_status(scope.namespace_key, op_id, "uncertain", memory_id=memory_id,
+                                        error_type=type(exc).__name__)
+            raise UncertainMemoryOperationError(op_id, "Mem0 update may have committed partially") from exc
+        current = await self._get(scope, memory_id)
+        current_meta = (current or {}).get("metadata") or {}
+        if current is None or current_meta.get("operation_id") != op_id or current_meta.get("memory_content_digest") != digest:
+            self._operations.set_status(scope.namespace_key, op_id, "uncertain", memory_id=memory_id,
+                                        error_type="storage_mismatch")
+            raise UncertainMemoryOperationError(op_id, "Mem0 update response did not match stored memory")
+        self._operations.set_status(scope.namespace_key, op_id, "succeeded", memory_id=memory_id)
         return self._record(scope, memory_id, content, meta, list(meta.get("tags", [])))
 
     async def delete_memory(self, scope: MemoryScope, memory_id: str) -> bool:
         row = await self._get(scope, memory_id)
         if row is None:
+            previous = self._operations.find_memory_operation(scope.namespace_key, "delete", memory_id)
+            if previous and previous["status"] in {"pending", "uncertain", "succeeded"}:
+                self._operations.set_status(scope.namespace_key, previous["operation_id"], "succeeded")
+                self._tombstones.finish(scope.namespace_key, previous["source_id"])
+                return True
             return False
         metadata = row.get("metadata") or {}
         source_id = str(metadata.get("source_id") or memory_id)
+        version = int(metadata.get("memory_version", 1))
+        op_id = operation_id(scope.namespace_key, "delete", source_id, version, None)
+        operation = self._operations.begin(scope.namespace_key, op_id, kind="delete",
+            source_id=source_id, memory_id=memory_id, version=version)
         self._tombstones.begin(scope.namespace_key, source_id)
-        await self._call(self._memory.delete, memory_id)
+        try:
+            await self._call(self._memory.delete, memory_id)
+        except Exception as exc:
+            if await self._get(scope, memory_id) is None:
+                self._operations.set_status(scope.namespace_key, op_id, "succeeded", memory_id=memory_id)
+                self._tombstones.finish(scope.namespace_key, source_id)
+                return True
+            status = "failed" if operation["status"] == "failed" else "uncertain"
+            self._operations.set_status(scope.namespace_key, op_id, status, memory_id=memory_id,
+                                        error_type=type(exc).__name__)
+            if status == "uncertain":
+                raise UncertainMemoryOperationError(op_id, "Mem0 delete outcome could not be confirmed") from exc
+            raise RetryableMemoryProviderError(f"Mem0 delete failed ({type(exc).__name__})") from exc
         if await self._get(scope, memory_id) is not None:
-            raise RetryableMemoryProviderError("Mem0 deletion could not be verified")
+            self._operations.set_status(scope.namespace_key, op_id, "uncertain", memory_id=memory_id,
+                                        error_type="record_still_present")
+            raise UncertainMemoryOperationError(op_id, "Mem0 deletion could not be verified")
+        self._operations.set_status(scope.namespace_key, op_id, "succeeded", memory_id=memory_id)
         self._tombstones.finish(scope.namespace_key, source_id)
         return True
 
@@ -314,10 +415,12 @@ class Mem0MemoryProvider(_ProviderBase):
 class CogneeMemoryProvider(_ProviderBase):
     """Cognee 1.6.14 with native LanceDB and Ladybug storage."""
     def __init__(self, sdk: Any, *, timeout: float = 180,
-                 tombstone_path: str | Path = ":memory:") -> None:
+                 tombstone_path: str | Path = ":memory:",
+                 operation_path: str | Path = ":memory:") -> None:
         super().__init__("cognee", timeout)
         self._sdk = sdk
         self._tombstones = MemoryTombstones(tombstone_path)
+        self._operations = MemoryOperationJournal(operation_path)
 
     async def close(self) -> None:
         """Dispose SDK-owned database resources when Cognee exposes them.
@@ -410,7 +513,8 @@ class CogneeMemoryProvider(_ProviderBase):
         from cognee.infrastructure.databases.relational import create_db_and_tables
         await create_db_and_tables()
         provider = cls(cognee, timeout=timeout,
-                       tombstone_path=root / "memory-tombstones.sqlite3")
+                       tombstone_path=root / "memory-tombstones.sqlite3",
+                       operation_path=root / "memory-operations.sqlite3")
         return provider
 
     @property
@@ -452,6 +556,10 @@ class CogneeMemoryProvider(_ProviderBase):
 
     async def add_memory(self, scope: MemoryScope, request: MemoryCreateRequest) -> MemoryRecord:
         dataset = self._dataset(scope); source = str(request.metadata.get("source_id") or hashlib.sha256(request.content.encode()).hexdigest())
+        digest = content_digest(request.content)
+        op_id = operation_id(scope.namespace_key, "create", source, 1, digest)
+        operation = self._operations.begin(scope.namespace_key, op_id, kind="create",
+            source_id=source, version=1, digest=digest)
         if self._tombstones.contains(scope.namespace_key, source):
             raise PermanentMemoryProviderError(
                 "This memory source was intentionally deleted and cannot be restored by sync replay."
@@ -462,11 +570,31 @@ class CogneeMemoryProvider(_ProviderBase):
                              if str((getattr(row, "external_metadata", None) or {}).get("source_id", "")) == source), None)
         if existing_row is not None:
             existing_meta = getattr(existing_row, "external_metadata", None) or {}
+            existing_digest = existing_meta.get("memory_content_digest") or content_digest(str(getattr(existing_row, "content", "")))
+            if existing_digest == digest or int(existing_meta.get("memory_version", 1)) > 1:
+                self._operations.set_status(scope.namespace_key, op_id, "succeeded", memory_id=str(existing_row.id))
+            else:
+                self._operations.set_status(scope.namespace_key, op_id, "uncertain", memory_id=str(existing_row.id),
+                                            error_type="source_content_conflict")
+                raise UncertainMemoryOperationError(op_id, "Cognee has different content for the same source")
             if int(existing_meta.get("memory_version", 1)) > 1:
                 # Progressive sync replay is an add, not an edit. Keep an
                 # explicitly superseding manual update intact.
                 return self._record(scope, memory_id, "[Cognee updated source]", existing_meta,
                                     list(existing_meta.get("tags", [])))
+            if operation["status"] == "succeeded" and existing_meta.get("operation_id") == op_id:
+                return self._record(scope, memory_id, request.content, existing_meta, request.tags)
+            try:
+                await self._call(self._sdk.cognify, datasets=[dataset], data_cache=False)
+                if not await self._cognee_retrieval_confirms(scope, source, request.content):
+                    raise UncertainMemoryOperationError(op_id, "Existing Cognee source is not confirmed retrievable")
+            except Exception as exc:
+                self._operations.set_status(scope.namespace_key, op_id, "uncertain", memory_id=memory_id,
+                                            error_type=type(exc).__name__)
+                raise UncertainMemoryOperationError(op_id,
+                    "Existing Cognee source needs retrieval reconciliation") from exc
+            self._operations.set_status(scope.namespace_key, op_id, "succeeded", memory_id=memory_id)
+            return self._record(scope, memory_id, request.content, existing_meta, request.tags)
         from cognee.tasks.ingestion.data_item import DataItem
         # Keep the email body as plain text for graph extraction. Store source
         # provenance in Cognee's supported external_metadata field rather than
@@ -483,11 +611,37 @@ class CogneeMemoryProvider(_ProviderBase):
                 "provider_name": self.provider_name,
                 "namespace_key": scope.namespace_key,
                 "memory_version": 1,
+                "memory_content_digest": digest,
+                "operation_id": op_id,
             },
         )
-        await self._call(self._sdk.add, item, dataset_name=dataset, data_cache=False)
-        await self._call(self._sdk.cognify, datasets=[dataset], data_cache=False)
-        return self._record(scope, memory_id, request.content, {**request.metadata, "source_id": source}, request.tags)
+        try:
+            await self._call(self._sdk.add, item, dataset_name=dataset, data_cache=False)
+            await self._call(self._sdk.cognify, datasets=[dataset], data_cache=False)
+        except Exception as exc:
+            _, rows = await self._dataset_and_rows(scope)
+            durable = next((candidate for candidate in rows if str((getattr(candidate, "external_metadata", None) or {}).get("source_id")) == source), None)
+            if durable is not None:
+                durable_meta = getattr(durable, "external_metadata", None) or {}
+                stored_digest = durable_meta.get("memory_content_digest") or content_digest(str(getattr(durable, "content", "")))
+                if stored_digest == digest and await self._cognee_retrieval_confirms(scope, source, request.content):
+                    self._operations.set_status(scope.namespace_key, op_id, "succeeded", memory_id=str(durable.id))
+                    return self._record(scope, memory_id, request.content, durable_meta, request.tags)
+                self._operations.set_status(scope.namespace_key, op_id, "uncertain", memory_id=str(durable.id),
+                                            error_type=type(exc).__name__)
+                raise UncertainMemoryOperationError(op_id, "Cognee create stored different content") from exc
+            self._operations.set_status(scope.namespace_key, op_id, "failed", error_type=type(exc).__name__)
+            raise RetryableMemoryProviderError(
+                f"Cognee create did not leave a source record ({type(exc).__name__}); retry is safe"
+            ) from exc
+        self._operations.set_status(scope.namespace_key, op_id, "succeeded", memory_id=memory_id)
+        if not await self._cognee_retrieval_confirms(scope, source, request.content):
+            self._operations.set_status(scope.namespace_key, op_id, "uncertain", memory_id=memory_id,
+                                        error_type="retrieval_mismatch")
+            raise UncertainMemoryOperationError(op_id, "Cognee create storage changed but retrieval did not confirm it")
+        return self._record(scope, memory_id, request.content,
+                            {**request.metadata, "source_id": source, "memory_version": 1,
+                             "memory_content_digest": digest, "operation_id": op_id}, request.tags)
 
     async def search_memories(self, scope: MemoryScope, query: str, *, top_k: int = 5) -> list[MemorySearchResult]:
         dataset = self._dataset(scope)
@@ -596,45 +750,152 @@ class CogneeMemoryProvider(_ProviderBase):
         source_id = str(old_meta.get("source_id") or row.id)
         if self._tombstones.contains(scope.namespace_key, source_id):
             raise LookupError("Memory source was intentionally deleted")
+        old_version = int(old_meta.get("memory_version", 1))
+        digest = content_digest(request.content)
+        current_digest = old_meta.get("memory_content_digest") or content_digest(str(getattr(row, "content", "")))
+        current_op_id = operation_id(scope.namespace_key, "update", source_id, old_version, current_digest)
+        if old_meta.get("operation_id") == current_op_id and current_digest == digest:
+            if await self._cognee_retrieval_confirms(scope, source_id, request.content):
+                self._operations.set_status(scope.namespace_key, current_op_id, "succeeded", memory_id=str(row.id))
+                return self._record(scope, self._stable_memory_id(self._dataset(scope), source_id),
+                                    request.content, old_meta, list(old_meta.get("tags", [])))
+            raise UncertainMemoryOperationError(current_op_id, "Cognee current version is not confirmed by retrieval")
+        version = old_version + 1
+        op_id = operation_id(scope.namespace_key, "update", source_id, version, digest)
+        operation = self._operations.begin(scope.namespace_key, op_id, kind="update",
+            source_id=source_id, memory_id=str(row.id), version=version, digest=digest)
+        if operation["status"] == "succeeded":
+            self._operations.set_status(scope.namespace_key, op_id, "uncertain", memory_id=str(row.id),
+                                        error_type="successful_operation_not_in_current_source")
+            raise UncertainMemoryOperationError(op_id, "Cognee journal reports success but the source version differs")
+        if operation["status"] in {"uncertain", "pending"}:
+            stored_digest = old_meta.get("memory_content_digest") or content_digest(str(getattr(row, "content", "")))
+            if int(old_meta.get("memory_version", 1)) != int(operation["version"]) - 1:
+                self._operations.set_status(scope.namespace_key, op_id, "uncertain", memory_id=str(row.id))
+                raise UncertainMemoryOperationError(op_id, "Cognee update version changed unexpectedly")
+            if stored_digest != old_meta.get("memory_content_digest") and old_meta.get("memory_content_digest"):
+                self._operations.set_status(scope.namespace_key, op_id, "uncertain", memory_id=str(row.id))
+                raise UncertainMemoryOperationError(op_id, "Cognee source content cannot be reconciled")
         meta = {**old_meta, **(request.metadata or {})}
         meta.update({"source_id": source_id, "user_id": scope.user_id,
                      "account_id": scope.account_id, "provider_name": self.provider_name,
                      "namespace_key": scope.namespace_key,
                      "tags": request.tags if request.tags is not None else old_meta.get("tags", []),
-                     "memory_version": int(old_meta.get("memory_version", 1)) + 1})
+                     "memory_version": version,
+                     "memory_content_digest": digest, "operation_id": op_id})
         from cognee.tasks.ingestion.data_item import DataItem
         item = DataItem(data=request.content, data_id=row.id, external_metadata=meta)
-        result = await self._call(self._sdk.update, data_id=row.id, data=item,
-                                  dataset_id=dataset.id, data_cache=False)
+        try:
+            result = await self._call(self._sdk.update, data_id=row.id, data=item,
+                                      dataset_id=dataset.id, data_cache=False)
+        except Exception as exc:
+            _, rows = await self._dataset_and_rows(scope)
+            current = next((candidate for candidate in rows if str(candidate.id) == str(row.id)), None)
+            current_meta = getattr(current, "external_metadata", None) or {}
+            if (current is not None and current_meta.get("operation_id") == op_id
+                    and current_meta.get("memory_content_digest") == digest
+                    and await self._cognee_retrieval_confirms(scope, source_id, request.content)):
+                self._operations.set_status(scope.namespace_key, op_id, "succeeded", memory_id=str(row.id))
+                return self._record(scope, self._stable_memory_id(self._dataset(scope), source_id),
+                                    request.content, current_meta, list(current_meta.get("tags", [])))
+            if current is not None and int(current_meta.get("memory_version", 1)) == old_version:
+                self._operations.set_status(scope.namespace_key, op_id, "failed", memory_id=str(row.id),
+                                            error_type=type(exc).__name__)
+                raise RetryableMemoryProviderError(
+                    f"Cognee update left the old version intact ({type(exc).__name__}); retry is safe"
+                ) from exc
+            self._operations.set_status(scope.namespace_key, op_id, "uncertain", memory_id=str(row.id),
+                                        error_type=type(exc).__name__)
+            raise UncertainMemoryOperationError(op_id,
+                "Cognee update may have changed storage but retrieval did not confirm it") from exc
         if isinstance(result, dict) and result.get("status") == "failed":
-            raise RetryableMemoryProviderError("Cognee stored the replacement but did not finish rebuilding memory")
+            self._operations.set_status(scope.namespace_key, op_id, "uncertain", memory_id=str(row.id),
+                                        error_type="rebuild_failed")
+            raise UncertainMemoryOperationError(op_id, "Cognee stored the replacement but did not finish rebuilding memory")
         _, remaining = await self._dataset_and_rows(scope)
         updated = next((candidate for candidate in remaining if str(candidate.id) == str(row.id)), None)
         if updated is None:
             raise RetryableMemoryProviderError("Cognee update did not retain the source record")
         updated_meta = getattr(updated, "external_metadata", None) or {}
         if int(updated_meta.get("memory_version", 0)) != meta["memory_version"]:
-            raise RetryableMemoryProviderError("Cognee update metadata/version verification failed")
+            self._operations.set_status(scope.namespace_key, op_id, "uncertain", memory_id=str(row.id),
+                                        error_type="version_mismatch")
+            raise UncertainMemoryOperationError(op_id, "Cognee update metadata/version verification failed")
+        if not await self._cognee_retrieval_confirms(scope, source_id, request.content):
+            self._operations.set_status(scope.namespace_key, op_id, "uncertain", memory_id=str(row.id),
+                                        error_type="retrieval_mismatch")
+            raise UncertainMemoryOperationError(op_id, "Cognee storage changed but retrieval did not confirm replacement")
+        self._operations.set_status(scope.namespace_key, op_id, "succeeded", memory_id=str(row.id))
         return self._record(scope, self._stable_memory_id(self._dataset(scope), source_id),
                             request.content, updated_meta, list(updated_meta.get("tags", [])))
+
+    async def _cognee_retrieval_confirms(self, scope: MemoryScope, source_id: str,
+                                         content: str) -> bool:
+        query = content[:512]
+        if not query.strip():
+            return False
+        try:
+            hits = await self.search_memories(scope, query, top_k=20)
+        except Exception:
+            return False
+        normalized = " ".join(content.casefold().split())
+        return any(hit.record.metadata.get("source_id") == source_id
+                   and normalized in " ".join(hit.record.content.casefold().split())
+                   for hit in hits)
 
     async def delete_memory(self, scope: MemoryScope, memory_id: str) -> bool:
         self._scope(scope)
         dataset, row = await self._resolve_item(scope, memory_id)
+        previous = self._operations.find_memory_operation(scope.namespace_key, "delete", memory_id)
         if dataset is None or row is None:
+            if previous and previous["status"] in {"pending", "uncertain", "succeeded"}:
+                _, rows = await self._dataset_and_rows(scope)
+                if not any(self._stable_memory_id(self._dataset(scope),
+                        str((getattr(candidate, "external_metadata", None) or {}).get("source_id") or candidate.id))
+                        == str(previous.get("memory_id")) for candidate in rows):
+                    self._operations.set_status(scope.namespace_key, previous["operation_id"], "succeeded")
+                    self._tombstones.finish(scope.namespace_key, previous["source_id"])
+                    return True
+                self._operations.set_status(scope.namespace_key, previous["operation_id"], "uncertain",
+                                            error_type="record_still_present")
+                raise UncertainMemoryOperationError(previous["operation_id"],
+                    "Cognee delete remains uncertain; its source record is still present")
             return False
         meta = getattr(row, "external_metadata", None) or {}
         source_id = str(meta.get("source_id") or row.id)
+        version = int(meta.get("memory_version", 1))
+        op_id = operation_id(scope.namespace_key, "delete", source_id, version, None)
+        self._operations.begin(scope.namespace_key, op_id, kind="delete", source_id=source_id,
+                               memory_id=memory_id, version=version)
         self._tombstones.begin(scope.namespace_key, source_id)
-        receipt = await self._call(self._sdk.datasets.delete_data,
-                                   dataset_id=dataset.id, data_id=row.id)
+        try:
+            receipt = await self._call(self._sdk.datasets.delete_data,
+                                       dataset_id=dataset.id, data_id=row.id)
+        except Exception as exc:
+            _, remaining = await self._dataset_and_rows(scope)
+            if not any(str(candidate.id) == str(row.id) for candidate in remaining):
+                self._operations.set_status(scope.namespace_key, op_id, "succeeded", memory_id=memory_id)
+                self._tombstones.finish(scope.namespace_key, source_id)
+                return True
+            self._operations.set_status(scope.namespace_key, op_id, "failed", memory_id=memory_id,
+                                        error_type=type(exc).__name__)
+            raise RetryableMemoryProviderError(
+                f"Cognee delete left the source row present ({type(exc).__name__}); retry is safe"
+            ) from exc
         if not isinstance(receipt, dict) or receipt.get("status") != "success":
+            self._operations.set_status(scope.namespace_key, op_id, "uncertain", memory_id=memory_id,
+                                        error_type="missing_delete_receipt")
             return False
         if receipt.get("data_record_found") and receipt.get("data_remaining") is not False:
-            raise RetryableMemoryProviderError("Cognee deletion receipt did not confirm source-record removal")
+            self._operations.set_status(scope.namespace_key, op_id, "uncertain", memory_id=memory_id,
+                                        error_type="delete_receipt_incomplete")
+            raise UncertainMemoryOperationError(op_id, "Cognee deletion receipt did not confirm source removal")
         _, remaining = await self._dataset_and_rows(scope)
         if any(str(candidate.id) == str(row.id) for candidate in remaining):
-            raise RetryableMemoryProviderError("Cognee source record remains after delete")
+            self._operations.set_status(scope.namespace_key, op_id, "uncertain", memory_id=memory_id,
+                                        error_type="record_still_present")
+            raise UncertainMemoryOperationError(op_id, "Cognee source record remains after delete")
+        self._operations.set_status(scope.namespace_key, op_id, "succeeded", memory_id=memory_id)
         self._tombstones.finish(scope.namespace_key, source_id)
         return True
 

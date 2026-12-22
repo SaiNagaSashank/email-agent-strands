@@ -52,6 +52,18 @@ the account's derived memory but retains these deletion markers, so a later sync
 cannot restore an item the user intentionally deleted. Marker cleanup requires
 explicit maintenance of the tombstone store.
 
+Each live provider also persists a SQLite operation journal for create, update,
+and delete. Operation IDs are deterministic over the provider namespace, source
+ID, operation kind, and requested content digest. Journal states are `pending`,
+`succeeded`, `failed`, and `uncertain`; records contain only IDs, versions,
+digests, state, and error type. When an SDK call times out or raises after a
+possible write, the adapter checks the stored source/version and retrieval state
+before returning success or allowing another write. An unresolved operation
+raises `UncertainMemoryOperationError` with its operation ID; callers must not
+blindly repeat it. A confirmed unchanged prior version is eligible for retry.
+The provider call remains inside the workspace write fence until the blocking
+SDK work has completed, even after the caller deadline expires.
+
 Update and delete remain behind the workspace generation fence and existing
 external-AI privacy authorization. Cognee update performs extraction and
 embeddings, so it requires AI processing consent. Cognee delete is native storage

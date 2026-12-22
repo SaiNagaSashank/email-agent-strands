@@ -5,7 +5,11 @@ from uuid import uuid4
 
 import pytest
 
-from app.integrations.live.providers import CogneeMemoryProvider, PermanentMemoryProviderError
+from app.integrations.live.providers import (
+    CogneeMemoryProvider, PermanentMemoryProviderError, RetryableMemoryProviderError,
+)
+from app.integrations.live.operations import content_digest
+from app.integrations.live.operations import operation_id
 from app.models.memory import MemoryCreateRequest, MemoryScope, MemoryUpdateRequest
 
 
@@ -14,6 +18,7 @@ class _CogneeDatasets:
         self.dataset = SimpleNamespace(id=uuid4(), name="")
         self.rows = [row]
         self.available = True
+        self.delete_fault: str | None = None
 
     async def list_datasets(self) -> list[SimpleNamespace]:
         return [self.dataset] if self.available else []
@@ -22,7 +27,11 @@ class _CogneeDatasets:
         return list(self.rows)
 
     async def delete_data(self, *, dataset_id: object, data_id: object) -> dict[str, object]:
+        if self.delete_fault == "before":
+            raise TimeoutError("injected before delete mutation")
         self.rows = [row for row in self.rows if row.id != data_id]
+        if self.delete_fault == "after":
+            raise TimeoutError("injected after delete mutation")
         return {"status": "success", "dataset_id": str(dataset_id), "data_id": str(data_id),
                 "data_record_found": True, "data_remaining": False}
 
@@ -32,15 +41,28 @@ class _CogneeSdk:
         self.datasets = _CogneeDatasets(row)
         self.update_call: dict[str, object] | None = None
         self.add_calls = 0
+        self.add_fault: str | None = None
+        self.update_fault: str | None = None
 
     async def update(self, **kwargs: object) -> dict[str, str]:
+        if self.update_fault == "before":
+            raise TimeoutError("injected before update mutation")
         self.update_call = kwargs
         item = kwargs["data"]
         self.datasets.rows[0].external_metadata = item.external_metadata
+        self.datasets.rows[0].content = item.data
+        if self.update_fault == "after":
+            raise TimeoutError("injected after update mutation")
         return {"status": "incremental"}
 
-    async def add(self, *_: object, **__: object) -> None:
+    async def add(self, item: object, **__: object) -> None:
+        if self.add_fault == "before":
+            raise TimeoutError("injected before create mutation")
         self.add_calls += 1
+        self.datasets.rows.append(SimpleNamespace(id=item.data_id, content=item.data,
+            external_metadata=item.external_metadata))
+        if self.add_fault == "after":
+            raise TimeoutError("injected after create mutation")
 
     async def cognify(self, *_: object, **__: object) -> None:
         return None
@@ -52,11 +74,107 @@ class _CogneeSdk:
 
     async def search(self, **_: object) -> list[SimpleNamespace]:
         row = self.datasets.rows[0]
+        content = str(row.content)
         return [SimpleNamespace(
-            context="Synthetic result text",
+            context=content,
             evidence=[],
-            result_object=[{"id": "chunk-1", "document_id": str(row.id), "text": "Synthetic result text"}],
+            result_object=[{"id": "chunk-1", "document_id": str(row.id), "text": content}],
         )]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["before", "after"])
+async def test_cognee_create_timeout_reconciles_actual_storage_and_retrieval(tmp_path, fault: str) -> None:
+    scope = MemoryScope.create(user_id="user-1", account_id="account-1", provider_name="cognee")
+    sdk = _CogneeSdk(SimpleNamespace(id=uuid4(), external_metadata={}, content=""))
+    sdk.datasets.rows.clear()
+    provider = CogneeMemoryProvider(sdk, operation_path=tmp_path / "operations.sqlite3")
+    dataset = "email_" + __import__("hashlib").sha256(scope.namespace_key.encode()).hexdigest()[:32]
+    sdk.datasets.dataset.name = dataset
+    request = MemoryCreateRequest(content="Synthetic source says the launch is Friday.",
+        metadata={"source_id": "create-fault-source"})
+    sdk.add_fault = fault
+    if fault == "before":
+        with pytest.raises(RetryableMemoryProviderError):
+            await provider.add_memory(scope, request)
+        create_op = operation_id(scope.namespace_key, "create", "create-fault-source", 1,
+                                 content_digest(request.content))
+        assert provider._operations.get(scope.namespace_key, create_op)["status"] == "failed"
+        sdk.add_fault = None
+        created = await provider.add_memory(scope, request)
+    else:
+        created = await provider.add_memory(scope, request)
+    assert created.metadata["source_id"] == "create-fault-source"
+    assert len(sdk.datasets.rows) == 1
+    assert (await provider.search_memories(scope, "launch Friday", top_k=5))[0].record.metadata["source_id"] == "create-fault-source"
+    create_op = operation_id(scope.namespace_key, "create", "create-fault-source", 1,
+                             content_digest(request.content))
+    assert provider._operations.get(scope.namespace_key, create_op)["status"] == "succeeded"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["before", "after"])
+async def test_cognee_update_timeout_reconciles_version_and_retrieval(tmp_path, fault: str) -> None:
+    scope = MemoryScope.create(user_id="user-1", account_id="account-1", provider_name="cognee")
+    row = SimpleNamespace(id=uuid4(), external_metadata={
+        "namespace_key": scope.namespace_key, "source_id": "update-fault-source",
+        "memory_version": 1, "memory_content_digest": content_digest("Old source text"),
+    }, content="Old source text")
+    sdk = _CogneeSdk(row)
+    provider = CogneeMemoryProvider(sdk, operation_path=tmp_path / "operations.sqlite3")
+    dataset = "email_" + __import__("hashlib").sha256(scope.namespace_key.encode()).hexdigest()[:32]
+    sdk.datasets.dataset.name = dataset
+    item_id = provider._stable_memory_id(dataset, "update-fault-source")
+    sdk.update_fault = fault
+    if fault == "before":
+        with pytest.raises(RetryableMemoryProviderError):
+            await provider.update_memory(scope, item_id, MemoryUpdateRequest(content="New source text"))
+        update_op = operation_id(scope.namespace_key, "update", "update-fault-source", 2,
+                                 content_digest("New source text"))
+        assert provider._operations.get(scope.namespace_key, update_op)["status"] == "failed"
+        sdk.update_fault = None
+    updated = await provider.update_memory(scope, item_id, MemoryUpdateRequest(content="New source text"))
+    assert updated.metadata["memory_version"] == 2
+    assert updated.content == "New source text"
+    update_op = operation_id(scope.namespace_key, "update", "update-fault-source", 2,
+                             content_digest("New source text"))
+    assert provider._operations.get(scope.namespace_key, update_op)["status"] == "succeeded"
+    reverted = await provider.update_memory(scope, item_id, MemoryUpdateRequest(content="Old source text"))
+    assert reverted.metadata["memory_version"] == 3
+    assert reverted.content == "Old source text"
+    revert_op = operation_id(scope.namespace_key, "update", "update-fault-source", 3,
+                             content_digest("Old source text"))
+    assert provider._operations.get(scope.namespace_key, revert_op)["status"] == "succeeded"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["before", "after"])
+async def test_cognee_delete_timeout_reconciles_tombstone_and_source_state(tmp_path, fault: str) -> None:
+    scope = MemoryScope.create(user_id="user-1", account_id="account-1", provider_name="cognee")
+    row = SimpleNamespace(id=uuid4(), external_metadata={
+        "namespace_key": scope.namespace_key, "source_id": "delete-fault-source", "memory_version": 1,
+    }, content="Synthetic source for deletion.")
+    sdk = _CogneeSdk(row)
+    provider = CogneeMemoryProvider(sdk, tombstone_path=tmp_path / "tombstones.sqlite3",
+                                    operation_path=tmp_path / "operations.sqlite3")
+    dataset = "email_" + __import__("hashlib").sha256(scope.namespace_key.encode()).hexdigest()[:32]
+    sdk.datasets.dataset.name = dataset
+    item_id = provider._stable_memory_id(dataset, "delete-fault-source")
+    sdk.datasets.delete_fault = fault
+    if fault == "before":
+        with pytest.raises(RetryableMemoryProviderError):
+            await provider.delete_memory(scope, item_id)
+        delete_op = operation_id(scope.namespace_key, "delete", "delete-fault-source", 1, None)
+        assert provider._operations.get(scope.namespace_key, delete_op)["status"] == "failed"
+        sdk.datasets.delete_fault = None
+        assert await provider.delete_memory(scope, item_id) is True
+    else:
+        assert await provider.delete_memory(scope, item_id) is True
+    assert await provider.delete_memory(scope, item_id) is True
+    delete_op = operation_id(scope.namespace_key, "delete", "delete-fault-source", 1, None)
+    assert provider._operations.get(scope.namespace_key, delete_op)["status"] == "succeeded"
+    with pytest.raises(PermanentMemoryProviderError):
+        await provider.add_memory(scope, MemoryCreateRequest(content="replay", metadata={"source_id": "delete-fault-source"}))
 
 
 @pytest.mark.asyncio
