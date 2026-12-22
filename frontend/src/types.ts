@@ -146,7 +146,22 @@ export interface ProviderCapability {
   is_mock: boolean;
   supports_vector_store: boolean;
   supports_graph_store: boolean;
+  supports_update?: boolean;
+  supports_delete?: boolean;
   notes: string;
+}
+
+export interface MemoryItem {
+  memory_id: string;
+  provider_name: string;
+  namespace_key: string;
+  user_id: string;
+  account_id: string;
+  content: string;
+  tags: string[];
+  metadata: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface SyncStatusItem {

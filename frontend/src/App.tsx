@@ -8,6 +8,7 @@ import type {
   EmailSyncCheckpoint,
   EmailThread,
   IngestionCoverageItem,
+  MemoryItem,
   ProviderCapability,
   ProvidersStatusReport,
   SessionMessage,
@@ -39,6 +40,13 @@ export function App() {
   const [providersStatus, setProvidersStatus] = useState<ProvidersStatusReport | null>(null);
   const [memorySync, setMemorySync] = useState<SyncStatusItem[]>([]);
   const [ingestionCoverage, setIngestionCoverage] = useState<IngestionCoverageItem[]>([]);
+  const [detailTab, setDetailTab] = useState<"email" | "memory">("email");
+  const [memoryItems, setMemoryItems] = useState<MemoryItem[]>([]);
+  const [memoryQuery, setMemoryQuery] = useState("");
+  const [selectedMemory, setSelectedMemory] = useState<MemoryItem | null>(null);
+  const [memoryEditText, setMemoryEditText] = useState("");
+  const [memoryOpStatus, setMemoryOpStatus] = useState<string | null>(null);
+  const [confirmDeleteMemId, setConfirmDeleteMemId] = useState<string | null>(null);
 
   const [sessions, setSessions] = useState<AgentSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -750,11 +758,233 @@ export function App() {
             </div>
           </section>
 
-          {/* Column 3: Email Detail Panel */}
+          {/* Column 3: Email Detail & Memory Explorer Panel */}
           <main className="panel">
-            <div className="section">
-              <h3>Email Detail</h3>
+            <div className="section" style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              <button
+                className={`btn ${detailTab === "email" ? "btn-primary" : ""}`}
+                onClick={() => setDetailTab("email")}
+              >
+                Email Detail
+              </button>
+              <button
+                className={`btn ${detailTab === "memory" ? "btn-primary" : ""}`}
+                onClick={async () => {
+                  setDetailTab("memory");
+                  if (accessToken && activeAccountId) {
+                    setMemoryOpStatus("Loading memories...");
+                    try {
+                      const items = await api.listMemoryItems(
+                        accessToken,
+                        activeAccountId,
+                        activeAccount?.active_memory_provider,
+                      );
+                      setMemoryItems(items);
+                      setMemoryOpStatus(null);
+                    } catch (err) {
+                      setMemoryOpStatus(err instanceof Error ? err.message : "Failed to load memories");
+                    }
+                  }
+                }}
+              >
+                Memory Explorer
+              </button>
             </div>
+            {detailTab === "memory" ? (
+              <div style={{ padding: 16 }}>
+                {(() => {
+                  const activeCap = providers.find(
+                    (p) => p.provider_name === activeAccount?.active_memory_provider,
+                  );
+                  const canUpdate = Boolean(activeCap?.supports_update);
+                  const canDelete = Boolean(activeCap?.supports_delete);
+                  return (
+                    <>
+                      <div style={{ fontSize: 12, color: "#475569", marginBottom: 8 }}>
+                        Provider: <strong>{activeAccount?.active_memory_provider || "-"}</strong> · Update:{" "}
+                        <strong>{canUpdate ? "Supported" : "Unsupported"}</strong> · Delete:{" "}
+                        <strong>{canDelete ? "Supported" : "Unsupported"}</strong>
+                        {activeCap?.notes ? ` — ${activeCap.notes}` : ""}
+                      </div>
+                      <form
+                        style={{ display: "flex", gap: 6, marginBottom: 10 }}
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          if (!accessToken || !activeAccountId) return;
+                          setMemoryOpStatus("Searching memories...");
+                          try {
+                            if (memoryQuery.trim()) {
+                              const hits = await api.searchMemoryItems(
+                                accessToken,
+                                activeAccountId,
+                                memoryQuery.trim(),
+                                activeAccount?.active_memory_provider,
+                              );
+                              setMemoryItems(hits.map((h) => h.record));
+                            } else {
+                              setMemoryItems(
+                                await api.listMemoryItems(
+                                  accessToken,
+                                  activeAccountId,
+                                  activeAccount?.active_memory_provider,
+                                ),
+                              );
+                            }
+                            setMemoryOpStatus(null);
+                          } catch (err) {
+                            setMemoryOpStatus(err instanceof Error ? err.message : "Memory search failed");
+                          }
+                        }}
+                      >
+                        <input
+                          className="input"
+                          placeholder="Search memories..."
+                          value={memoryQuery}
+                          onChange={(e) => setMemoryQuery(e.target.value)}
+                        />
+                        <button className="btn" type="submit">
+                          Search
+                        </button>
+                      </form>
+                      {memoryOpStatus && (
+                        <div style={{ fontSize: 12, color: "#b45309", marginBottom: 8 }}>{memoryOpStatus}</div>
+                      )}
+                      {memoryItems.length === 0 ? (
+                        <p style={{ color: "#64748b", fontSize: 13 }}>No memories found for this provider.</p>
+                      ) : (
+                        memoryItems.map((mem) => (
+                          <div
+                            key={mem.memory_id}
+                            style={{
+                              border: "1px solid #e2e8f0",
+                              borderRadius: 8,
+                              padding: 10,
+                              marginBottom: 8,
+                              background: selectedMemory?.memory_id === mem.memory_id ? "#f8fafc" : "#fff",
+                            }}
+                          >
+                            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: "#64748b" }}>
+                              <span>
+                                <strong>{mem.provider_name}</strong> · {mem.memory_id}
+                              </span>
+                              <span>{new Date(mem.updated_at).toLocaleString()}</span>
+                            </div>
+                            <div style={{ fontSize: 13, marginTop: 4, whiteSpace: "pre-wrap" }}>{mem.content}</div>
+                            {Boolean(mem.metadata?.source_id || mem.metadata?.subject) && (
+                              <div style={{ fontSize: 11, color: "#475569", marginTop: 4 }}>
+                                Source Email: {String(mem.metadata?.subject || mem.metadata?.source_id)}{" "}
+                                {Boolean(mem.metadata?.sender) ? `(${String(mem.metadata.sender)})` : ""}
+                              </div>
+                            )}
+                            <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
+                              <button
+                                className="btn"
+                                disabled={!canUpdate}
+                                title={canUpdate ? "Edit memory" : "Update unsupported by this provider"}
+                                onClick={() => {
+                                  setSelectedMemory(mem);
+                                  setMemoryEditText(mem.content);
+                                }}
+                              >
+                                Edit
+                              </button>
+                              <button
+                                className="btn btn-danger"
+                                disabled={!canDelete}
+                                title={canDelete ? "Delete memory" : "Delete unsupported by this provider"}
+                                onClick={() => setConfirmDeleteMemId(mem.memory_id)}
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          </div>
+                        ))
+                      )}
+                      {selectedMemory && canUpdate && (
+                        <div style={{ borderTop: "1px solid #e2e8f0", paddingTop: 10, marginTop: 10 }}>
+                          <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                            Update Memory ({selectedMemory.memory_id})
+                          </div>
+                          <textarea
+                            className="input"
+                            rows={3}
+                            style={{ width: "100%", marginBottom: 6 }}
+                            value={memoryEditText}
+                            onChange={(e) => setMemoryEditText(e.target.value)}
+                          />
+                          <div style={{ display: "flex", gap: 6 }}>
+                            <button
+                              className="btn btn-primary"
+                              onClick={async () => {
+                                if (!accessToken || !activeAccountId) return;
+                                setMemoryOpStatus("Updating memory...");
+                                try {
+                                  const updated = await api.updateMemoryItem(
+                                    accessToken,
+                                    activeAccountId,
+                                    selectedMemory.memory_id,
+                                    memoryEditText,
+                                    selectedMemory.provider_name,
+                                  );
+                                  setMemoryItems((prev) =>
+                                    prev.map((m) => (m.memory_id === updated.memory_id ? updated : m)),
+                                  );
+                                  setSelectedMemory(null);
+                                  setMemoryOpStatus("Memory updated.");
+                                } catch (err) {
+                                  setMemoryOpStatus(err instanceof Error ? err.message : "Update failed");
+                                }
+                              }}
+                            >
+                              Save Update
+                            </button>
+                            <button className="btn" onClick={() => setSelectedMemory(null)}>
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                      {confirmDeleteMemId && canDelete && (
+                        <div style={{ border: "1px solid #fca5a5", background: "#fef2f2", padding: 10, borderRadius: 8, marginTop: 10 }}>
+                          <div style={{ fontSize: 12, fontWeight: 600, color: "#991b1b" }}>
+                            Confirm permanent deletion of memory {confirmDeleteMemId}?
+                          </div>
+                          <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
+                            <button
+                              className="btn btn-danger"
+                              onClick={async () => {
+                                if (!accessToken || !activeAccountId) return;
+                                setMemoryOpStatus("Deleting memory...");
+                                try {
+                                  await api.deleteMemoryItem(
+                                    accessToken,
+                                    activeAccountId,
+                                    confirmDeleteMemId,
+                                    activeAccount?.active_memory_provider,
+                                  );
+                                  setMemoryItems((prev) =>
+                                    prev.filter((m) => m.memory_id !== confirmDeleteMemId),
+                                  );
+                                  setConfirmDeleteMemId(null);
+                                  setMemoryOpStatus("Memory deleted.");
+                                } catch (err) {
+                                  setMemoryOpStatus(err instanceof Error ? err.message : "Delete failed");
+                                }
+                              }}
+                            >
+                              Confirm Delete
+                            </button>
+                            <button className="btn" onClick={() => setConfirmDeleteMemId(null)}>
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
+            ) : (
             <div style={{ padding: 16 }}>
               {threadMessages.length === 0 ? (
                 <p style={{ color: "#64748b", fontSize: 13 }}>Select a thread or sync this account.</p>
@@ -806,6 +1036,7 @@ export function App() {
                 </pre>
               )}
             </div>
+            )}
           </main>
 
           {/* Column 4: Simulated AI Assistant Conversation Panel */}

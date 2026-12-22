@@ -234,7 +234,7 @@ async def test_live_package_synthetic_e2e_reset_and_restart_persistence(
             user_input="Nemotron",
         )
     ]
-    assert events[0].data["stream_mode"] == "post_completion_chunked"
+    assert events[0].data["stream_mode"] == "upstream_bedrock"
     assert events[-1].event == "done"
 
     # Workspace reset clears memory, storage prefix, and ledger; stale gen_a is rejected

@@ -221,6 +221,39 @@ export const api = {
     request<SyncStatusItem[]>("/api/v1/memory/sync-status", {}, { accessToken, accountId }),
   getMemoryCoverage: (accessToken: string, accountId: string) =>
     request<IngestionCoverageItem[]>("/api/v1/memory/coverage", {}, { accessToken, accountId }),
+  listMemoryItems: (accessToken: string, accountId: string, providerName?: string) =>
+    request<import("./types").MemoryItem[]>(
+      `/api/v1/memory/items${providerName ? `?provider_name=${encodeURIComponent(providerName)}` : ""}`,
+      {},
+      { accessToken, accountId },
+    ),
+  searchMemoryItems: (accessToken: string, accountId: string, query: string, providerName?: string) =>
+    request<Array<{ record: import("./types").MemoryItem; score: number; rank: number }>>(
+      "/api/v1/memory/search",
+      {
+        method: "POST",
+        body: JSON.stringify({ query, provider_name: providerName || null, top_k: 20 }),
+      },
+      { accessToken, accountId },
+    ),
+  updateMemoryItem: (
+    accessToken: string,
+    accountId: string,
+    memoryId: string,
+    content: string,
+    providerName?: string,
+  ) =>
+    request<import("./types").MemoryItem>(
+      `/api/v1/memory/items/${encodeURIComponent(memoryId)}${providerName ? `?provider_name=${encodeURIComponent(providerName)}` : ""}`,
+      { method: "PATCH", body: JSON.stringify({ content }) },
+      { accessToken, accountId },
+    ),
+  deleteMemoryItem: (accessToken: string, accountId: string, memoryId: string, providerName?: string) =>
+    request<{ deleted: boolean; memory_id: string }>(
+      `/api/v1/memory/items/${encodeURIComponent(memoryId)}${providerName ? `?provider_name=${encodeURIComponent(providerName)}` : ""}`,
+      { method: "DELETE" },
+      { accessToken, accountId },
+    ),
   backfillMemory: (accessToken: string, accountId: string, providerName?: string, background = false) => {
     const params = new URLSearchParams();
     if (providerName) params.set("provider_name", providerName);
