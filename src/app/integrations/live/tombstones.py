@@ -59,3 +59,11 @@ class MemoryTombstones:
     def clear_namespace(self, namespace_key: str) -> None:
         with self._connect() as db:
             db.execute("DELETE FROM memory_tombstones WHERE namespace_key=?", (namespace_key,))
+
+    def list_deleted(self, namespace_key: str) -> list[str]:
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT source_id FROM memory_tombstones WHERE namespace_key=?",
+                (namespace_key,),
+            ).fetchall()
+            return [str(r[0]) for r in rows]

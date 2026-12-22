@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import importlib.metadata
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -159,13 +160,52 @@ def _install_provider_trees(
             prepared.append((destination, staged, backup if destination.exists() else None))
         for destination, staged, backup in prepared:
             if backup is not None:
-                os.replace(destination, backup)
-            try:
+                import gc
+                import time
+
+                replaced_dir = False
+                for attempt in range(4):
+                    try:
+                        os.replace(destination, backup)
+                        replaced_dir = True
+                        break
+                    except PermissionError:
+                        if attempt == 3:
+                            break
+                        gc.collect()
+                        time.sleep(0.15)
+                if replaced_dir:
+                    try:
+                        os.replace(staged, destination)
+                    except Exception:
+                        if backup.exists() and not destination.exists():
+                            os.replace(backup, destination)
+                        raise
+                else:
+                    # Windows fallback when an in-process handle prevents renaming the root directory:
+                    # move each child into backup/ (recursing into subdirectories if needed) and move staged children into destination/.
+                    def _move_tree_contents(src_dir: Path, dst_dir: Path) -> None:
+                        dst_dir.mkdir(parents=True, exist_ok=True)
+                        for item in list(src_dir.iterdir()):
+                            target_item = dst_dir / item.name
+                            try:
+                                os.replace(item, target_item)
+                            except PermissionError:
+                                if item.is_dir():
+                                    _move_tree_contents(item, target_item)
+                                else:
+                                    raise
+
+                    _move_tree_contents(destination, backup)
+                    for child in list(staged.iterdir()):
+                        target_child = destination / child.name
+                        if target_child.exists() and target_child.is_dir():
+                            shutil.copytree(child, target_child, dirs_exist_ok=True)
+                        else:
+                            os.replace(child, target_child)
+                    shutil.rmtree(staged, ignore_errors=True)
+            else:
                 os.replace(staged, destination)
-            except Exception:
-                if backup is not None and backup.exists() and not destination.exists():
-                    os.replace(backup, destination)
-                raise
             installed.append((destination, backup))
         return installed
     except Exception:
@@ -936,6 +976,7 @@ class WorkspaceSnapshotService:
                         updated_at=_iso_to_dt(s.get("updated_at")) or utc_now(),
                     )
                 )
+            db.flush()
             for m in data.get("messages", []):
                 db.add(
                     MessageORM(
@@ -1011,6 +1052,7 @@ class WorkspaceSnapshotService:
                         updated_at=_iso_to_dt(t.get("updated_at")) or utc_now(),
                     )
                 )
+            db.flush()
             for e in data.get("emails", []):
                 db.add(
                     EmailMessageORM(
@@ -1032,6 +1074,7 @@ class WorkspaceSnapshotService:
                         created_at=_iso_to_dt(e.get("created_at")) or utc_now(),
                     )
                 )
+            db.flush()
             for att in data.get("email_attachments", []):
                 db.add(
                     EmailAttachmentORM(
@@ -1440,6 +1483,9 @@ class WorkspaceSnapshotService:
                         snap_row.progress_stage = "unloading_workspace"
                         snap_row.updated_at = utc_now()
                 unload_started = True
+                if closed_live_providers and self._reinit_providers_fn is not None:
+                    await self._reinit_providers_fn()
+                    closed_live_providers = False
                 await self._memory_lifecycle.clear_account_memories(
                     user_id=user_id, account_id=account_id
                 )

@@ -131,6 +131,12 @@ class Mem0MemoryProvider(_ProviderBase):
                 close = getattr(client, "close", None)
                 if close:
                     await asyncio.to_thread(close)
+        db_mgr = getattr(self._memory, "db", None)
+        conn = getattr(db_mgr, "connection", None)
+        if conn is not None:
+            close_conn = getattr(conn, "close", None)
+            if close_conn:
+                await asyncio.to_thread(close_conn)
 
     @classmethod
     def from_env(cls, *, timeout: float = 60) -> "Mem0MemoryProvider":
@@ -478,6 +484,43 @@ class CogneeMemoryProvider(_ProviderBase):
             if dispose:
                 result = dispose()
                 if asyncio.iscoroutine(result): await asyncio.wait_for(result, self._timeout)
+        try:
+            from cognee.infrastructure.databases.relational import get_relational_engine
+            rel = get_relational_engine()
+            rel_engine = getattr(rel, "engine", None)
+            if rel_engine is not None and hasattr(rel_engine, "dispose"):
+                res = rel_engine.dispose()
+                if asyncio.iscoroutine(res):
+                    await asyncio.wait_for(res, self._timeout)
+            cache_clear = getattr(get_relational_engine, "cache_clear", None)
+            if cache_clear:
+                cache_clear()
+        except Exception:
+            pass
+        import gc
+        gc.collect()
+        try:
+            from cognee.infrastructure.databases.graph.get_graph_engine import create_graph_engine
+            cache_clear = getattr(create_graph_engine, "cache_clear", None)
+            if cache_clear:
+                cache_clear()
+            await_closed = getattr(create_graph_engine, "cache_await_closed", None)
+            if await_closed:
+                await asyncio.wait_for(await_closed(), self._timeout)
+        except Exception:
+            pass
+        try:
+            from cognee.infrastructure.databases.vector.get_vector_engine import create_vector_engine
+            cache_clear = getattr(create_vector_engine, "cache_clear", None)
+            if cache_clear:
+                cache_clear()
+            await_closed = getattr(create_vector_engine, "cache_await_closed", None)
+            if await_closed:
+                await asyncio.wait_for(await_closed(), self._timeout)
+        except Exception:
+            pass
+        gc.collect()
+        await asyncio.sleep(0.2)
 
     @classmethod
     async def initialize(cls, *, data_root: str, timeout: float = 180,
