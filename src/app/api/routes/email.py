@@ -240,6 +240,8 @@ async def gmail_auth_status(
 
 @router.post("/sync")
 async def sync_account_emails(
+    background: bool = Query(default=False),
+    batch_size: int | None = Query(default=None, ge=1, le=500),
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
@@ -247,7 +249,7 @@ async def sync_account_emails(
 
     async def _run() -> dict[str, object]:
         checkpoint = await container.email_sync.sync_account(
-            user_id=user_id, account_id=account_id
+            user_id=user_id, account_id=account_id, batch_size=batch_size
         )
         return {
             "checkpoint_id": checkpoint.checkpoint_id,
@@ -262,8 +264,35 @@ async def sync_account_emails(
         task_fn=_run,
     )
     checkpoint = container.email_sync.get_sync_checkpoint(user_id=user_id, account_id=account_id)
+    background_job = None
+    if background and checkpoint is not None and checkpoint.stage != "completed":
+        async def _continue_historical(bg_job_id: str) -> dict[str, object]:
+            last_chk = checkpoint
+            while last_chk is not None and last_chk.stage != "completed":
+                if container.jobs.is_cancelled(user_id=user_id, account_id=account_id, job_id=bg_job_id):
+                    break
+                last_chk = await container.email_sync.sync_account(
+                    user_id=user_id,
+                    account_id=account_id,
+                    batch_size=batch_size,
+                    job_id=bg_job_id,
+                )
+            return {
+                "checkpoint_id": last_chk.checkpoint_id if last_chk else None,
+                "emails_synced": last_chk.emails_synced if last_chk else 0,
+                "stage": last_chk.stage if last_chk else "unknown",
+            }
+
+        background_job = container.jobs.enqueue_scoped_task(
+            user_id=user_id,
+            account_id=account_id,
+            job_type="email_historical_sync",
+            task_fn=_continue_historical,
+        ).model_dump(mode="json")
+
     return {
         "job": job.model_dump(mode="json"),
+        "background_job": background_job,
         "checkpoint": checkpoint.model_dump(mode="json") if checkpoint else None,
     }
 

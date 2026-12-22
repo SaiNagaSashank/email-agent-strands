@@ -165,4 +165,7 @@ export interface IngestionCoverageItem {
   complete: boolean;
   next_cursor: string | null;
   is_mock: boolean;
+  artifacts_stored?: number;
+  failed_count?: number;
+  retried_count?: number;
 }

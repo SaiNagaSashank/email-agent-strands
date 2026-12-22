@@ -161,9 +161,15 @@ export const api = {
       {},
       { accessToken, accountId },
     ),
-  syncEmails: (accessToken: string, accountId: string) =>
-    request<{ job: BackgroundJob; checkpoint: EmailSyncCheckpoint | null }>(
-      "/api/v1/email/sync",
+  syncEmails: (accessToken: string, accountId: string, background = false) =>
+    request<{ job: BackgroundJob; background_job?: BackgroundJob | null; checkpoint: EmailSyncCheckpoint | null }>(
+      `/api/v1/email/sync${background ? "?background=true" : ""}`,
+      { method: "POST" },
+      { accessToken, accountId },
+    ),
+  cancelJob: (accessToken: string, accountId: string, jobId: string) =>
+    request<BackgroundJob>(
+      `/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`,
       { method: "POST" },
       { accessToken, accountId },
     ),
@@ -215,12 +221,17 @@ export const api = {
     request<SyncStatusItem[]>("/api/v1/memory/sync-status", {}, { accessToken, accountId }),
   getMemoryCoverage: (accessToken: string, accountId: string) =>
     request<IngestionCoverageItem[]>("/api/v1/memory/coverage", {}, { accessToken, accountId }),
-  backfillMemory: (accessToken: string, accountId: string, providerName?: string) =>
-    request<{ processed: number; duplicates_skipped: number }>(
-      `/api/v1/memory/backfill${providerName ? `?provider_name=${encodeURIComponent(providerName)}` : ""}`,
+  backfillMemory: (accessToken: string, accountId: string, providerName?: string, background = false) => {
+    const params = new URLSearchParams();
+    if (providerName) params.set("provider_name", providerName);
+    if (background) params.set("background", "true");
+    const qs = params.toString();
+    return request<{ processed?: number; duplicates_skipped?: number; queued?: boolean; job?: BackgroundJob }>(
+      `/api/v1/memory/backfill${qs ? `?${qs}` : ""}`,
       { method: "POST" },
       { accessToken, accountId },
-    ),
+    );
+  },
   listSessions: (accessToken: string, accountId: string) =>
     request<AgentSession[]>("/api/v1/sessions", {}, { accessToken, accountId }),
   createSession: (accessToken: string, accountId: string, title: string) =>

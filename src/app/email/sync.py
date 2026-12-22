@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import time
 
 from app.auth.workspace import WorkspaceCoordinator
 from app.db.base import DatabaseManager
@@ -30,6 +31,7 @@ from app.models.email import (
 from app.models.job import JobStatus
 from app.models.memory import MemoryScope
 from app.storage.base import build_account_object_key
+from app.telemetry.ingestion import StageTimings, add_stage_ms, bind_timings, reset_timings
 
 logger = get_logger(__name__)
 
@@ -117,6 +119,8 @@ class EmailSyncService:
 
         connector = self.get_connector(provider)
         effective_batch = batch_size or self._batch_size
+        timings_token = bind_timings(StageTimings())
+        t_ret = time.perf_counter()
         if isinstance(connector, GmailOAuthConnector):
             res = await connector.sync_progressive_stage(
                 user_id=user_id,
@@ -148,6 +152,7 @@ class EmailSyncService:
             pending_emails = 0
             failed_count = prev_failed
             coverage_label = "Simulated inbox synced (100%)"
+        add_stage_ms("gmail_retrieval_ms", (time.perf_counter() - t_ret) * 1000.0)
 
         async def _persist_sync_batch() -> EmailSyncCheckpoint:
             batch_emails = 0
@@ -308,6 +313,7 @@ class EmailSyncService:
             stage=next_stage,
             emails_synced=checkpoint.emails_synced,
         )
+        reset_timings(timings_token)
         return checkpoint
 
     def list_threads(self, *, user_id: str, account_id: str) -> list[EmailThread]:
@@ -416,6 +422,9 @@ class EmailSyncService:
                     "complete": cov.complete,
                     "next_cursor": cov.next_cursor,
                     "is_mock": prov.capabilities.is_mock,
+                    "artifacts_stored": cov.artifacts_stored,
+                    "failed_count": cov.failed_count,
+                    "retried_count": cov.retried_count,
                 }
             )
         return out

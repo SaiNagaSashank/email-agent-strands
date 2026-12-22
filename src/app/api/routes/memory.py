@@ -83,15 +83,49 @@ async def get_ingestion_coverage(
     )
 
 
+@router.get("/metrics")
+async def get_ingestion_metrics(
+    scope: tuple[str, str] = Depends(require_account_scope),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    _ = scope
+    ingestor = container.email_sync._ingestor
+    if ingestor is None:
+        return {}
+    return {
+        name: ingestor.metrics.summarize(name).to_dict()
+        for name in container.memory_registry.list_names()
+        if "Stub only" not in container.memory_registry.get(name).capabilities.notes
+    }
+
+
 @router.post("/backfill")
 async def backfill_memory_provider(
     provider_name: str | None = Query(default=None),
+    background: bool = Query(default=False),
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
-) -> dict[str, int]:
+) -> dict[str, object]:
     user_id, account_id = scope
-    return await container.email_sync.backfill_provider(
-        user_id=user_id, account_id=account_id, provider_name=provider_name
+    if background:
+        async def _bg_backfill(_job_id: str) -> dict[str, object]:
+            return dict(
+                await container.email_sync.backfill_provider(
+                    user_id=user_id, account_id=account_id, provider_name=provider_name
+                )
+            )
+
+        job = container.jobs.enqueue_scoped_task(
+            user_id=user_id,
+            account_id=account_id,
+            job_type=f"memory_backfill:{provider_name or 'active'}",
+            task_fn=_bg_backfill,
+        )
+        return {"queued": True, "job": job.model_dump(mode="json")}
+    return dict(
+        await container.email_sync.backfill_provider(
+            user_id=user_id, account_id=account_id, provider_name=provider_name
+        )
     )
 
 

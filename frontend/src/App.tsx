@@ -614,17 +614,23 @@ export function App() {
               </div>
               {ingestionCoverage.map((cov) => (
                 <div key={cov.provider_name} style={{ fontSize: 11, color: "#475569", marginTop: 3 }}>
-                  {cov.provider_name}: {cov.processed}/{cov.available} ingested (pending: {cov.pending})
+                  <strong>{cov.provider_name}</strong>: {cov.processed}/{cov.available} processed · pending:{" "}
+                  {cov.pending} · failed: {cov.failed_count ?? 0} · retried: {cov.retried_count ?? 0}
                 </div>
               ))}
-              <button
-                className="btn"
-                style={{ marginTop: 6 }}
-                disabled={!activeAccount}
-                onClick={() => void handleBackfillProvider()}
-              >
-                Backfill / Resume Ingestion
-              </button>
+              <div style={{ fontSize: 11, color: "#475569", marginTop: 4 }}>
+                Raw artifacts stored (SeaweedFS):{" "}
+                <strong>{ingestionCoverage[0]?.artifacts_stored ?? 0}</strong>
+              </div>
+              <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                <button
+                  className="btn"
+                  disabled={!activeAccount}
+                  onClick={() => void handleBackfillProvider()}
+                >
+                  Backfill / Retry Ingestion
+                </button>
+              </div>
               {providersStatus && (
                 <div style={{ marginTop: 8, fontSize: 11, color: "#334155" }}>
                   <div>

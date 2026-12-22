@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ from app.memory.base import MemoryProvider
 from app.models.memory import (MemoryCreateRequest,
     MemoryHealthStatus, MemoryRecord, MemoryScope, MemorySearchResult,
     MemoryUpdateRequest, ProviderCapabilities, build_namespace_key)
+from app.telemetry.ingestion import add_stage_ms, current_timings
 
 
 class RetryableMemoryProviderError(RuntimeError):
@@ -108,6 +110,7 @@ class Mem0MemoryProvider(_ProviderBase):
         super().__init__("mem0", timeout)
         self._memory = memory
         self._lock = asyncio.Lock()
+        self._last_valid_empty_extraction = False
 
     async def close(self) -> None:
         """Release both Mem0's primary and telemetry Qdrant local handles."""
@@ -151,6 +154,7 @@ class Mem0MemoryProvider(_ProviderBase):
         # output into an empty extraction. Validate the contract at the LLM
         # boundary and retry only the extraction call, before any vector write.
         original_generate = memory.llm.generate_response
+        empty_state = {"value": False}
 
         def validated_generate(messages: Any, response_format: Any = None, **kwargs: Any) -> Any:
             if not isinstance(response_format, dict) or response_format.get("type") != "json_object":
@@ -158,7 +162,9 @@ class Mem0MemoryProvider(_ProviderBase):
             retry_messages = list(messages)
             last_error: Exception | None = None
             for attempt in range(3):
+                t0 = time.perf_counter()
                 response = original_generate(messages=retry_messages, response_format=response_format, **kwargs)
+                add_stage_ms("llm_extraction_ms", (time.perf_counter() - t0) * 1000.0)
                 try:
                     text = response if isinstance(response, str) else json.dumps(response)
                     cleaned = text.strip()
@@ -172,6 +178,7 @@ class Mem0MemoryProvider(_ProviderBase):
                     if any(not isinstance(item, dict) or not isinstance(item.get("text"), str)
                            or not item["text"].strip() for item in parsed["memory"]):
                         raise ValueError("memory entries must contain non-empty text")
+                    empty_state["value"] = len(parsed["memory"]) == 0
                     return cleaned
                 except (TypeError, ValueError, json.JSONDecodeError) as exc:
                     last_error = exc
@@ -184,7 +191,25 @@ class Mem0MemoryProvider(_ProviderBase):
             ) from last_error
 
         memory.llm.generate_response = validated_generate
-        return cls(memory, timeout=timeout)
+        embedder = getattr(memory, "embedding_model", None)
+        if embedder is not None and hasattr(embedder, "embed"):
+            orig_embed = embedder.embed
+            def timed_embed(*args: Any, **kwargs: Any) -> Any:
+                t0 = time.perf_counter()
+                try: return orig_embed(*args, **kwargs)
+                finally: add_stage_ms("titan_embedding_ms", (time.perf_counter() - t0) * 1000.0)
+            embedder.embed = timed_embed
+        vstore = getattr(memory, "vector_store", None)
+        if vstore is not None and hasattr(vstore, "insert"):
+            orig_insert = vstore.insert
+            def timed_insert(*args: Any, **kwargs: Any) -> Any:
+                t0 = time.perf_counter()
+                try: return orig_insert(*args, **kwargs)
+                finally: add_stage_ms("vector_db_write_ms", (time.perf_counter() - t0) * 1000.0)
+            vstore.insert = timed_insert
+        provider = cls(memory, timeout=timeout)
+        provider._empty_state = empty_state  # type: ignore[attr-defined]
+        return provider
 
     async def add_memory(self, scope: MemoryScope, request: MemoryCreateRequest) -> MemoryRecord:
         self._scope(scope)
@@ -194,6 +219,10 @@ class Mem0MemoryProvider(_ProviderBase):
         source_id = str(metadata.get("source_id") or hashlib.sha256(request.content.encode()).hexdigest())
         metadata["source_id"] = source_id
         async with self._lock:
+            empty_state = getattr(self, "_empty_state", None)
+            if isinstance(empty_state, dict):
+                empty_state["value"] = False
+            self._last_valid_empty_extraction = False
             existing = await self.list_memories(scope, limit=10000)
             found = next((r for r in existing if r.metadata.get("source_id") == source_id), None)
             if found:
@@ -218,12 +247,21 @@ class Mem0MemoryProvider(_ProviderBase):
                 raise RetryableMemoryProviderError(
                     f"Mem0 extraction/write did not confirm a durable result ({type(exc).__name__})."
                 ) from exc
+            self._last_valid_empty_extraction = bool(empty_state.get("value")) if isinstance(empty_state, dict) else False
         rows = receipt.get("results", []) if isinstance(receipt, dict) else []
         if not rows or not rows[0].get("id"):
             existing = await self.list_memories(scope, limit=10000)
             found = next((r for r in existing if r.metadata.get("source_id") == source_id), None)
             if found:
                 return found
+            if self._last_valid_empty_extraction:
+                return self._record(
+                    scope,
+                    f"empty_{source_id[:24]}",
+                    "[No extractable facts]",
+                    {**metadata, "no_facts_extracted": True},
+                    request.tags,
+                )
             raise RetryableMemoryProviderError("Mem0 returned no confirmed memory for this source id.")
         return self._record(scope, str(rows[0]["id"]), request.content, metadata, request.tags)
 
@@ -377,14 +415,27 @@ class CogneeMemoryProvider(_ProviderBase):
         litellm._cognee_embedding_region = embedding_region
         if not getattr(litellm, "_cognee_region_wrapper_installed", False):
             original_aembedding = litellm.aembedding
+            original_acompletion = litellm.acompletion
 
             async def region_aware_aembedding(*args: Any, **kwargs: Any) -> Any:
                 model = str(kwargs.get("model", ""))
                 if model.startswith("bedrock/amazon.titan-embed-text-v2"):
                     kwargs["aws_region_name"] = litellm._cognee_embedding_region
-                return await original_aembedding(*args, **kwargs)
+                t0 = time.perf_counter()
+                try:
+                    return await original_aembedding(*args, **kwargs)
+                finally:
+                    add_stage_ms("titan_embedding_ms", (time.perf_counter() - t0) * 1000.0)
+
+            async def timed_acompletion(*args: Any, **kwargs: Any) -> Any:
+                t0 = time.perf_counter()
+                try:
+                    return await original_acompletion(*args, **kwargs)
+                finally:
+                    add_stage_ms("llm_extraction_ms", (time.perf_counter() - t0) * 1000.0)
 
             litellm.aembedding = region_aware_aembedding
+            litellm.acompletion = timed_acompletion
             litellm._cognee_region_wrapper_installed = True
         import cognee
         from cognee.infrastructure.databases.relational import create_db_and_tables
@@ -422,9 +473,77 @@ class CogneeMemoryProvider(_ProviderBase):
                 "namespace_key": scope.namespace_key,
             },
         )
-        await self._call(self._sdk.add, item, dataset_name=dataset, data_cache=False)
-        await self._call(self._sdk.cognify, datasets=[dataset], data_cache=False)
+        t_add = time.perf_counter()
+        await self._call(self._sdk.add, item, dataset_name=dataset, data_cache=False, deadline=min(self._timeout, 60.0))
+        add_stage_ms("vector_db_write_ms", (time.perf_counter() - t_add) * 1000.0)
+        timings = current_timings()
+        before_llm = timings.llm_extraction_ms if timings else 0.0
+        before_emb = timings.titan_embedding_ms if timings else 0.0
+        t_cog = time.perf_counter()
+        await self._call(self._sdk.cognify, datasets=[dataset], data_cache=False, deadline=self._timeout)
+        cognify_ms = (time.perf_counter() - t_cog) * 1000.0
+        if timings is not None:
+            llm_delta = timings.llm_extraction_ms - before_llm
+            emb_delta = timings.titan_embedding_ms - before_emb
+            add_stage_ms("cognee_graph_ms", max(0.0, cognify_ms - llm_delta - emb_delta))
         return self._record(scope, memory_id, request.content, {**request.metadata, "source_id": source}, request.tags)
+
+    async def add_memories_batch(
+        self, scope: MemoryScope, requests: list[MemoryCreateRequest]
+    ) -> list[MemoryRecord]:
+        """Ingest a batch of items with a single Cognee ``add`` + ``cognify`` cycle."""
+        if not requests:
+            return []
+        dataset = self._dataset(scope)
+        from cognee.tasks.ingestion.data_item import DataItem
+
+        items: list[Any] = []
+        records: list[MemoryRecord] = []
+        for req in requests:
+            source = str(req.metadata.get("source_id") or hashlib.sha256(req.content.encode()).hexdigest())
+            memory_id = hashlib.sha256((dataset + "\0" + source).encode()).hexdigest()[:32]
+            items.append(
+                DataItem(
+                    data=req.content,
+                    data_id=uuid5(NAMESPACE_URL, f"{dataset}:{source}"),
+                    external_metadata={
+                        **req.metadata,
+                        "source_id": source,
+                        "tags": req.tags,
+                        "user_id": scope.user_id,
+                        "account_id": scope.account_id,
+                        "provider_name": self.provider_name,
+                        "namespace_key": scope.namespace_key,
+                    },
+                )
+            )
+            records.append(self._record(scope, memory_id, req.content, {**req.metadata, "source_id": source}, req.tags))
+
+        t_add = time.perf_counter()
+        await self._call(
+            self._sdk.add,
+            items,
+            dataset_name=dataset,
+            data_cache=False,
+            deadline=max(60.0, min(self._timeout, 30.0 * len(items))),
+        )
+        add_stage_ms("vector_db_write_ms", (time.perf_counter() - t_add) * 1000.0)
+        timings = current_timings()
+        before_llm = timings.llm_extraction_ms if timings else 0.0
+        before_emb = timings.titan_embedding_ms if timings else 0.0
+        t_cog = time.perf_counter()
+        await self._call(
+            self._sdk.cognify,
+            datasets=[dataset],
+            data_cache=False,
+            deadline=max(self._timeout, 60.0 * len(items)),
+        )
+        cognify_ms = (time.perf_counter() - t_cog) * 1000.0
+        if timings is not None:
+            llm_delta = timings.llm_extraction_ms - before_llm
+            emb_delta = timings.titan_embedding_ms - before_emb
+            add_stage_ms("cognee_graph_ms", max(0.0, cognify_ms - llm_delta - emb_delta))
+        return records
 
     async def search_memories(self, scope: MemoryScope, query: str, *, top_k: int = 5) -> list[MemorySearchResult]:
         dataset = self._dataset(scope)

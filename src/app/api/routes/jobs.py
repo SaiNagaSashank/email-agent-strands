@@ -31,3 +31,15 @@ async def get_job(
     return container.jobs.get_job(
         user_id=user_id, account_id=account_id, job_id=job_id
     ).model_dump(mode="json")
+
+
+@router.post("/{job_id}/cancel")
+async def cancel_job(
+    job_id: str,
+    scope: tuple[str, str] = Depends(require_account_scope),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    user_id, account_id = scope
+    return container.jobs.cancel_job(
+        user_id=user_id, account_id=account_id, job_id=job_id
+    ).model_dump(mode="json")
