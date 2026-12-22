@@ -142,96 +142,372 @@ def _safe_extract_zip(bundle: Path, destination: Path) -> set[str]:
 
 def _install_provider_trees(
     source_roots: dict[str, Path], destinations: dict[str, Path], *, operation_id: str
-) -> list[tuple[Path, Path | None]]:
-    """Stage on destination volumes, then atomically replace each provider root."""
-    prepared: list[tuple[Path, Path, Path | None]] = []
-    installed: list[tuple[Path, Path | None]] = []
+) -> list["ProviderTreeTransaction"]:
+    """Install provider roots with verified, durable rollback copies.
+
+    Every transaction journal and original-tree backup is durable before the
+    first destination mutation. Windows directory-lock fallback copies files
+    through sibling temporary files and never moves the only original copy.
+    """
+    transactions: list[ProviderTreeTransaction] = []
     try:
         for label, source in source_roots.items():
-            destination = destinations[label]
+            source = source.resolve()
+            destination = destinations[label].resolve()
             destination.parent.mkdir(parents=True, exist_ok=True)
             staged = destination.parent / f".{destination.name}.{operation_id}.restore-stage"
             backup = destination.parent / f".{destination.name}.{operation_id}.restore-backup"
+            displaced = destination.parent / f".{destination.name}.{operation_id}.restore-displaced"
+            journal = destination.parent / f".{destination.name}.{operation_id}.restore-journal.json"
+            if journal.exists() or backup.exists() or displaced.exists():
+                raise RuntimeError(f"Unresolved previous restore transaction exists for {label}")
             if staged.exists():
                 shutil.rmtree(staged)
-            if backup.exists():
-                raise RuntimeError(f"Unresolved previous restore backup exists for {label}")
+            original_exists = destination.exists()
+            original_inventory = _provider_tree_inventory(destination) if original_exists else {}
+            new_inventory = _provider_tree_inventory(source)
             shutil.copytree(source, staged)
-            prepared.append((destination, staged, backup if destination.exists() else None))
-        for destination, staged, backup in prepared:
-            if backup is not None:
-                import gc
-                import time
+            transaction = ProviderTreeTransaction(
+                provider=label,
+                operation_id=operation_id,
+                destination=destination,
+                staged=staged,
+                backup=backup if original_exists else None,
+                displaced=displaced if original_exists else None,
+                journal=journal,
+                original_exists=original_exists,
+                original_inventory=original_inventory,
+                new_inventory=new_inventory,
+                phase="prepared",
+            )
+            # Register rollback responsibility before backup or install work.
+            transactions.append(transaction)
+            _write_provider_transaction_journal(transaction)
+            if original_exists:
+                _write_provider_transaction_journal(transaction, phase="backup_copying")
+                shutil.copytree(destination, backup)
+                if _provider_tree_inventory(backup) != original_inventory:
+                    raise RuntimeError(f"Provider backup verification failed for {label}")
+            if _provider_tree_inventory(staged) != new_inventory:
+                raise RuntimeError(f"Provider staging verification failed for {label}")
+            _write_provider_transaction_journal(transaction, phase="backup_ready")
 
-                replaced_dir = False
-                for attempt in range(4):
+        # All old trees have verified backups before any provider root changes.
+        for transaction in transactions:
+            _write_provider_transaction_journal(transaction, phase="installing")
+            destination = transaction.destination
+            if transaction.original_exists:
+                try:
+                    os.replace(destination, transaction.displaced)
+                    _write_provider_transaction_journal(transaction, phase="original_directory_renamed")
                     try:
-                        os.replace(destination, backup)
-                        replaced_dir = True
-                        break
-                    except PermissionError:
-                        if attempt == 3:
-                            break
-                        gc.collect()
-                        time.sleep(0.15)
-                if replaced_dir:
-                    try:
-                        os.replace(staged, destination)
+                        os.replace(transaction.staged, destination)
                     except Exception:
-                        if backup.exists() and not destination.exists():
-                            os.replace(backup, destination)
+                        # The copied backup remains authoritative even if the
+                        # old directory rename succeeded and the staged rename did not.
                         raise
-                else:
-                    # Windows fallback when an in-process handle prevents renaming the root directory:
-                    # move each child into backup/ (recursing into subdirectories if needed) and move staged children into destination/.
-                    def _move_tree_contents(src_dir: Path, dst_dir: Path) -> None:
-                        dst_dir.mkdir(parents=True, exist_ok=True)
-                        for item in list(src_dir.iterdir()):
-                            target_item = dst_dir / item.name
-                            try:
-                                os.replace(item, target_item)
-                            except PermissionError:
-                                if item.is_dir():
-                                    _move_tree_contents(item, target_item)
-                                else:
-                                    raise
-
-                    _move_tree_contents(destination, backup)
-                    for child in list(staged.iterdir()):
-                        target_child = destination / child.name
-                        if target_child.exists() and target_child.is_dir():
-                            shutil.copytree(child, target_child, dirs_exist_ok=True)
-                        else:
-                            os.replace(child, target_child)
-                    shutil.rmtree(staged, ignore_errors=True)
+                except PermissionError:
+                    # Windows may refuse the root rename while SDK handles are
+                    # still closing. Copy-on-write fallback keeps the original
+                    # files in place and has the verified backup for rollback.
+                    _install_provider_tree_contents(
+                        transaction.staged, destination, transaction.new_inventory
+                    )
             else:
-                os.replace(staged, destination)
-            installed.append((destination, backup))
-        return installed
+                destination.mkdir(parents=True, exist_ok=True)
+                _install_provider_tree_contents(
+                    transaction.staged, destination, transaction.new_inventory
+                )
+            if _provider_tree_inventory(destination) != transaction.new_inventory:
+                raise RuntimeError(f"Installed provider tree verification failed for {transaction.provider}")
+            _write_provider_transaction_journal(transaction, phase="installed")
+        return transactions
     except Exception:
-        for destination, backup in reversed(installed):
-            if destination.exists():
-                shutil.rmtree(destination)
-            if backup is not None and backup.exists():
-                os.replace(backup, destination)
-        for _, staged, _ in prepared:
-            if staged.exists():
-                shutil.rmtree(staged)
+        try:
+            _rollback_provider_trees(transactions)
+        except Exception as rollback_error:
+            raise RuntimeError(
+                "Provider installation failed and rollback is incomplete; "
+                "durable restore journals and backups were preserved for recovery."
+            ) from rollback_error
         raise
 
 
-def _rollback_provider_trees(installed: list[tuple[Path, Path | None]]) -> None:
-    for destination, backup in reversed(installed):
-        if destination.exists():
-            shutil.rmtree(destination)
-        if backup is not None and backup.exists():
-            os.replace(backup, destination)
+@dataclass
+class ProviderTreeTransaction:
+    provider: str
+    operation_id: str
+    destination: Path
+    staged: Path
+    backup: Path | None
+    displaced: Path | None
+    journal: Path
+    original_exists: bool
+    original_inventory: dict[str, dict[str, object]]
+    new_inventory: dict[str, dict[str, object]]
+    phase: str
 
 
-def _commit_provider_trees(installed: list[tuple[Path, Path | None]]) -> None:
-    for _, backup in installed:
-        if backup is not None and backup.exists():
-            shutil.rmtree(backup)
+def _provider_tree_inventory(root: Path) -> dict[str, dict[str, object]]:
+    inventory: dict[str, dict[str, object]] = {}
+    if not root.exists():
+        return inventory
+    if root.is_symlink() or not root.is_dir():
+        raise RuntimeError(f"Provider root is not a regular directory: {root}")
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise RuntimeError(f"Provider tree contains a symbolic link: {path}")
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root).as_posix()
+        inventory[rel] = {"size": path.stat().st_size, "sha256": _sha256_file(path)}
+    return inventory
+
+
+def _fsync_parent(path: Path) -> None:
+    if os.name == "nt":
+        return
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _write_provider_transaction_journal(
+    transaction: ProviderTreeTransaction, *, phase: str | None = None
+) -> None:
+    if phase is not None:
+        transaction.phase = phase
+    payload = {
+        "version": 1,
+        "operation_id": transaction.operation_id,
+        "provider": transaction.provider,
+        "destination": str(transaction.destination),
+        "staged": str(transaction.staged),
+        "backup": str(transaction.backup) if transaction.backup else None,
+        "displaced": str(transaction.displaced) if transaction.displaced else None,
+        "original_exists": transaction.original_exists,
+        "original_inventory": transaction.original_inventory,
+        "new_inventory": transaction.new_inventory,
+        "phase": transaction.phase,
+        "updated_at": utc_now().isoformat(),
+    }
+    temporary = transaction.journal.with_suffix(transaction.journal.suffix + ".tmp")
+    with temporary.open("wb") as stream:
+        stream.write(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, transaction.journal)
+    _fsync_parent(transaction.journal.parent)
+
+
+def _install_provider_tree_contents(
+    source: Path, destination: Path, expected_inventory: dict[str, dict[str, object]]
+) -> None:
+    if _provider_tree_inventory(source) != expected_inventory:
+        raise RuntimeError(f"Provider source tree changed before installation: {source}")
+    destination.mkdir(parents=True, exist_ok=True)
+    for relative, expected in sorted(expected_inventory.items()):
+        source_file = source / Path(relative)
+        target_file = destination / Path(relative)
+        target_file.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target_file.with_name(f".{target_file.name}.{os.getpid()}.restore-tmp")
+        try:
+            shutil.copy2(source_file, temporary)
+            with temporary.open("rb+") as stream:
+                stream.flush()
+                os.fsync(stream.fileno())
+            if temporary.stat().st_size != int(expected["size"]) or _sha256_file(temporary) != expected["sha256"]:
+                raise RuntimeError(f"Provider file copy verification failed: {relative}")
+            os.replace(temporary, target_file)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+    expected_names = set(expected_inventory)
+    existing_files = [path for path in destination.rglob("*") if path.is_file() and not path.is_symlink()]
+    for path in existing_files:
+        if path.relative_to(destination).as_posix() not in expected_names:
+            path.unlink()
+    for path in sorted((p for p in destination.rglob("*") if p.is_dir()), key=lambda p: len(p.parts), reverse=True):
+        try:
+            path.rmdir()
+        except OSError:
+            pass
+    if _provider_tree_inventory(destination) != expected_inventory:
+        raise RuntimeError(f"Provider tree inventory verification failed after install: {destination}")
+
+
+def _restore_transaction_original(transaction: ProviderTreeTransaction) -> None:
+    if transaction.phase == "rolled_back":
+        expected = transaction.original_inventory if transaction.original_exists else {}
+        if _provider_tree_inventory(transaction.destination) != expected:
+            raise RuntimeError(f"Previously rolled-back provider changed: {transaction.provider}")
+        _cleanup_provider_transaction(transaction)
+        return
+    if transaction.phase in {"prepared", "backup_copying", "backup_ready"}:
+        current = _provider_tree_inventory(transaction.destination)
+        original_unchanged = current == transaction.original_inventory
+        if original_unchanged:
+            # Backup copy may have been interrupted, but the original tree was
+            # never touched. It is safe to discard an incomplete backup copy.
+            _write_provider_transaction_journal(transaction, phase="rolled_back")
+            _cleanup_provider_transaction(transaction)
+            return
+        if not original_unchanged:
+            if transaction.original_exists and transaction.backup and transaction.backup.exists():
+                if _provider_tree_inventory(transaction.backup) != transaction.original_inventory:
+                    raise RuntimeError(f"Provider backup is incomplete for {transaction.provider}")
+            else:
+                raise RuntimeError(f"Provider tree changed before backup completed: {transaction.provider}")
+    if transaction.original_exists:
+        if transaction.backup is None or not transaction.backup.exists():
+            if _provider_tree_inventory(transaction.destination) != transaction.original_inventory:
+                raise RuntimeError(f"No verified original provider copy remains for {transaction.provider}")
+        else:
+            if _provider_tree_inventory(transaction.backup) != transaction.original_inventory:
+                raise RuntimeError(f"Provider backup checksum mismatch for {transaction.provider}")
+            _install_provider_tree_contents(
+                transaction.backup, transaction.destination, transaction.original_inventory
+            )
+        if _provider_tree_inventory(transaction.destination) != transaction.original_inventory:
+            raise RuntimeError(f"Original provider tree was not restored: {transaction.provider}")
+    elif transaction.destination.exists():
+        current = _provider_tree_inventory(transaction.destination)
+        if any(name not in transaction.new_inventory for name in current):
+            raise RuntimeError(f"Refusing to remove unknown provider files for {transaction.provider}")
+        for name, value in current.items():
+            if value != transaction.new_inventory[name]:
+                raise RuntimeError(f"Refusing to remove changed provider file {name}")
+        shutil.rmtree(transaction.destination)
+        if transaction.destination.exists():
+            raise RuntimeError(f"New provider tree could not be removed: {transaction.provider}")
+    _write_provider_transaction_journal(transaction, phase="rolled_back")
+    _cleanup_provider_transaction(transaction)
+
+
+def _cleanup_provider_transaction(transaction: ProviderTreeTransaction) -> None:
+    for path in (transaction.backup, transaction.displaced, transaction.staged):
+        if path is not None and path.exists():
+            shutil.rmtree(path)
+    if transaction.journal.exists():
+        transaction.journal.unlink()
+    _fsync_parent(transaction.journal.parent)
+
+
+def _rollback_provider_trees(transactions: list[ProviderTreeTransaction]) -> None:
+    failures: list[str] = []
+    for transaction in reversed(transactions):
+        try:
+            _restore_transaction_original(transaction)
+        except Exception as exc:
+            failures.append(f"{transaction.provider}: {type(exc).__name__}: {exc}")
+    if failures:
+        raise RuntimeError("Provider rollback remains pending: " + "; ".join(failures))
+
+
+def _commit_provider_trees(installed: list[ProviderTreeTransaction]) -> None:
+    """Mark the installed tree set committed, then clean backups best-effort."""
+    failures: list[str] = []
+    for transaction in installed:
+        try:
+            if _provider_tree_inventory(transaction.destination) != transaction.new_inventory:
+                raise RuntimeError(f"Committed provider tree changed: {transaction.provider}")
+            _write_provider_transaction_journal(transaction, phase="committed")
+            _cleanup_provider_transaction(transaction)
+        except Exception as exc:
+            # Workspace/app DB activation has already committed. Preserve the
+            # journal and backup for startup cleanup; never roll back a committed DB.
+            failures.append(f"{transaction.provider}: {type(exc).__name__}")
+    if failures:
+        logger.warning("provider_restore_backup_cleanup_pending", failures=failures)
+
+
+def _read_provider_transaction_journal(
+    journal: Path, *, expected_destination: Path
+) -> ProviderTreeTransaction:
+    payload = json.loads(journal.read_text(encoding="utf-8"))
+    if payload.get("version") != 1:
+        raise RuntimeError("Unsupported provider restore journal version")
+    destination = Path(payload["destination"]).resolve()
+    expected_destination = expected_destination.resolve()
+    if destination != expected_destination or journal.parent.resolve() != destination.parent:
+        raise RuntimeError("Provider restore journal paths do not match configured storage roots")
+    operation_id = str(payload["operation_id"])
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", operation_id):
+        raise RuntimeError("Provider restore journal has an unsafe operation id")
+    expected_journal = destination.parent / f".{destination.name}.{operation_id}.restore-journal.json"
+    if journal.resolve() != expected_journal.resolve():
+        raise RuntimeError("Provider restore journal filename does not match its operation id")
+    staged = Path(payload["staged"]).resolve()
+    backup = Path(payload["backup"]).resolve() if payload.get("backup") else None
+    displaced = Path(payload["displaced"]).resolve() if payload.get("displaced") else None
+    expected_staged = destination.parent / f".{destination.name}.{operation_id}.restore-stage"
+    expected_backup = destination.parent / f".{destination.name}.{operation_id}.restore-backup"
+    expected_displaced = destination.parent / f".{destination.name}.{operation_id}.restore-displaced"
+    if staged != expected_staged.resolve():
+        raise RuntimeError("Provider restore staged path does not match its operation id")
+    if not isinstance(payload.get("original_exists"), bool):
+        raise RuntimeError("Provider restore journal original-tree state is invalid")
+    if payload.get("phase") not in {
+        "prepared", "backup_copying", "backup_ready", "installing",
+        "original_directory_renamed", "installed", "rolled_back", "committed",
+    }:
+        raise RuntimeError("Provider restore journal phase is invalid")
+    if bool(backup) != payload["original_exists"]:
+        raise RuntimeError("Provider restore backup presence does not match original tree state")
+    if bool(displaced) != payload["original_exists"]:
+        raise RuntimeError("Provider restore displaced path does not match original tree state")
+    if backup is not None and backup != expected_backup.resolve():
+        raise RuntimeError("Provider restore backup path does not match its operation id")
+    if displaced is not None and displaced != expected_displaced.resolve():
+        raise RuntimeError("Provider restore displaced path does not match its operation id")
+    if payload.get("provider") not in {"cognee", "mem0"}:
+        raise RuntimeError("Provider restore journal names an unknown provider")
+    for inventory_name in ("original_inventory", "new_inventory"):
+        inventory = payload.get(inventory_name)
+        if not isinstance(inventory, dict):
+            raise RuntimeError("Provider restore journal inventory is invalid")
+        for relative, details in inventory.items():
+            rel_path = PurePosixPath(str(relative))
+            if (
+                not relative or "\\" in str(relative) or rel_path.is_absolute()
+                or any(part in {"", ".", ".."} for part in rel_path.parts)
+                or not isinstance(details, dict)
+                or not isinstance(details.get("size"), int)
+                or details["size"] < 0
+                or not re.fullmatch(r"[0-9a-f]{64}", str(details.get("sha256", "")))
+            ):
+                raise RuntimeError("Provider restore journal contains an unsafe inventory entry")
+    for path in (staged, backup, displaced):
+        if path is not None and path.parent != destination.parent.resolve():
+            raise RuntimeError("Provider restore transaction path escaped its storage directory")
+    return ProviderTreeTransaction(
+        provider=str(payload["provider"]),
+        operation_id=operation_id,
+        destination=destination,
+        staged=staged,
+        backup=backup,
+        displaced=displaced,
+        journal=journal,
+        original_exists=payload["original_exists"],
+        original_inventory=dict(payload["original_inventory"]),
+        new_inventory=dict(payload["new_inventory"]),
+        phase=str(payload["phase"]),
+    )
+
+
+def _recover_provider_tree_transaction(
+    journal: Path, *, expected_destination: Path, committed: bool
+) -> str:
+    transaction = _read_provider_transaction_journal(journal, expected_destination=expected_destination)
+    if committed or transaction.phase == "committed":
+        if _provider_tree_inventory(transaction.destination) != transaction.new_inventory:
+            raise RuntimeError(f"Committed provider tree failed verification: {transaction.provider}")
+        _cleanup_provider_transaction(transaction)
+        return "committed_cleanup"
+    _restore_transaction_original(transaction)
+    return "rolled_back"
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -520,6 +796,83 @@ class WorkspaceSnapshotService:
 
     async def inspect_snapshot_metadata(self, *, user_id: str, snapshot_id: str) -> dict[str, Any]:
         return await self.validate_snapshot(user_id=user_id, snapshot_id=snapshot_id)
+
+    async def recover_provider_install_transactions(self) -> dict[str, int]:
+        """Recover durable provider-tree transactions before providers are opened.
+
+        An activated snapshot is identified by the committed SQLite marker
+        (`progress_stage=restored`, active account, and active workspace state).
+        All other journals restore their verified original trees first.
+        """
+        result = {"rolled_back": 0, "committed_cleanup": 0, "recovery_required": 0}
+        failures: list[str] = []
+        async with self._workspace._gate:
+            for root_value in (self._cognee_data_root, self._mem0_qdrant_path):
+                if not root_value:
+                    continue
+                destination = Path(root_value).expanduser().resolve()
+                parent = destination.parent
+                if not parent.exists():
+                    continue
+                pattern = f".{destination.name}.*.restore-journal.json"
+                for journal in sorted(parent.glob(pattern)):
+                    try:
+                        transaction = _read_provider_transaction_journal(
+                            journal, expected_destination=destination
+                        )
+                        with self._db.session() as db:
+                            snapshot = db.get(WorkspaceSnapshotORM, transaction.operation_id)
+                            lease = db.get(WorkspaceLeaseORM, snapshot.user_id) if snapshot is not None else None
+                            account = (
+                                db.get(ConnectedAccountORM, snapshot.account_id)
+                                if snapshot is not None else None
+                            )
+                            committed = bool(
+                                snapshot is not None
+                                and snapshot.progress_stage == "restored"
+                                and lease is not None
+                                and lease.workspace_state == "active"
+                                and lease.active_account_id == snapshot.account_id
+                                and account is not None
+                                and account.status == AccountStatus.ACTIVE.value
+                            )
+                        outcome = _recover_provider_tree_transaction(
+                            journal, expected_destination=destination, committed=committed
+                        )
+                        result[outcome] += 1
+                    except Exception as exc:
+                        failures.append(f"{journal.name}: {type(exc).__name__}")
+                        try:
+                            transaction = _read_provider_transaction_journal(
+                                journal, expected_destination=destination
+                            )
+                            with self._db.session() as db:
+                                snapshot = db.get(WorkspaceSnapshotORM, transaction.operation_id)
+                                user_id = snapshot.user_id if snapshot is not None else None
+                                if user_id:
+                                    lease = self._workspace._get_or_create_row(db, user_id)
+                                    lease.active_account_id = None
+                                    lease.workspace_state = "failed"
+                                    lease.operation_stage = "restore_recovery_required"
+                                    lease.operation_error = (
+                                        "Provider files need manual or repeated restore recovery; "
+                                        "verified backups and journal were preserved."
+                                    )
+                                    lease.generation += 1
+                                    lease.updated_at = utc_now()
+                                    if snapshot is not None:
+                                        snapshot.progress_stage = "restore_recovery_required"
+                                        snapshot.error_message = lease.operation_error
+                                        snapshot.updated_at = utc_now()
+                        except Exception:
+                            pass
+                        result["recovery_required"] += 1
+        if failures:
+            raise ConflictError(
+                "Provider restore recovery could not finish; provider initialization is blocked. "
+                + "; ".join(failures)
+            )
+        return result
 
     async def recover_interrupted_operations(self) -> dict[str, int]:
         """Reconcile incomplete archive/delete/restore records and keep workspaces fenced."""
@@ -1618,7 +1971,7 @@ class WorkspaceSnapshotService:
                 snap_row.progress_stage = "validating_restore"
                 snap_row.updated_at = utc_now()
 
-            installed_provider_trees: list[tuple[Path, Path | None]] = []
+            installed_provider_trees: list[ProviderTreeTransaction] = []
             providers_closed = False
             try:
                 # Step 2: Validate snapshot compatibility and integrity
@@ -1712,12 +2065,15 @@ class WorkspaceSnapshotService:
                         if root_str and staged_tree.exists():
                             restored_live_tree = True
                     if restored_live_tree:
+                        # Mark the provider lifecycle as interrupted before the
+                        # first close call: a later close can fail after earlier
+                        # handles have already been shut down.
+                        providers_closed = True
                         for provider_name in self._registry.list_names():
                             prov = self._registry.get(provider_name)
                             close_fn = getattr(prov, "close", None)
                             if close_fn is not None and not prov.capabilities.is_mock:
                                 await close_fn()
-                        providers_closed = True
                         source_roots: dict[str, Path] = {}
                         destinations: dict[str, Path] = {}
                         for label, root_str in (("cognee", self._cognee_data_root), ("mem0", self._mem0_qdrant_path)):
@@ -1872,11 +2228,8 @@ class WorkspaceSnapshotService:
                     snapshot_id=snapshot_id,
                     error=str(exc),
                 )
-                if providers_closed and self._reinit_providers_fn is not None:
-                    try:
-                        await self._reinit_providers_fn()
-                    except Exception:
-                        pass
+                rollback_ok = not installed_provider_trees
+                rollback_error: Exception | None = None
                 if installed_provider_trees:
                     try:
                         for provider_name in self._registry.list_names():
@@ -1884,10 +2237,21 @@ class WorkspaceSnapshotService:
                             if close_fn is not None and not self._registry.get(provider_name).capabilities.is_mock:
                                 await close_fn()
                         _rollback_provider_trees(installed_provider_trees)
-                        if self._reinit_providers_fn is not None:
-                            await self._reinit_providers_fn()
-                    except Exception:
-                        logger.error("workspace_restore_rollback_failed", user_id=user_id, snapshot_id=snapshot_id)
+                        rollback_ok = True
+                    except Exception as rollback_exc:
+                        rollback_error = rollback_exc
+                        logger.error(
+                            "workspace_restore_rollback_failed",
+                            user_id=user_id,
+                            snapshot_id=snapshot_id,
+                            error=str(rollback_exc),
+                        )
+                if providers_closed and rollback_ok and self._reinit_providers_fn is not None:
+                    try:
+                        await self._reinit_providers_fn()
+                    except Exception as reopen_exc:
+                        rollback_ok = False
+                        rollback_error = reopen_exc
                 with self._db.session() as db:
                     acct = db.get(ConnectedAccountORM, target_account_id)
                     if acct is not None and acct.status == AccountStatus.RESTORING.value:
@@ -1897,13 +2261,16 @@ class WorkspaceSnapshotService:
                     if lease_row.active_account_id == target_account_id:
                         lease_row.active_account_id = None
                     lease_row.workspace_state = "failed"
-                    lease_row.operation_stage = "failed"
-                    lease_row.operation_error = str(exc)
+                    lease_row.operation_stage = "failed" if rollback_ok else "restore_recovery_required"
+                    lease_row.operation_error = (
+                        str(exc) if rollback_ok else
+                        f"Restore failed and rollback/reopen needs recovery: {type(rollback_error).__name__}"
+                    )
                     lease_row.updated_at = utc_now()
                     snap_row = db.get(WorkspaceSnapshotORM, snapshot_id)
                     if snap_row is not None and snap_row.status == "archived":
-                        snap_row.progress_stage = "restore_failed"
-                        snap_row.error_message = str(exc)
+                        snap_row.progress_stage = "restore_failed" if rollback_ok else "restore_recovery_required"
+                        snap_row.error_message = lease_row.operation_error
                         snap_row.updated_at = utc_now()
                 if not isinstance(exc, Exception):
                     raise

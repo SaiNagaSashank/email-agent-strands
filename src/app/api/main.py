@@ -38,6 +38,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         container = build_container(app_settings)
+        # A process may have died between individual provider-file moves. Restore
+        # or finish committed tree transactions before opening Cognee/Qdrant files.
+        await container.snapshots.recover_provider_install_transactions()
         await container.initialize_live_providers()
         await container.snapshots.recover_interrupted_operations()
         app.state.container = container
