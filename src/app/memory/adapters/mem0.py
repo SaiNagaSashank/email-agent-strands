@@ -16,6 +16,7 @@ from app.models.memory import (
     MemoryScope,
     MemorySearchResult,
     MemoryUpdateRequest,
+    OperationSupportMode,
     ProviderCapabilities,
 )
 
@@ -32,8 +33,10 @@ class Mem0MemoryAdapter(MemoryProvider):
             supports_graph_store=False,
             supports_qdrant=True,
             supports_neo4j=False,
-            supports_update=True,
-            supports_delete=True,
+            supports_update=False,
+            supports_delete=False,
+            update_mode=OperationSupportMode.UNSUPPORTED,
+            delete_mode=OperationSupportMode.UNSUPPORTED,
             supports_list=True,
             supports_scoped_clear=True,
             notes=(

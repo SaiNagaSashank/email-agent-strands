@@ -39,6 +39,14 @@ class NamespaceStatus(StrEnum):
     ARCHIVED = "archived"
 
 
+class OperationSupportMode(StrEnum):
+    """How a provider implements a lifecycle operation."""
+
+    NATIVE = "native"
+    EMULATED = "application_emulated"
+    UNSUPPORTED = "unsupported"
+
+
 class MemoryScope(BaseModel):
     """Immutable boundary passed to every memory provider operation."""
 
@@ -81,6 +89,8 @@ class ProviderCapabilities(BaseModel):
     supports_neo4j: bool = Field(default=False)
     supports_update: bool = Field(default=True)
     supports_delete: bool = Field(default=True)
+    update_mode: OperationSupportMode = Field(default=OperationSupportMode.NATIVE)
+    delete_mode: OperationSupportMode = Field(default=OperationSupportMode.NATIVE)
     supports_list: bool = Field(default=True)
     supports_scoped_clear: bool = Field(default=True)
     notes: str = Field(default="")

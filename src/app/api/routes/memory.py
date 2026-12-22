@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, Query, status
 
 from app.api.deps import AppContainer, get_container, require_account_scope
 from app.api.schemas import SearchMemoryRequest, SwitchProviderRequest
-from app.models.memory import MemoryCreateRequest
+from app.models.memory import MemoryCreateRequest, MemoryUpdateRequest
 
 router = APIRouter(prefix="/api/v1/memory", tags=["memory"])
 
@@ -110,6 +110,42 @@ async def add_memory_item(
         request=payload,
     )
     return record.model_dump(mode="json")
+
+
+@router.put("/items/{memory_id}")
+async def update_memory_item(
+    memory_id: str,
+    payload: MemoryUpdateRequest,
+    provider_name: str | None = Query(default=None),
+    scope: tuple[str, str] = Depends(require_account_scope),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    user_id, account_id = scope
+    record = await container.memory_lifecycle.update_memory(
+        user_id=user_id,
+        account_id=account_id,
+        memory_id=memory_id,
+        request=payload,
+        provider_name=provider_name,
+    )
+    return record.model_dump(mode="json")
+
+
+@router.delete("/items/{memory_id}")
+async def delete_memory_item(
+    memory_id: str,
+    provider_name: str | None = Query(default=None),
+    scope: tuple[str, str] = Depends(require_account_scope),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, bool]:
+    user_id, account_id = scope
+    deleted = await container.memory_lifecycle.delete_memory(
+        user_id=user_id,
+        account_id=account_id,
+        memory_id=memory_id,
+        provider_name=provider_name,
+    )
+    return {"deleted": deleted}
 
 
 @router.get("/items")

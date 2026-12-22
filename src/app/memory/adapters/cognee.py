@@ -16,6 +16,7 @@ from app.models.memory import (
     MemoryScope,
     MemorySearchResult,
     MemoryUpdateRequest,
+    OperationSupportMode,
     ProviderCapabilities,
 )
 
@@ -33,7 +34,9 @@ class CogneeMemoryAdapter(MemoryProvider):
             supports_qdrant=True,
             supports_neo4j=True,
             supports_update=False,
-            supports_delete=True,
+            supports_delete=False,
+            update_mode=OperationSupportMode.UNSUPPORTED,
+            delete_mode=OperationSupportMode.UNSUPPORTED,
             supports_list=True,
             supports_scoped_clear=True,
             notes=(

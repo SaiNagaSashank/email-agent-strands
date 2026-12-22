@@ -1,0 +1,58 @@
+"""Durable source tombstones that stop sync replay from restoring deleted memory."""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+
+class MemoryTombstones:
+    """Persist intentional source deletion by account namespace and source id.
+
+    Rows contain identifiers only, never email content. A pending row is treated
+    as deleted too, so a crash during provider cleanup cannot allow replay to
+    restore the source while cleanup is retried.
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        self._path = str(path)
+        if self._path != ":memory:":
+            Path(self._path).parent.mkdir(parents=True, exist_ok=True)
+        with self._connect() as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS memory_tombstones ("
+                "namespace_key TEXT NOT NULL, source_id TEXT NOT NULL, "
+                "state TEXT NOT NULL CHECK(state IN ('pending','deleted')), "
+                "PRIMARY KEY(namespace_key, source_id))"
+            )
+
+    def _connect(self) -> sqlite3.Connection:
+        db = sqlite3.connect(self._path, timeout=10)
+        db.execute("PRAGMA busy_timeout=10000")
+        return db
+
+    def contains(self, namespace_key: str, source_id: str) -> bool:
+        with self._connect() as db:
+            return db.execute(
+                "SELECT 1 FROM memory_tombstones WHERE namespace_key=? AND source_id=?",
+                (namespace_key, source_id),
+            ).fetchone() is not None
+
+    def begin(self, namespace_key: str, source_id: str) -> None:
+        with self._connect() as db:
+            db.execute(
+                "INSERT INTO memory_tombstones(namespace_key, source_id, state) VALUES(?,?, 'pending') "
+                "ON CONFLICT(namespace_key, source_id) DO NOTHING",
+                (namespace_key, source_id),
+            )
+
+    def finish(self, namespace_key: str, source_id: str) -> None:
+        with self._connect() as db:
+            db.execute(
+                "UPDATE memory_tombstones SET state='deleted' WHERE namespace_key=? AND source_id=?",
+                (namespace_key, source_id),
+            )
+
+    def clear_namespace(self, namespace_key: str) -> None:
+        with self._connect() as db:
+            db.execute("DELETE FROM memory_tombstones WHERE namespace_key=?", (namespace_key,))
