@@ -11,6 +11,7 @@ from app.api.schemas import (
     BedrockConsentRequest,
     ConnectAccountRequest,
     CreateUserRequest,
+    DeleteSnapshotRequest,
     ReconnectAccountRequest,
     RemoveAccountRequest,
 )
@@ -179,3 +180,65 @@ async def clear_account_data(
         account_id=account_id,
     )
     return asdict(summary)
+
+
+@router.get("/accounts/workspace-status")
+async def get_workspace_status(
+    user_id: str = Depends(require_user_id),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    return container.workspace.get_workspace_status(user_id=user_id)
+
+
+@router.get("/accounts/snapshots")
+async def list_workspace_snapshots(
+    user_id: str = Depends(require_user_id),
+    container: AppContainer = Depends(get_container),
+) -> list[dict[str, object]]:
+    return [asdict(item) for item in container.snapshots.list_snapshots(user_id=user_id)]
+
+
+@router.post("/accounts/{account_id}/archive")
+async def archive_workspace(
+    account_id: str,
+    user_id: str = Depends(require_user_id),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    snap = await container.snapshots.archive_workspace(
+        user_id=user_id,
+        account_id=account_id,
+    )
+    return asdict(snap)
+
+
+@router.post("/accounts/snapshots/{snapshot_id}/restore")
+async def restore_workspace_snapshot(
+    snapshot_id: str,
+    user_id: str = Depends(require_user_id),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    snap = await container.snapshots.restore_workspace(
+        user_id=user_id,
+        snapshot_id=snapshot_id,
+    )
+    account = container.accounts.get_account(user_id=user_id, account_id=snap.account_id)
+    return {
+        "snapshot": asdict(snap),
+        "account": account.model_dump(mode="json"),
+        "bedrock_gmail_authorized": container.workspace.is_bedrock_gmail_authorized(user_id=user_id),
+    }
+
+
+@router.delete("/accounts/snapshots/{snapshot_id}")
+async def delete_workspace_snapshot(
+    snapshot_id: str,
+    payload: DeleteSnapshotRequest | None = None,
+    user_id: str = Depends(require_user_id),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    req = payload or DeleteSnapshotRequest()
+    return await container.snapshots.delete_snapshot(
+        user_id=user_id,
+        snapshot_id=snapshot_id,
+        confirm_delete=req.confirm_delete,
+    )

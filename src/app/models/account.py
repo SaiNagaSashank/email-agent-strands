@@ -23,9 +23,31 @@ def new_id(prefix: str) -> str:
 
 class AccountStatus(StrEnum):
     ACTIVE = "active"
-    DISCONNECTED = "disconnected"
+    ARCHIVING = "archiving"
     ARCHIVED = "archived"
+    RESTORING = "restoring"
+    DISCONNECTED = "disconnected"
     CLEARING = "clearing"
+    FAILED = "failed"
+
+
+class WorkspaceState(StrEnum):
+    ACTIVE = "active"
+    ARCHIVING = "archiving"
+    ARCHIVED = "archived"
+    RESTORING = "restoring"
+    CLEARING = "clearing"
+    FAILED = "failed"
+
+
+class CurrentAccountSwitchAction(StrEnum):
+    ARCHIVE = "archive"
+    CLEAR = "clear"
+
+
+class TargetAccountSwitchAction(StrEnum):
+    RESTORE = "restore"
+    FRESH = "fresh"
 
 
 class RetentionPolicy(StrEnum):

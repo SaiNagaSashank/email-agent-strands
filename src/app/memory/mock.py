@@ -55,6 +55,7 @@ class MockMemoryProvider(MemoryProvider):
         )
         # namespace_key -> {memory_id -> MemoryRecord}
         self._store: dict[str, dict[str, MemoryRecord]] = {}
+        self._tombstones: dict[str, set[str]] = {}
 
     @property
     def provider_name(self) -> str:
@@ -156,7 +157,21 @@ class MockMemoryProvider(MemoryProvider):
     async def delete_memory(self, scope: MemoryScope, memory_id: str) -> bool:
         ns_key = self._validate_scope(scope)
         bucket = self._store.get(ns_key, {})
-        return bucket.pop(memory_id, None) is not None
+        removed = bucket.pop(memory_id, None)
+        if removed is not None:
+            source_id = str(removed.metadata.get("source_id") or memory_id)
+            self._tombstones.setdefault(ns_key, set()).add(source_id)
+            return True
+        return False
+
+    def list_tombstones(self, scope: MemoryScope) -> set[str]:
+        ns_key = self._validate_scope(scope)
+        return set(self._tombstones.get(ns_key, set()))
+
+    def add_tombstones(self, scope: MemoryScope, source_ids: set[str]) -> None:
+        ns_key = self._validate_scope(scope)
+        if source_ids:
+            self._tombstones.setdefault(ns_key, set()).update(source_ids)
 
     async def list_memories(
         self,

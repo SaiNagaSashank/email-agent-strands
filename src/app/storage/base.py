@@ -90,3 +90,36 @@ class ObjectStorageProvider(ABC):
     @abstractmethod
     async def health_check(self) -> dict[str, object]:
         """Return sanitized backend availability status."""
+
+    async def list_account_objects(
+        self,
+        *,
+        user_id: str,
+        account_id: str,
+    ) -> list[dict[str, object]]:
+        """List objects strictly inside the account's prefix."""
+        raise NotImplementedError
+
+    async def put_snapshot_object(
+        self,
+        *,
+        snapshot_key: str,
+        data: bytes,
+        content_type: str = "application/octet-stream",
+        metadata: dict[str, str] | None = None,
+    ) -> None:
+        """Store an archive object beneath the ``snapshots/`` prefix."""
+        raise NotImplementedError
+
+    async def get_snapshot_object(self, *, snapshot_key: str) -> bytes:
+        """Fetch an archive object beneath the ``snapshots/`` prefix."""
+        raise NotImplementedError
+
+    async def delete_snapshot_object(self, *, snapshot_key: str) -> bool:
+        """Delete an archive object beneath the ``snapshots/`` prefix."""
+        raise NotImplementedError
+
+
+def assert_snapshot_key(snapshot_key: str) -> None:
+    if not snapshot_key.startswith("snapshots/") or ".." in snapshot_key.split("/"):
+        raise ScopeIsolationError("Snapshot key must reside under snapshots/ without traversal")

@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.models.account import RetentionAction, RetentionPolicy
+from app.models.account import (
+    CurrentAccountSwitchAction,
+    RetentionAction,
+    RetentionPolicy,
+    TargetAccountSwitchAction,
+)
 from app.models.session import MessageRole
 
 
@@ -70,7 +75,16 @@ class ConfirmGmailSwitchRequest(BaseModel):
 
     pending_switch_id: str = Field(min_length=1)
     confirm_clear: bool = Field(default=False)
+    current_account_action: CurrentAccountSwitchAction | None = Field(default=None)
+    target_account_action: TargetAccountSwitchAction | None = Field(default=None)
+    confirm_fresh: bool = Field(default=False)
     display_label: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+class DeleteSnapshotRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    confirm_delete: bool = Field(default=False)
 
 
 class BedrockConsentRequest(BaseModel):

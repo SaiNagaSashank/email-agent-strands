@@ -13,6 +13,8 @@ import type {
   SourceReference,
   SyncStatusItem,
   User,
+  WorkspaceSnapshot,
+  WorkspaceStatus,
 } from "./types";
 
 const API_BASE = "";
@@ -123,6 +125,28 @@ export const api = {
       },
       { accessToken },
     ),
+  getWorkspaceStatus: (accessToken: string) =>
+    request<WorkspaceStatus>("/api/v1/accounts/workspace-status", {}, { accessToken }),
+  listSnapshots: (accessToken: string) =>
+    request<WorkspaceSnapshot[]>("/api/v1/accounts/snapshots", {}, { accessToken }),
+  archiveWorkspace: (accessToken: string, accountId: string) =>
+    request<WorkspaceSnapshot>(
+      `/api/v1/accounts/${accountId}/archive`,
+      { method: "POST" },
+      { accessToken },
+    ),
+  restoreSnapshot: (accessToken: string, snapshotId: string) =>
+    request<{ snapshot: WorkspaceSnapshot; account: ConnectedAccount; bedrock_gmail_authorized: boolean }>(
+      `/api/v1/accounts/snapshots/${snapshotId}/restore`,
+      { method: "POST" },
+      { accessToken },
+    ),
+  deleteSnapshot: (accessToken: string, snapshotId: string, confirmDelete: boolean) =>
+    request<{ snapshot_id: string; deleted: boolean }>(
+      `/api/v1/accounts/snapshots/${snapshotId}`,
+      { method: "DELETE", body: JSON.stringify({ confirm_delete: confirmDelete }) },
+      { accessToken },
+    ),
   listConnectors: () =>
     request<{ connectors: Record<string, unknown>[]; gmail_oauth_configured: boolean }>(
       "/api/v1/email/connectors",
@@ -140,18 +164,34 @@ export const api = {
       pending_switch_id?: string;
       previous_account?: ConnectedAccount;
       verified_email: string;
+      target_snapshot?: WorkspaceSnapshot | null;
       authorization_status?: string;
     }>(
       "/api/v1/email/gmail/callback",
       { method: "POST", body: JSON.stringify({ code, state }) },
       { accessToken },
     ),
-  confirmGmailSwitch: (accessToken: string, pendingSwitchId: string, confirmClear: boolean) =>
+  confirmGmailSwitch: (
+    accessToken: string,
+    pendingSwitchId: string,
+    options: {
+      confirmClear?: boolean;
+      currentAccountAction?: "archive" | "clear";
+      targetAccountAction?: "restore" | "fresh";
+      confirmFresh?: boolean;
+    },
+  ) =>
     request<{ status: string; account: ConnectedAccount; verified_email: string }>(
       "/api/v1/email/gmail/confirm-switch",
       {
         method: "POST",
-        body: JSON.stringify({ pending_switch_id: pendingSwitchId, confirm_clear: confirmClear }),
+        body: JSON.stringify({
+          pending_switch_id: pendingSwitchId,
+          confirm_clear: Boolean(options.confirmClear),
+          current_account_action: options.currentAccountAction ?? null,
+          target_account_action: options.targetAccountAction ?? null,
+          confirm_fresh: Boolean(options.confirmFresh),
+        }),
       },
       { accessToken },
     ),

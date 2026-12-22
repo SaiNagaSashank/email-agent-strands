@@ -19,11 +19,45 @@ export interface ConnectedAccount {
   provider: string;
   display_label: string;
   email: string | null;
-  status: "active" | "disconnected" | "archived" | "clearing";
+  status: "active" | "archiving" | "archived" | "restoring" | "disconnected" | "clearing" | "failed";
   retention_policy: string;
   active_memory_provider: string;
   last_connected_at: string;
   disconnected_at: string | null;
+}
+
+export interface WorkspaceSnapshot {
+  snapshot_id: string;
+  user_id: string;
+  account_id: string;
+  email: string | null;
+  provider: string;
+  display_label: string;
+  generation: number;
+  bucket: string;
+  object_key: string;
+  manifest_key: string;
+  manifest_sha256: string;
+  size_bytes: number;
+  file_count: number;
+  last_sync_at: string | null;
+  memory_coverage: Record<string, number>;
+  status: string;
+  progress_stage: string | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkspaceStatus {
+  user_id: string;
+  active_account_id: string | null;
+  pending_reset_account_id: string | null;
+  generation: number;
+  bedrock_gmail_authorized: boolean;
+  workspace_state: string;
+  operation_stage: string | null;
+  operation_error: string | null;
 }
 
 export interface EmailThread {

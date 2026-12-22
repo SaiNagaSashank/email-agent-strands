@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
+
 from fastapi import APIRouter, Depends, Query
 
 from app.api.deps import AppContainer, get_container, require_account_scope, require_user_id
@@ -12,7 +14,14 @@ from app.api.schemas import (
 )
 from app.db.orm import PendingAccountSwitchORM
 from app.errors import ConflictError, NotFoundError, ScopeIsolationError
-from app.models.account import AccountStatus, RetentionAction, new_id, utc_now
+from app.models.account import (
+    AccountStatus,
+    CurrentAccountSwitchAction,
+    RetentionAction,
+    TargetAccountSwitchAction,
+    new_id,
+    utc_now,
+)
 
 router = APIRouter(prefix="/api/v1/email", tags=["email"])
 
@@ -102,11 +111,15 @@ async def gmail_callback(
                     created_at=utc_now(),
                 )
             )
+        target_snapshot = container.snapshots.get_latest_snapshot_for_email(
+            user_id=user_id, email=email_address
+        )
         return {
             "status": "confirmation_required",
             "pending_switch_id": switch_id,
             "previous_account": other_existing.model_dump(mode="json"),
             "verified_email": email_address,
+            "target_snapshot": asdict(target_snapshot) if target_snapshot is not None else None,
         }
 
     if same_account is not None:
@@ -167,10 +180,14 @@ async def confirm_gmail_switch(
     user_id: str = Depends(require_user_id),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
-    if not payload.confirm_clear:
+    current_action = payload.current_account_action
+    if current_action is None and payload.confirm_clear:
+        current_action = CurrentAccountSwitchAction.CLEAR
+    if current_action is None:
         raise ConflictError(
-            "Explicit confirmation (confirm_clear=true) is required to clear the previous Gmail account."
+            "Explicit decision for the current account ('archive' or 'clear') is required."
         )
+
     with container.db.session() as db:
         row = db.get(PendingAccountSwitchORM, payload.pending_switch_id)
         if row is None:
@@ -188,12 +205,70 @@ async def confirm_gmail_switch(
         scope = row.scope
         expires_at = row.expires_at
 
-    new_account, clear_summary = await container.accounts.replace_active_gmail_account(
-        user_id=user_id,
-        previous_account_id=prev_account_id,
-        new_email_address=new_email,
-        display_label=payload.display_label,
+    target_snapshot = container.snapshots.get_latest_snapshot_for_email(
+        user_id=user_id, email=new_email
     )
+    if target_snapshot is not None and payload.target_account_action is None:
+        raise ConflictError(
+            "Target account has an archived workspace snapshot; choose 'restore' or 'fresh'."
+        )
+    if (
+        target_snapshot is not None
+        and payload.target_account_action == TargetAccountSwitchAction.FRESH
+        and not payload.confirm_fresh
+    ):
+        raise ConflictError(
+            "Explicit confirmation (confirm_fresh=true) is required to start fresh when a snapshot exists."
+        )
+
+    archived_snapshot = None
+    clear_summary = None
+
+    if target_snapshot is not None and payload.target_account_action == TargetAccountSwitchAction.RESTORE:
+        if current_action == CurrentAccountSwitchAction.ARCHIVE:
+            archived_snapshot = await container.snapshots.archive_workspace(
+                user_id=user_id, account_id=prev_account_id
+            )
+        else:
+            _, clear_summary = await container.accounts.remove_account(
+                user_id=user_id,
+                account_id=prev_account_id,
+                retention_action=RetentionAction.CLEAR,
+                confirm_clear=True,
+            )
+        await container.snapshots.restore_workspace(
+            user_id=user_id, snapshot_id=target_snapshot.snapshot_id
+        )
+        new_account = container.accounts.get_account(
+            user_id=user_id, account_id=target_snapshot.account_id
+        )
+    elif current_action == CurrentAccountSwitchAction.ARCHIVE:
+        archived_snapshot = await container.snapshots.archive_workspace(
+            user_id=user_id, account_id=prev_account_id
+        )
+        if target_snapshot is not None and payload.target_account_action == TargetAccountSwitchAction.FRESH:
+            await container.snapshots.delete_snapshot(
+                user_id=user_id, snapshot_id=target_snapshot.snapshot_id, confirm_delete=True
+            )
+        new_account = container.accounts.connect_account(
+            user_id=user_id,
+            display_label=payload.display_label or f"Gmail ({new_email})",
+            provider="gmail",
+            external_account_id=new_email,
+            email=new_email,
+        )
+    else:
+        if target_snapshot is not None and payload.target_account_action == TargetAccountSwitchAction.FRESH:
+            await container.snapshots.delete_snapshot(
+                user_id=user_id, snapshot_id=target_snapshot.snapshot_id, confirm_delete=True
+            )
+        new_account, clear_summary = await container.accounts.replace_active_gmail_account(
+            user_id=user_id,
+            previous_account_id=prev_account_id,
+            new_email_address=new_email,
+            display_label=payload.display_label,
+        )
+
     container.gmail_connector.save_account_tokens(
         user_id=user_id,
         account_id=new_account.account_id,
@@ -212,11 +287,22 @@ async def confirm_gmail_switch(
         "status": "connected",
         "account": new_account.model_dump(mode="json"),
         "verified_email": new_email,
-        "previous_cleared": {
-            "emails_deleted": clear_summary.emails_deleted,
-            "threads_deleted": clear_summary.threads_deleted,
-            "jobs_deleted": clear_summary.jobs_deleted,
-        },
+        "archived_snapshot": asdict(archived_snapshot) if archived_snapshot is not None else None,
+        "restored_from_snapshot": (
+            target_snapshot.snapshot_id
+            if target_snapshot is not None
+            and payload.target_account_action == TargetAccountSwitchAction.RESTORE
+            else None
+        ),
+        "previous_cleared": (
+            {
+                "emails_deleted": clear_summary.emails_deleted,
+                "threads_deleted": clear_summary.threads_deleted,
+                "jobs_deleted": clear_summary.jobs_deleted,
+            }
+            if clear_summary is not None
+            else None
+        ),
         "authorization_status": container.gmail_connector.get_token_status(
             user_id=user_id, account_id=new_account.account_id
         ),

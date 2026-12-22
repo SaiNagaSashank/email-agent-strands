@@ -456,4 +456,40 @@ class WorkspaceLeaseORM(Base):
     pending_reset_account_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     generation: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     bedrock_gmail_authorized: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    workspace_state: Mapped[str] = mapped_column(String(32), nullable=False, default="active")
+    operation_stage: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    operation_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+
+class WorkspaceSnapshotORM(Base):
+    __tablename__ = "workspace_snapshots"
+    __table_args__ = (
+        Index("ix_workspace_snapshots_user_account", "user_id", "account_id"),
+        Index("ix_workspace_snapshots_user_email", "user_id", "email"),
+    )
+
+    snapshot_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False
+    )
+    account_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    email: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    provider: Mapped[str] = mapped_column(String(64), nullable=False, default="gmail")
+    display_label: Mapped[str] = mapped_column(String(200), nullable=False)
+    generation: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    bucket: Mapped[str] = mapped_column(String(128), nullable=False)
+    object_key: Mapped[str] = mapped_column(String(500), nullable=False)
+    manifest_key: Mapped[str] = mapped_column(String(500), nullable=False)
+    manifest_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    file_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    memory_coverage_json: Mapped[dict[str, Any]] = mapped_column(
+        "memory_coverage", JSON, nullable=False, default=dict
+    )
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="archiving")
+    progress_stage: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)

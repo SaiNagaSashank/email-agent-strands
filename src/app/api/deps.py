@@ -14,6 +14,7 @@ from app.agents.strands_live import LiveStrandsAgentAdapter
 from app.agents.strands_stub import StrandsAgentBoundaryService
 from app.auth.security import AuthSessionService, TokenCipher
 from app.auth.service import AccountService
+from app.auth.snapshots import WorkspaceSnapshotService
 from app.auth.workspace import WorkspaceCoordinator
 from app.config import Settings
 from app.db.base import DatabaseManager
@@ -50,6 +51,7 @@ class AppContainer:
     token_cipher: TokenCipher
     workspace: WorkspaceCoordinator
     accounts: AccountService
+    snapshots: WorkspaceSnapshotService
     sessions: SessionService
     email_connector: EmailConnector
     gmail_connector: GmailOAuthConnector
@@ -92,6 +94,7 @@ class AppContainer:
         self.memory_registry.replace(mem0)
         self.ingestor._providers["cognee"] = cognee
         self.ingestor._providers["mem0"] = mem0
+        self.snapshots._reinit_providers_fn = self.initialize_live_providers
 
     async def aclose(self) -> None:
         """Cleanly close live provider, storage, HTTP, and DB handles."""
@@ -171,6 +174,16 @@ def build_container(settings: Settings) -> AppContainer:
         default_memory_provider=settings.default_memory_provider,
         workspace=workspace,
         ingestor=ingestor,
+    )
+    snapshots = WorkspaceSnapshotService(
+        db=db,
+        workspace=workspace,
+        storage=storage,
+        memory_registry=registry,
+        memory_lifecycle=memory_lifecycle,
+        ingestor=ingestor,
+        cognee_data_root=settings.cognee_data_root if settings.memory_provider_mode == "live" else None,
+        mem0_qdrant_path=settings.mem0_qdrant_path if settings.memory_provider_mode == "live" else None,
     )
     secret = settings.app_secret_key.get_secret_value() if settings.app_secret_key else None
     token_cipher = TokenCipher(secret)
@@ -253,6 +266,7 @@ def build_container(settings: Settings) -> AppContainer:
         token_cipher=token_cipher,
         workspace=workspace,
         accounts=accounts,
+        snapshots=snapshots,
         sessions=sessions,
         email_connector=email_connector,
         gmail_connector=gmail_connector,
@@ -283,7 +297,20 @@ def require_account_scope(
     x_account_id: str = Header(..., alias="X-Account-Id", min_length=1),
     container: AppContainer = Depends(get_container),
 ) -> tuple[str, str]:
+    from app.errors import ScopeIsolationError
+    from app.models.account import AccountStatus
+
     account_id = x_account_id.strip()
     # Never trust a frontend-supplied account_id without verifying ownership.
-    container.accounts.get_account(user_id=user_id, account_id=account_id)
+    acct = container.accounts.get_account(user_id=user_id, account_id=account_id)
+    if acct.status in (
+        AccountStatus.ARCHIVED,
+        AccountStatus.ARCHIVING,
+        AccountStatus.RESTORING,
+        AccountStatus.CLEARING,
+        AccountStatus.FAILED,
+    ):
+        raise ScopeIsolationError(
+            f"Account workspace is {acct.status.value} and cannot be accessed by the active agent."
+        )
     return (user_id, account_id)

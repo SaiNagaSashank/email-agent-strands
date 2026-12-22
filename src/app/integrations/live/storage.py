@@ -94,6 +94,59 @@ class SeaweedFSObjectStorage(ObjectStorageProvider):
         if any(page.get("Contents") for page in check): raise RuntimeError("SeaweedFS account reset verification failed")
         return deleted
 
+    async def list_account_objects(self, *, user_id: str, account_id: str) -> list[dict[str, object]]:
+        prefix = build_account_prefix(user_id, account_id)
+        paginator = self._client.get_paginator("list_objects_v2")
+        pages = await asyncio.wait_for(asyncio.to_thread(lambda: list(paginator.paginate(Bucket=self.bucket, Prefix=prefix))), self._timeout)
+        items: list[dict[str, object]] = []
+        for page in pages:
+            for obj in page.get("Contents", []):
+                key = str(obj["Key"])
+                assert_key_in_account_scope(user_id, account_id, key)
+                head = await self._call("head_object", Bucket=self.bucket, Key=key)
+                items.append({
+                    "object_key": key,
+                    "relative_path": key[len(prefix):],
+                    "size_bytes": int(obj.get("Size", 0)),
+                    "content_type": str(head.get("ContentType", "application/octet-stream")),
+                    "metadata": dict(head.get("Metadata", {})),
+                })
+        return items
+
+    async def put_snapshot_object(
+        self,
+        *,
+        snapshot_key: str,
+        data: bytes,
+        content_type: str = "application/octet-stream",
+        metadata: dict[str, str] | None = None,
+    ) -> None:
+        from app.storage.base import assert_snapshot_key
+        assert_snapshot_key(snapshot_key)
+        await self._call(
+            "put_object",
+            Bucket=self.bucket,
+            Key=snapshot_key,
+            Body=data,
+            ContentType=content_type,
+            Metadata={str(k).replace("_", "-"): str(v) for k, v in (metadata or {}).items()},
+        )
+
+    async def get_snapshot_object(self, *, snapshot_key: str) -> bytes:
+        from app.storage.base import assert_snapshot_key
+        assert_snapshot_key(snapshot_key)
+        response = await self._call("get_object", Bucket=self.bucket, Key=snapshot_key)
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(response["Body"].read), self._timeout)
+        finally:
+            response["Body"].close()
+
+    async def delete_snapshot_object(self, *, snapshot_key: str) -> bool:
+        from app.storage.base import assert_snapshot_key
+        assert_snapshot_key(snapshot_key)
+        await self._call("delete_object", Bucket=self.bucket, Key=snapshot_key)
+        return True
+
     async def health_check(self) -> dict[str, object]:
         try:
             await self._call("head_bucket", Bucket=self.bucket)

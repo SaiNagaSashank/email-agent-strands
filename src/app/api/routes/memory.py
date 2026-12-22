@@ -178,12 +178,32 @@ async def delete_memory_item(
 ) -> dict[str, object]:
     user_id, account_id = scope
     try:
+        effective_provider = provider_name or container.accounts.get_account(
+            user_id=user_id, account_id=account_id
+        ).active_memory_provider
+        source_id_to_tombstone = memory_id
+        try:
+            existing = await container.memory_lifecycle.list_memories(
+                user_id=user_id, account_id=account_id, provider_name=effective_provider, limit=500
+            )
+            matched = next((item for item in existing if item.memory_id == memory_id), None)
+            if matched is not None and matched.metadata.get("source_id"):
+                source_id_to_tombstone = str(matched.metadata["source_id"])
+        except Exception:
+            pass
         deleted = await container.memory_lifecycle.delete_memory(
             user_id=user_id,
             account_id=account_id,
             memory_id=memory_id,
             provider_name=provider_name,
         )
+        if deleted:
+            container.snapshots.record_authoritative_tombstone(
+                user_id=user_id,
+                account_id=account_id,
+                provider_name=effective_provider,
+                source_id=source_id_to_tombstone,
+            )
         return {"deleted": deleted, "memory_id": memory_id}
     except NotImplementedError as exc:
         raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)) from exc

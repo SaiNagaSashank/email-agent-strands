@@ -60,6 +60,46 @@ class WorkspaceCoordinator:
             db.flush()  # type: ignore[attr-defined]
         return row
 
+    def get_workspace_status(self, *, user_id: str) -> dict[str, object]:
+        with self._db.session() as db:
+            row = db.get(WorkspaceLeaseORM, user_id)
+            if row is None:
+                return {
+                    "user_id": user_id,
+                    "active_account_id": None,
+                    "pending_reset_account_id": None,
+                    "generation": 0,
+                    "bedrock_gmail_authorized": False,
+                    "workspace_state": "active",
+                    "operation_stage": None,
+                    "operation_error": None,
+                }
+            return {
+                "user_id": user_id,
+                "active_account_id": row.active_account_id,
+                "pending_reset_account_id": row.pending_reset_account_id,
+                "generation": row.generation,
+                "bedrock_gmail_authorized": row.bedrock_gmail_authorized,
+                "workspace_state": row.workspace_state,
+                "operation_stage": row.operation_stage,
+                "operation_error": row.operation_error,
+            }
+
+    def set_workspace_operation(
+        self,
+        *,
+        user_id: str,
+        workspace_state: str,
+        operation_stage: str | None = None,
+        operation_error: str | None = None,
+    ) -> None:
+        with self._db.session() as db:
+            row = self._get_or_create_row(db, user_id)
+            row.workspace_state = workspace_state
+            row.operation_stage = operation_stage
+            row.operation_error = operation_error
+            row.updated_at = utc_now()
+
     def get_lease(self, *, user_id: str) -> WorkspaceLease | None:
         with self._db.session() as db:
             row = db.get(WorkspaceLeaseORM, user_id)

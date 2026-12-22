@@ -15,6 +15,8 @@ import type {
   SourceReference,
   SyncStatusItem,
   User,
+  WorkspaceSnapshot,
+  WorkspaceStatus,
 } from "./types";
 
 export function App() {
@@ -74,9 +76,18 @@ export function App() {
     pendingSwitchId: string;
     previousAccount: ConnectedAccount;
     newEmail: string;
+    targetSnapshot: WorkspaceSnapshot | null;
   } | null>(null);
+  const [currentSwitchAction, setCurrentSwitchAction] = useState<"archive" | "clear">("archive");
+  const [targetSwitchAction, setTargetSwitchAction] = useState<"restore" | "fresh">("restore");
+  const [confirmFresh, setConfirmFresh] = useState(false);
   const [retentionAction, setRetentionAction] = useState<"retain" | "clear">("retain");
   const [confirmClear, setConfirmClear] = useState(false);
+  const [snapshots, setSnapshots] = useState<WorkspaceSnapshot[]>([]);
+  const [workspaceStatus, setWorkspaceStatus] = useState<WorkspaceStatus | null>(null);
+  const [archiveBusy, setArchiveBusy] = useState<string | null>(null);
+  const [deleteSnapshotModal, setDeleteSnapshotModal] = useState<WorkspaceSnapshot | null>(null);
+  const [confirmDeleteSnapshot, setConfirmDeleteSnapshot] = useState(false);
 
   const [healthInfo, setHealthInfo] = useState<Record<string, unknown> | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -193,6 +204,14 @@ export function App() {
             if (!cancelled) setBedrockConsent({ authorized: c.bedrock_gmail_authorized, notice: c.notice });
           })
           .catch(() => {});
+        Promise.all([api.listSnapshots(token), api.getWorkspaceStatus(token)])
+          .then(([snaps, ws]) => {
+            if (!cancelled) {
+              setSnapshots(snaps);
+              setWorkspaceStatus(ws);
+            }
+          })
+          .catch(() => {});
 
         // Handle OAuth callback params if returning from Google OAuth consent
         const params = new URLSearchParams(window.location.search);
@@ -206,8 +225,12 @@ export function App() {
               pendingSwitchId: cb.pending_switch_id,
               previousAccount: cb.previous_account,
               newEmail: cb.verified_email,
+              targetSnapshot: cb.target_snapshot ?? null,
             });
+            setCurrentSwitchAction("archive");
+            setTargetSwitchAction(cb.target_snapshot ? "restore" : "fresh");
             setConfirmClear(false);
+            setConfirmFresh(false);
           } else if (cb.account) {
             const existingSessions = await api.listSessions(token, cb.account.account_id);
             if (existingSessions.length === 0) {
@@ -399,6 +422,64 @@ export function App() {
     }
   };
 
+  const refreshWorkspaceLists = useCallback(async (token: string) => {
+    const [updatedAccounts, updatedSnaps, updatedWs, consent] = await Promise.all([
+      api.listAccounts(token),
+      api.listSnapshots(token),
+      api.getWorkspaceStatus(token),
+      api.getBedrockConsent(token),
+    ]);
+    setAccounts(updatedAccounts);
+    setSnapshots(updatedSnaps);
+    setWorkspaceStatus(updatedWs);
+    setBedrockConsent({ authorized: consent.bedrock_gmail_authorized, notice: consent.notice });
+    return updatedAccounts;
+  }, []);
+
+  const handleArchiveAccount = async (acct: ConnectedAccount) => {
+    if (!accessToken) return;
+    setErrorMsg(null);
+    setArchiveBusy(`Archiving ${acct.display_label}...`);
+    try {
+      await api.archiveWorkspace(accessToken, acct.account_id);
+      const updated = await refreshWorkspaceLists(accessToken);
+      if (activeAccountId === acct.account_id) {
+        const next = updated.find((a) => a.status === "active") || null;
+        setActiveAccountId(next ? next.account_id : null);
+        if (next) {
+          await loadAccountScope(accessToken, next);
+        } else {
+          setThreads([]);
+          setThreadMessages([]);
+          setSessions([]);
+          setChatMessages([]);
+          setCheckpoint(null);
+        }
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Workspace archive failed");
+    } finally {
+      setArchiveBusy(null);
+    }
+  };
+
+  const handleRestoreSnapshot = async (snap: WorkspaceSnapshot) => {
+    if (!accessToken) return;
+    setErrorMsg(null);
+    setArchiveBusy(`Restoring ${snap.display_label}...`);
+    try {
+      const res = await api.restoreSnapshot(accessToken, snap.snapshot_id);
+      await refreshWorkspaceLists(accessToken);
+      setActiveAccountId(res.account.account_id);
+      await loadAccountScope(accessToken, res.account);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Workspace restore failed");
+      await refreshWorkspaceLists(accessToken).catch(() => {});
+    } finally {
+      setArchiveBusy(null);
+    }
+  };
+
   const handleDisconnect = async (acct: ConnectedAccount) => {
     if (!accessToken) return;
     await api.disconnectAccount(accessToken, acct.account_id);
@@ -530,7 +611,17 @@ export function App() {
                   <div style={{ fontSize: 11, color: "#64748b" }}>
                     {acct.email || acct.account_id} · ACTIVE
                   </div>
-                  <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                  <div style={{ display: "flex", gap: 6, marginTop: 6, flexWrap: "wrap" }}>
+                    <button
+                      className="btn"
+                      disabled={Boolean(archiveBusy)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleArchiveAccount(acct);
+                      }}
+                    >
+                      Archive
+                    </button>
                     <button
                       className="btn"
                       onClick={(e) => {
@@ -554,6 +645,78 @@ export function App() {
                   </div>
                 </div>
               ))}
+              {(workspaceStatus || archiveBusy || snapshots.filter((s) => s.status !== "deleted").length > 0) && (
+                <div style={{ marginTop: 12 }}>
+                  <h3 style={{ marginBottom: 6 }}>
+                    Archived Workspaces ({snapshots.filter((s) => s.status === "archived").length})
+                  </h3>
+                  {workspaceStatus && (
+                    <div style={{ fontSize: 11, color: "#475569", marginBottom: 6 }}>
+                      State: <strong>{workspaceStatus.workspace_state.toUpperCase()}</strong>
+                      {workspaceStatus.operation_stage ? ` · Stage: ${workspaceStatus.operation_stage}` : ""}
+                      {archiveBusy ? ` · ${archiveBusy}` : ""}
+                    </div>
+                  )}
+                  {snapshots
+                    .filter((s) => s.status !== "deleted")
+                    .map((snap) => (
+                      <div key={snap.snapshot_id} className="account-card" style={{ cursor: "default" }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                          <span style={{ fontWeight: 600, fontSize: 12 }}>{snap.display_label}</span>
+                          <span style={{ fontSize: 10, color: snap.status === "archived" ? "#2563eb" : "#b91c1c" }}>
+                            {snap.status.toUpperCase()}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 11, color: "#64748b", marginTop: 2 }}>
+                          {snap.email || snap.account_id}
+                        </div>
+                        <div style={{ fontSize: 11, color: "#64748b", marginTop: 2 }}>
+                          Snapshot: {new Date(snap.created_at).toLocaleString()} · {(snap.size_bytes / 1024).toFixed(1)} KB
+                        </div>
+                        <div style={{ fontSize: 11, color: "#64748b" }}>
+                          Last Sync: {snap.last_sync_at ? new Date(snap.last_sync_at).toLocaleString() : "Never"}
+                        </div>
+                        <div style={{ fontSize: 11, color: "#64748b" }}>
+                          Memory Coverage:{" "}
+                          {Object.keys(snap.memory_coverage).length > 0
+                            ? Object.entries(snap.memory_coverage)
+                                .map(([k, v]) => `${k}: ${v}`)
+                                .join(", ")
+                            : "None"}
+                        </div>
+                        {snap.progress_stage && (
+                          <div style={{ fontSize: 10, color: "#475569" }}>Stage: {snap.progress_stage}</div>
+                        )}
+                        <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                          {snap.status === "archived" && (
+                            <button
+                              className="btn btn-primary"
+                              disabled={Boolean(archiveBusy) || activeAccounts.length > 0}
+                              title={
+                                activeAccounts.length > 0
+                                  ? "Archive or remove the active account before restoring"
+                                  : "Restore workspace snapshot"
+                              }
+                              onClick={() => void handleRestoreSnapshot(snap)}
+                            >
+                              Restore
+                            </button>
+                          )}
+                          <button
+                            className="btn btn-danger"
+                            disabled={Boolean(archiveBusy)}
+                            onClick={() => {
+                              setDeleteSnapshotModal(snap);
+                              setConfirmDeleteSnapshot(false);
+                            }}
+                          >
+                            Delete Permanently
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                </div>
+              )}
               {disconnectedAccounts.length > 0 && (
                 <div style={{ marginTop: 12 }}>
                   <h3 style={{ marginBottom: 8 }}>Disconnected Accounts ({disconnectedAccounts.length})</h3>
@@ -1106,28 +1269,97 @@ export function App() {
       {pendingGmailSwitch && (
         <div className="modal-backdrop">
           <div className="modal-card">
-            <h3 style={{ marginTop: 0 }}>Replace Active Gmail Account</h3>
+            <h3 style={{ marginTop: 0 }}>Switch Active Gmail Account</h3>
             <p style={{ fontSize: 13, color: "#475569" }}>
-              Only one Gmail account may be active at a time. Connecting{" "}
-              <strong>{pendingGmailSwitch.newEmail}</strong> requires clearing local data
-              (emails, attachments, conversations, memories, checkpoints) for{" "}
-              <strong>{pendingGmailSwitch.previousAccount.display_label}</strong>. Original Gmail
+              Verified target account: <strong>{pendingGmailSwitch.newEmail}</strong>. Original Gmail
               emails are never modified or deleted.
             </p>
-            <label style={{ display: "block", marginBottom: 12, fontSize: 12, color: "#b91c1c" }}>
-              <input
-                type="checkbox"
-                checked={confirmClear}
-                onChange={(e) => setConfirmClear(e.target.checked)}
-              />{" "}
-              I confirm clearing the previous account&apos;s local data and activating{" "}
-              {pendingGmailSwitch.newEmail}.
-            </label>
+            <div style={{ marginBottom: 12, padding: 10, background: "#f8fafc", borderRadius: 6 }}>
+              <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 6 }}>
+                1. Current Account ({pendingGmailSwitch.previousAccount.display_label})
+              </div>
+              <label style={{ display: "block", marginBottom: 6, fontSize: 13 }}>
+                <input
+                  type="radio"
+                  checked={currentSwitchAction === "archive"}
+                  onChange={() => {
+                    setCurrentSwitchAction("archive");
+                    setConfirmClear(false);
+                  }}
+                />{" "}
+                Keep and archive application data (SeaweedFS snapshot)
+              </label>
+              <label style={{ display: "block", marginBottom: 6, fontSize: 13 }}>
+                <input
+                  type="radio"
+                  checked={currentSwitchAction === "clear"}
+                  onChange={() => setCurrentSwitchAction("clear")}
+                />{" "}
+                Permanently clear application data
+              </label>
+              {currentSwitchAction === "clear" && (
+                <label style={{ display: "block", marginTop: 4, fontSize: 12, color: "#b91c1c" }}>
+                  <input
+                    type="checkbox"
+                    checked={confirmClear}
+                    onChange={(e) => setConfirmClear(e.target.checked)}
+                  />{" "}
+                  I confirm permanently clearing {pendingGmailSwitch.previousAccount.display_label}.
+                </label>
+              )}
+            </div>
+
+            {pendingGmailSwitch.targetSnapshot && (
+              <div style={{ marginBottom: 12, padding: 10, background: "#f8fafc", borderRadius: 6 }}>
+                <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 6 }}>
+                  2. Target Account ({pendingGmailSwitch.newEmail}) — Archived Snapshot Found
+                </div>
+                <div style={{ fontSize: 11, color: "#64748b", marginBottom: 6 }}>
+                  Created {new Date(pendingGmailSwitch.targetSnapshot.created_at).toLocaleString()} ·{" "}
+                  {(pendingGmailSwitch.targetSnapshot.size_bytes / 1024).toFixed(1)} KB
+                </div>
+                <label style={{ display: "block", marginBottom: 6, fontSize: 13 }}>
+                  <input
+                    type="radio"
+                    checked={targetSwitchAction === "restore"}
+                    onChange={() => {
+                      setTargetSwitchAction("restore");
+                      setConfirmFresh(false);
+                    }}
+                  />{" "}
+                  Restore its existing workspace
+                </label>
+                <label style={{ display: "block", marginBottom: 6, fontSize: 13 }}>
+                  <input
+                    type="radio"
+                    checked={targetSwitchAction === "fresh"}
+                    onChange={() => setTargetSwitchAction("fresh")}
+                  />{" "}
+                  Start fresh and delete the archived snapshot
+                </label>
+                {targetSwitchAction === "fresh" && (
+                  <label style={{ display: "block", marginTop: 4, fontSize: 12, color: "#b91c1c" }}>
+                    <input
+                      type="checkbox"
+                      checked={confirmFresh}
+                      onChange={(e) => setConfirmFresh(e.target.checked)}
+                    />{" "}
+                    I confirm permanently deleting the archived snapshot and starting fresh.
+                  </label>
+                )}
+              </div>
+            )}
+
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
               <button className="btn" onClick={() => setPendingGmailSwitch(null)}>Cancel</button>
               <button
-                className="btn btn-danger"
-                disabled={!confirmClear}
+                className="btn btn-primary"
+                disabled={
+                  (currentSwitchAction === "clear" && !confirmClear) ||
+                  (Boolean(pendingGmailSwitch.targetSnapshot) &&
+                    targetSwitchAction === "fresh" &&
+                    !confirmFresh)
+                }
                 onClick={async () => {
                   if (!accessToken) return;
                   setErrorMsg(null);
@@ -1135,13 +1367,23 @@ export function App() {
                     const res = await api.confirmGmailSwitch(
                       accessToken,
                       pendingGmailSwitch.pendingSwitchId,
-                      confirmClear,
+                      {
+                        confirmClear,
+                        currentAccountAction: currentSwitchAction,
+                        targetAccountAction: pendingGmailSwitch.targetSnapshot
+                          ? targetSwitchAction
+                          : undefined,
+                        confirmFresh,
+                      },
                     );
-                    await api.createSession(accessToken, res.account.account_id, "Gmail Assistant");
+                    const existingSessions = await api.listSessions(accessToken, res.account.account_id);
+                    if (existingSessions.length === 0) {
+                      await api.createSession(accessToken, res.account.account_id, "Gmail Assistant");
+                    }
                     setPendingGmailSwitch(null);
                     setConfirmClear(false);
-                    const updated = await api.listAccounts(accessToken);
-                    setAccounts(updated);
+                    setConfirmFresh(false);
+                    await refreshWorkspaceLists(accessToken);
                     setActiveAccountId(res.account.account_id);
                     await loadAccountScope(accessToken, res.account);
                   } catch (err) {
@@ -1149,7 +1391,53 @@ export function App() {
                   }
                 }}
               >
-                Clear Previous &amp; Activate
+                Confirm Switch
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {deleteSnapshotModal && (
+        <div className="modal-backdrop">
+          <div className="modal-card">
+            <h3 style={{ marginTop: 0 }}>Permanently Delete Archived Snapshot</h3>
+            <p style={{ fontSize: 13, color: "#475569" }}>
+              This will permanently delete the archived workspace snapshot for{" "}
+              <strong>{deleteSnapshotModal.display_label}</strong> ({deleteSnapshotModal.email || deleteSnapshotModal.account_id})
+              from object storage. Original Gmail emails are never affected.
+            </p>
+            <label style={{ display: "block", marginBottom: 12, fontSize: 12, color: "#b91c1c" }}>
+              <input
+                type="checkbox"
+                checked={confirmDeleteSnapshot}
+                onChange={(e) => setConfirmDeleteSnapshot(e.target.checked)}
+              />{" "}
+              I confirm permanently deleting this workspace snapshot.
+            </label>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button className="btn" onClick={() => setDeleteSnapshotModal(null)}>Cancel</button>
+              <button
+                className="btn btn-danger"
+                disabled={!confirmDeleteSnapshot}
+                onClick={async () => {
+                  if (!accessToken) return;
+                  setErrorMsg(null);
+                  try {
+                    await api.deleteSnapshot(
+                      accessToken,
+                      deleteSnapshotModal.snapshot_id,
+                      confirmDeleteSnapshot,
+                    );
+                    setDeleteSnapshotModal(null);
+                    setConfirmDeleteSnapshot(false);
+                    await refreshWorkspaceLists(accessToken);
+                  } catch (err) {
+                    setErrorMsg(err instanceof Error ? err.message : "Snapshot deletion failed");
+                  }
+                }}
+              >
+                Delete Permanently
               </button>
             </div>
           </div>

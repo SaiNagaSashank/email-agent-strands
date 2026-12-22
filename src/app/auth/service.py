@@ -307,7 +307,7 @@ class AccountService:
                 )
             summary = await self.clear_account_data(user_id=user_id, account_id=account_id)
             with self._db.session() as db:
-                from app.db.orm import ConnectedAccountORM
+                from app.db.orm import ConnectedAccountORM, WorkspaceLeaseORM
 
                 db.execute(
                     delete(ConnectedAccountORM).where(
@@ -315,6 +315,12 @@ class AccountService:
                         ConnectedAccountORM.account_id == account_id,
                     )
                 )
+                lease_row = db.get(WorkspaceLeaseORM, user_id)
+                if lease_row is not None and lease_row.active_account_id == account_id:
+                    lease_row.active_account_id = None
+                    lease_row.bedrock_gmail_authorized = False
+                    lease_row.generation += 1
+                    lease_row.updated_at = utc_now()
             logger.info("account_removed_and_cleared", user_id=user_id, account_id=account_id)
             return ("cleared_and_deleted", summary)
 
