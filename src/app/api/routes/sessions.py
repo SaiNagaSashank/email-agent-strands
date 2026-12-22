@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Request, status
 from fastapi.responses import StreamingResponse
 
 from app.api.deps import AppContainer, get_container, require_account_scope
@@ -126,10 +128,12 @@ async def run_agent_turn(
 async def stream_agent_turn(
     session_id: str,
     payload: AgentTurnRequest,
+    request: Request,
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
 ) -> StreamingResponse:
     user_id, account_id = scope
+    cancel_signal = threading.Event()
 
     async def event_stream():
         try:
@@ -140,8 +144,15 @@ async def stream_agent_turn(
                 user_input=payload.user_input,
                 top_k=payload.top_k,
                 remember_input=payload.remember_input,
+                cancel_signal=cancel_signal,
             ):
+                if await request.is_disconnected():
+                    cancel_signal.set()
+                    break
                 yield f"event: {evt.event}\ndata: {json.dumps(evt.data)}\n\n"
+        except asyncio.CancelledError:
+            cancel_signal.set()
+            raise
         except AppError as exc:
             err_payload = {"error": type(exc).__name__, "detail": str(exc)}
             yield f"event: error\ndata: {json.dumps(err_payload)}\n\n"

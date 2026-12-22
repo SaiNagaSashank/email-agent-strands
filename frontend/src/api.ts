@@ -264,11 +264,21 @@ export const api = {
     sessionId: string,
     userInput: string,
     handlers: {
+      onAccepted?: () => void;
       onStatus?: (stage: string) => void;
+      onToolExecution?: (toolName: string) => void;
       onDelta: (chunk: string) => void;
       onSources: (sources: SourceReference[]) => void;
-      onDone: (payload: { user_message: SessionMessage; assistant_message: SessionMessage }) => void;
+      onDone: (payload: {
+        user_message: SessionMessage;
+        assistant_message: SessionMessage;
+        ttft_ms?: number;
+        total_ms?: number;
+        delta_count?: number;
+      }) => void;
+      onRecoverableError?: (detail: string) => void;
     },
+    signal?: AbortSignal,
   ) => {
     const res = await fetch(`/api/v1/sessions/${sessionId}/turns/stream`, {
       method: "POST",
@@ -278,6 +288,7 @@ export const api = {
         "X-Account-Id": accountId,
       },
       body: JSON.stringify({ user_input: userInput }),
+      signal,
     });
     if (!res.ok || !res.body) {
       const text = await res.text().catch(() => res.statusText);
@@ -301,10 +312,13 @@ export const api = {
         }
         if (!dataStr) continue;
         const parsed = JSON.parse(dataStr);
-        if (eventName === "status") handlers.onStatus?.(String(parsed.stage || ""));
+        if (eventName === "accepted") handlers.onAccepted?.();
+        else if (eventName === "status") handlers.onStatus?.(String(parsed.stage || ""));
+        else if (eventName === "tool_execution") handlers.onToolExecution?.(String(parsed.tool_name || "tool"));
         else if (eventName === "delta") handlers.onDelta(String(parsed.text || ""));
         else if (eventName === "sources") handlers.onSources(parsed.sources || []);
         else if (eventName === "done") handlers.onDone(parsed);
+        else if (eventName === "recoverable_error") handlers.onRecoverableError?.(String(parsed.detail || "Recoverable stream warning"));
         else if (eventName === "error") throw new Error(parsed.detail || "Streaming error");
       }
     }

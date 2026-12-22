@@ -46,6 +46,7 @@ export function App() {
   const [streamingText, setStreamingText] = useState<string | null>(null);
   const [streamingStage, setStreamingStage] = useState<string | null>(null);
   const [streamingSources, setStreamingSources] = useState<SourceReference[]>([]);
+  const [streamAbort, setStreamAbort] = useState<AbortController | null>(null);
   const [bedrockConsent, setBedrockConsent] = useState<{
     authorized: boolean;
     notice: string;
@@ -342,31 +343,51 @@ export function App() {
     };
     setChatMessages((prev) => [...prev, tempUserMsg]);
     setStreamingText("");
-    setStreamingStage("starting");
+    setStreamingStage("request_accepted");
     setStreamingSources([]);
+    const controller = new AbortController();
+    setStreamAbort(controller);
     try {
-      await api.streamTurn(accessToken, activeAccountId, activeSessionId, text, {
-        onStatus: (stage) => setStreamingStage(stage),
-        onDelta: (chunk) => {
-          setStreamingStage("streaming_response");
-          setStreamingText((prev) => (prev ?? "") + chunk);
+      await api.streamTurn(
+        accessToken,
+        activeAccountId,
+        activeSessionId,
+        text,
+        {
+          onAccepted: () => setStreamingStage("accepted"),
+          onStatus: (stage) => setStreamingStage(stage),
+          onToolExecution: (toolName) => setStreamingStage(`tool_execution:${toolName}`),
+          onDelta: (chunk) => {
+            setStreamingStage("streaming_response");
+            setStreamingText((prev) => (prev ?? "") + chunk);
+          },
+          onSources: (sources) => setStreamingSources(sources),
+          onRecoverableError: (detail) => setErrorMsg(detail),
+          onDone: (payload) => {
+            setStreamingText(null);
+            setStreamingStage(null);
+            setStreamingSources([]);
+            setStreamAbort(null);
+            setChatMessages((prev) => [
+              ...prev.filter((m) => m.message_id !== tempUserMsg.message_id),
+              payload.user_message,
+              payload.assistant_message,
+            ]);
+          },
         },
-        onSources: (sources) => setStreamingSources(sources),
-        onDone: (payload) => {
-          setStreamingText(null);
-          setStreamingStage(null);
-          setStreamingSources([]);
-          setChatMessages((prev) => [
-            ...prev.filter((m) => m.message_id !== tempUserMsg.message_id),
-            payload.user_message,
-            payload.assistant_message,
-          ]);
-        },
-      });
+        controller.signal,
+      );
     } catch (err) {
-      setStreamingText(null);
+      const wasAborted = err instanceof DOMException && err.name === "AbortError";
       setStreamingStage(null);
-      setErrorMsg(err instanceof Error ? err.message : "Assistant turn failed");
+      setStreamAbort(null);
+      if (wasAborted) {
+        setStreamingText((prev) => (prev ? `${prev}\n\n[Generation stopped before completion]` : null));
+        setErrorMsg("Generation stopped by user; incomplete response was not saved as completed.");
+      } else {
+        setStreamingText(null);
+        setErrorMsg(err instanceof Error ? err.message : "Assistant turn failed");
+      }
     }
   };
 
@@ -832,9 +853,18 @@ export function App() {
                 onChange={(e) => setChatInput(e.target.value)}
                 disabled={!activeSessionId}
               />
-              <button className="btn btn-primary" type="submit" disabled={!activeSessionId}>
+              <button className="btn btn-primary" type="submit" disabled={!activeSessionId || streamAbort !== null}>
                 Send
               </button>
+              {streamAbort && (
+                <button
+                  className="btn btn-danger"
+                  type="button"
+                  onClick={() => streamAbort.abort()}
+                >
+                  Stop
+                </button>
+              )}
             </form>
           </aside>
         </div>

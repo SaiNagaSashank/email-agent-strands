@@ -67,13 +67,19 @@ class AgentOrchestrator:
         user_input: str,
         top_k: int = 5,
         remember_input: bool = True,
+        cancel_signal: object | None = None,
     ) -> AsyncIterator[AgentStreamEvent]:
-        async for event in self._service.stream_turn(
-            user_id=user_id,
-            account_id=account_id,
-            session_id=session_id,
-            user_input=user_input,
-            top_k=top_k,
-            remember_input=remember_input,
-        ):
+        import inspect
+
+        kwargs: dict[str, object] = {
+            "user_id": user_id,
+            "account_id": account_id,
+            "session_id": session_id,
+            "user_input": user_input,
+            "top_k": top_k,
+            "remember_input": remember_input,
+        }
+        if "cancel_signal" in inspect.signature(self._service.stream_turn).parameters:
+            kwargs["cancel_signal"] = cancel_signal
+        async for event in self._service.stream_turn(**kwargs):  # type: ignore[arg-type]
             yield event

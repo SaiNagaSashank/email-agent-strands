@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
+import threading
+import time
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from typing import Any
@@ -71,7 +73,7 @@ class StrandsAgentService:
     def from_bedrock(cls, **kwargs: Any) -> "StrandsAgentService":
         from strands.models import BedrockModel
         model = BedrockModel(model_id=os.getenv("BEDROCK_MODEL_ID", "nvidia.nemotron-super-3-120b"),
-            region_name=os.getenv("BEDROCK_REGION", "ap-south-1"))
+            region_name=os.getenv("BEDROCK_REGION") or os.getenv("AWS_DEFAULT_REGION", "us-east-1"))
         return cls(model=model, **kwargs)
 
     async def close(self) -> None:
@@ -95,7 +97,14 @@ class StrandsAgentService:
         if self._email_sync is None: return []
         return self._email_sync.list_messages(user_id=user_id, account_id=account_id, query=query)[:5]
 
-    def _agent(self, user_id: str, account_id: str, collected_hits: list[Any] | None = None) -> Any:
+    def _agent(
+        self,
+        user_id: str,
+        account_id: str,
+        collected_hits: list[Any] | None = None,
+        *,
+        suppress_stdout: bool = False,
+    ) -> Any:
         factory = self._factory
         if factory is None:
             from strands import Agent
@@ -113,8 +122,14 @@ class StrandsAgentService:
                 return "\n".join(f"id={m.email_id} thread={m.thread_id} subject={m.subject} from={m.sender} date={m.sent_at}\n{m.body_text[:5000]}" for m in hits) or "No matching cached email."
             tools = [search_emails]
         else: tools = []
-        return factory(model=self._model, tools=tools,
-            system_prompt="Answer from the user's scoped email and memory. Cite email IDs in your answer. Never claim a source you did not retrieve.")
+        kwargs: dict[str, Any] = {
+            "model": self._model,
+            "tools": tools,
+            "system_prompt": "Answer from the user's scoped email and memory. Cite email IDs in your answer. Never claim a source you did not retrieve.",
+        }
+        if suppress_stdout:
+            kwargs["callback_handler"] = None
+        return factory(**kwargs)
 
     async def run_turn(self, *, user_id: str, account_id: str, session_id: str,
             user_input: str, top_k: int = 5, remember_input: bool = True) -> Any:
@@ -152,15 +167,169 @@ class StrandsAgentService:
             sources=sources, matched_email_subjects=[x.subject for x in hits], memory_provider=scope.provider_name,
             namespace_key=scope.namespace_key, agent_provider=self.provider_name, agent_mode="live")
 
-    async def stream_turn(self, *, user_id: str, account_id: str, session_id: str,
-            user_input: str, top_k: int = 5, remember_input: bool = True) -> AsyncIterator[AgentEvent]:
-        yield AgentEvent(event="status", data={"stage": "calling_bedrock", "agent_provider": self.provider_name})
-        result = await self.run_turn(user_id=user_id, account_id=account_id, session_id=session_id,
-            user_input=user_input, top_k=top_k, remember_input=remember_input)
-        yield AgentEvent(event="sources", data={"sources": [s.model_dump(mode="json") for s in result.sources]})
-        text = result.assistant_message.content
-        for start in range(0, len(text), 128): yield AgentEvent(event="delta", data={"text": text[start:start+128]})
-        yield AgentEvent(event="done", data={"user_message": result.user_message.model_dump(mode="json"),
-            "assistant_message": result.assistant_message.model_dump(mode="json"),
-            "sources": [s.model_dump(mode="json") for s in result.sources], "memory_provider": result.memory_provider,
-            "namespace_key": result.namespace_key, "agent_provider": self.provider_name, "agent_mode": "live"})
+    async def stream_turn(
+        self,
+        *,
+        user_id: str,
+        account_id: str,
+        session_id: str,
+        user_input: str,
+        top_k: int = 5,
+        remember_input: bool = True,
+        cancel_signal: threading.Event | None = None,
+        stream_timeout: float = 180.0,
+    ) -> AsyncIterator[AgentEvent]:
+        t_start = time.perf_counter()
+        account = self._sessions.get_session(user_id=user_id, account_id=account_id, session_id=session_id)
+        if getattr(account, "metadata", {}).get("provider") == "gmail" and not self._allow_gmail:
+            raise PermissionError("Live Bedrock use with Gmail content requires explicit consent")
+
+        yield AgentEvent(
+            event="accepted",
+            data={"session_id": session_id, "agent_provider": self.provider_name, "stream_mode": "upstream_bedrock"},
+        )
+
+        scope = self._memory.resolve_scope(user_id=user_id, account_id=account_id, session_id=session_id)
+        yield AgentEvent(
+            event="status",
+            data={"stage": "memory_retrieval_started", "agent_provider": self.provider_name, "stream_mode": "upstream_bedrock"},
+        )
+        recalled = await self._memory.search_memories(
+            user_id=user_id, account_id=account_id, session_id=session_id,
+            provider_name=scope.provider_name, query=user_input, top_k=top_k,
+        )
+
+        yield AgentEvent(
+            event="status",
+            data={"stage": "email_search_started", "agent_provider": self.provider_name, "stream_mode": "upstream_bedrock"},
+        )
+        hits = self._email_hits(user_id, account_id, user_input)
+        prompt = "Relevant account memories:\n" + "\n".join(x.record.content for x in recalled)
+        prompt += "\n\nUser request:\n" + user_input
+
+        user_msg = self._sessions.add_message(
+            user_id=user_id, account_id=account_id, session_id=session_id,
+            role=MessageRole.USER, content=user_input,
+        )
+        if remember_input:
+            await self._memory.add_memory(
+                user_id=user_id, account_id=account_id, session_id=session_id,
+                provider_name=scope.provider_name, request=MemoryCreateRequest(content=user_input),
+            )
+
+        tool_hits: list[Any] = []
+        agent = self._agent(user_id, account_id, collected_hits=tool_hits, suppress_stdout=True)
+        stream_fn = getattr(agent, "stream_async", None)
+        if stream_fn is None:
+            # Test-double fallback when a custom agent_factory does not implement stream_async.
+            result = await asyncio.wait_for(asyncio.to_thread(agent, prompt), timeout=stream_timeout)
+            text = str(getattr(result, "message", result))
+            if hasattr(result, "message") and isinstance(result.message, dict):
+                blocks = result.message.get("content", [])
+                text = "\n".join(str(b.get("text", "")) for b in blocks if isinstance(b, dict) and b.get("text")) or str(result.message)
+            dedup_hits = list({m.email_id: m for m in (*hits, *tool_hits)}.values())
+            sources = [AgentSource(email_id=m.email_id, thread_id=m.thread_id, subject=m.subject,
+                sender=m.sender, sent_at=m.sent_at if isinstance(m.sent_at, datetime) else datetime.now(timezone.utc)) for m in dedup_hits]
+            yield AgentEvent(event="sources", data={"sources": [s.model_dump(mode="json") for s in sources]})
+            yield AgentEvent(event="delta", data={"text": text})
+            assistant = self._sessions.add_message(
+                user_id=user_id, account_id=account_id, session_id=session_id,
+                role=MessageRole.ASSISTANT, content=text,
+                metadata={"sources": [s.model_dump(mode="json") for s in sources]},
+            )
+            yield AgentEvent(event="done", data={
+                "user_message": user_msg.model_dump(mode="json"),
+                "assistant_message": assistant.model_dump(mode="json"),
+                "sources": [s.model_dump(mode="json") for s in sources],
+                "memory_provider": scope.provider_name,
+                "namespace_key": scope.namespace_key,
+                "agent_provider": self.provider_name,
+                "agent_mode": "live",
+                "delta_count": 1,
+                "ttft_ms": round((time.perf_counter() - t_start) * 1000.0, 2),
+                "total_ms": round((time.perf_counter() - t_start) * 1000.0, 2),
+            })
+            return
+
+        sig = cancel_signal or threading.Event()
+        chunks: list[str] = []
+        seen_tools: set[str] = set()
+        delta_count = 0
+        ttft_ms: float | None = None
+        completed_result: Any = None
+
+        try:
+            async with asyncio.timeout(stream_timeout):
+                async for evt in stream_fn(prompt, cancel_signal=sig):
+                    if sig.is_set():
+                        yield AgentEvent(
+                            event="error",
+                            data={"error": "CancelledError", "detail": "Generation stopped by user.", "completed": False, "partial_chars": sum(len(c) for c in chunks)},
+                        )
+                        return
+                    if not isinstance(evt, dict):
+                        continue
+                    tool_use = evt.get("current_tool_use")
+                    if isinstance(tool_use, dict) and tool_use.get("name"):
+                        t_id = str(tool_use.get("toolUseId") or tool_use.get("name"))
+                        if t_id not in seen_tools:
+                            seen_tools.add(t_id)
+                            yield AgentEvent(
+                                event="tool_execution",
+                                data={"tool_name": str(tool_use["name"]), "tool_use_id": t_id},
+                            )
+                    delta = evt.get("data")
+                    if isinstance(delta, str) and delta:
+                        if ttft_ms is None:
+                            ttft_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+                        delta_count += 1
+                        chunks.append(delta)
+                        yield AgentEvent(event="delta", data={"text": delta})
+                    if "result" in evt:
+                        completed_result = evt["result"]
+        except TimeoutError:
+            yield AgentEvent(
+                event="error",
+                data={"error": "TimeoutError", "detail": f"Model stream exceeded {stream_timeout}s timeout.", "completed": False, "partial_chars": sum(len(c) for c in chunks)},
+            )
+            return
+        except asyncio.CancelledError:
+            sig.set()
+            raise
+
+        if sig.is_set():
+            yield AgentEvent(
+                event="error",
+                data={"error": "CancelledError", "detail": "Generation stopped before completion.", "completed": False, "partial_chars": sum(len(c) for c in chunks)},
+            )
+            return
+
+        text = "".join(chunks)
+        if not text and completed_result is not None and hasattr(completed_result, "message"):
+            message = completed_result.message
+            if isinstance(message, dict):
+                blocks = message.get("content", [])
+                text = "\n".join(str(b.get("text", "")) for b in blocks if isinstance(b, dict) and b.get("text"))
+
+        dedup_hits = list({m.email_id: m for m in (*hits, *tool_hits)}.values())
+        sources = [AgentSource(email_id=m.email_id, thread_id=m.thread_id, subject=m.subject,
+            sender=m.sender, sent_at=m.sent_at if isinstance(m.sent_at, datetime) else datetime.now(timezone.utc)) for m in dedup_hits]
+        yield AgentEvent(event="sources", data={"sources": [s.model_dump(mode="json") for s in sources]})
+        assistant = self._sessions.add_message(
+            user_id=user_id, account_id=account_id, session_id=session_id,
+            role=MessageRole.ASSISTANT, content=text,
+            metadata={"sources": [s.model_dump(mode="json") for s in sources]},
+        )
+        total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+        yield AgentEvent(event="done", data={
+            "user_message": user_msg.model_dump(mode="json"),
+            "assistant_message": assistant.model_dump(mode="json"),
+            "sources": [s.model_dump(mode="json") for s in sources],
+            "memory_provider": scope.provider_name,
+            "namespace_key": scope.namespace_key,
+            "agent_provider": self.provider_name,
+            "agent_mode": "live",
+            "delta_count": delta_count,
+            "ttft_ms": ttft_ms if ttft_ms is not None else total_ms,
+            "total_ms": total_ms,
+        })

@@ -137,6 +137,7 @@ class LiveStrandsAgentAdapter(AgentService):
         user_input: str,
         top_k: int = 5,
         remember_input: bool = True,
+        cancel_signal: Any = None,
     ) -> AsyncIterator[AgentStreamEvent]:
         self._workspace.assert_ai_processing_allowed(
             user_id=user_id,
@@ -152,12 +153,13 @@ class LiveStrandsAgentAdapter(AgentService):
                 user_input=user_input,
                 top_k=top_k,
                 remember_input=remember_input,
+                cancel_signal=cancel_signal,
             ):
                 data = dict(evt.data)
-                if evt.event == "status":
-                    data["stream_mode"] = "post_completion_chunked"
+                if evt.event == "status" and "stream_mode" not in data:
+                    data["stream_mode"] = "upstream_bedrock"
                 yield AgentStreamEvent(event=evt.event, data=data)
-        except PermissionError:
+        except (PermissionError, ScopeIsolationError):
             raise
         except Exception as exc:
             raise ProviderUnavailableError(
