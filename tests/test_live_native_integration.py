@@ -75,16 +75,14 @@ class _FakeS3Client:
         return _Paginator()
 
 
-async def test_cognee_unsupported_item_update_and_delete_return_501(
+async def test_cognee_native_item_update_and_delete_are_advertised(
     client: TestClient,
 ) -> None:
-    # CogneeMemoryProvider explicitly raises NotImplementedError on item update/delete
     provider = CogneeMemoryProvider(sdk=object())
-    scope = MemoryScope.create(user_id="usr_1", account_id="acct_1", provider_name="cognee")
-    with pytest.raises(NotImplementedError):
-        await provider.update_memory(scope, "mem_1", MemoryUpdateRequest(content="new"))
-    with pytest.raises(NotImplementedError):
-        await provider.delete_memory(scope, "mem_1")
+    assert provider.capabilities.supports_update is True
+    assert provider.capabilities.supports_delete is True
+    assert provider.capabilities.update_mode == "native"
+    assert provider.capabilities.delete_mode == "native"
 
 
 async def test_privacy_gate_blocks_all_external_ai_paths_for_real_gmail(
@@ -137,6 +135,21 @@ async def test_privacy_gate_blocks_all_external_ai_paths_for_real_gmail(
             account_id=gmail_acct.account_id,
             provider_name="cognee",
             request=MemoryCreateRequest(content="Private email body"),
+        )
+    with pytest.raises(ScopeIsolationError, match="External AI processing"):
+        await container.memory_lifecycle.update_memory(
+            user_id=user.user_id,
+            account_id=gmail_acct.account_id,
+            provider_name="cognee",
+            memory_id="synthetic-lifecycle-id",
+            request=MemoryUpdateRequest(content="Synthetic replacement"),
+        )
+    with pytest.raises(ScopeIsolationError, match="External AI processing"):
+        await container.memory_lifecycle.delete_memory(
+            user_id=user.user_id,
+            account_id=gmail_acct.account_id,
+            provider_name="cognee",
+            memory_id="synthetic-lifecycle-id",
         )
 
 

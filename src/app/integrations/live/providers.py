@@ -19,7 +19,8 @@ from uuid import NAMESPACE_URL, uuid5
 from app.memory.base import MemoryProvider
 from app.models.memory import (MemoryCreateRequest,
     MemoryHealthStatus, MemoryRecord, MemoryScope, MemorySearchResult,
-    MemoryUpdateRequest, ProviderCapabilities, build_namespace_key)
+    MemoryUpdateRequest, OperationSupportMode, ProviderCapabilities, build_namespace_key)
+from app.integrations.live.tombstones import MemoryTombstones
 from app.telemetry.ingestion import add_stage_ms, current_timings
 
 
@@ -106,11 +107,13 @@ class _ProviderBase(MemoryProvider):
 
 class Mem0MemoryProvider(_ProviderBase):
     """Mem0 OSS over embedded Qdrant; never opens a remote Qdrant endpoint."""
-    def __init__(self, memory: Any, *, timeout: float = 60) -> None:
+    def __init__(self, memory: Any, *, timeout: float = 60,
+                 tombstone_path: str | Path = ":memory:") -> None:
         super().__init__("mem0", timeout)
         self._memory = memory
         self._lock = asyncio.Lock()
         self._last_valid_empty_extraction = False
+        self._tombstones = MemoryTombstones(tombstone_path)
 
     async def close(self) -> None:
         """Release both Mem0's primary and telemetry Qdrant local handles."""
@@ -207,7 +210,8 @@ class Mem0MemoryProvider(_ProviderBase):
                 try: return orig_insert(*args, **kwargs)
                 finally: add_stage_ms("vector_db_write_ms", (time.perf_counter() - t0) * 1000.0)
             vstore.insert = timed_insert
-        provider = cls(memory, timeout=timeout)
+        provider = cls(memory, timeout=timeout,
+                       tombstone_path=Path(path) / "memory-tombstones.sqlite3")
         provider._empty_state = empty_state  # type: ignore[attr-defined]
         return provider
 
@@ -218,6 +222,10 @@ class Mem0MemoryProvider(_ProviderBase):
             "namespace_key": scope.namespace_key, "session_id": scope.session_id or ""}
         source_id = str(metadata.get("source_id") or hashlib.sha256(request.content.encode()).hexdigest())
         metadata["source_id"] = source_id
+        if self._tombstones.contains(scope.namespace_key, source_id):
+            raise PermanentMemoryProviderError(
+                "This memory source was intentionally deleted and cannot be restored by sync replay."
+            )
         async with self._lock:
             empty_state = getattr(self, "_empty_state", None)
             if isinstance(empty_state, dict):
@@ -305,8 +313,17 @@ class Mem0MemoryProvider(_ProviderBase):
         return self._record(scope, memory_id, content, meta, list(meta.get("tags", [])))
 
     async def delete_memory(self, scope: MemoryScope, memory_id: str) -> bool:
-        if await self._get(scope, memory_id) is None: return False
-        await self._call(self._memory.delete, memory_id); return True
+        row = await self._get(scope, memory_id)
+        if row is None:
+            return False
+        metadata = row.get("metadata") or {}
+        source_id = str(metadata.get("source_id") or memory_id)
+        self._tombstones.begin(scope.namespace_key, source_id)
+        await self._call(self._memory.delete, memory_id)
+        if await self._get(scope, memory_id) is not None:
+            raise RetryableMemoryProviderError("Mem0 deletion could not be verified")
+        self._tombstones.finish(scope.namespace_key, source_id)
+        return True
 
     async def clear_namespace(self, scope: MemoryScope) -> int:
         self._scope(scope); rows = await self.list_memories(scope, limit=10000)
@@ -334,8 +351,11 @@ class Mem0MemoryProvider(_ProviderBase):
 
 class CogneeMemoryProvider(_ProviderBase):
     """Cognee 1.6.14 with native LanceDB and Ladybug storage."""
-    def __init__(self, sdk: Any, *, timeout: float = 180) -> None:
-        super().__init__("cognee", timeout); self._sdk = sdk
+    def __init__(self, sdk: Any, *, timeout: float = 180,
+                 tombstone_path: str | Path = ":memory:") -> None:
+        super().__init__("cognee", timeout)
+        self._sdk = sdk
+        self._tombstones = MemoryTombstones(tombstone_path)
 
     async def close(self) -> None:
         """Dispose SDK-owned database resources when Cognee exposes them.
@@ -440,22 +460,64 @@ class CogneeMemoryProvider(_ProviderBase):
         import cognee
         from cognee.infrastructure.databases.relational import create_db_and_tables
         await create_db_and_tables()
-        provider = cls(cognee, timeout=timeout)
+        provider = cls(cognee, timeout=timeout,
+                       tombstone_path=root / "memory-tombstones.sqlite3")
         return provider
 
     @property
     def capabilities(self) -> ProviderCapabilities:
         return ProviderCapabilities(provider_name=self.provider_name, supports_graph_store=True,
-            supports_vector_store=True, supports_scoped_clear=True, supports_update=False,
-            supports_delete=False, notes="Cognee native LanceDB + Ladybug; item update/delete unsupported")
+            supports_vector_store=True, supports_scoped_clear=True, supports_update=True,
+            supports_delete=True, update_mode=OperationSupportMode.NATIVE,
+            delete_mode=OperationSupportMode.NATIVE,
+            notes="Cognee 1.6.14 native item update/delete; durable source tombstones prevent replay resurrection")
 
     def _dataset(self, scope: MemoryScope) -> str:
         self._scope(scope)
         return "email_" + hashlib.sha256(scope.namespace_key.encode()).hexdigest()[:32]
 
+    @staticmethod
+    def _stable_memory_id(dataset: str, source_id: str) -> str:
+        return hashlib.sha256((dataset + "\0" + source_id).encode()).hexdigest()[:32]
+
+    async def _dataset_and_rows(self, scope: MemoryScope) -> tuple[Any | None, list[Any]]:
+        dataset_name = self._dataset(scope)
+        datasets = await self._call(self._sdk.datasets.list_datasets)
+        dataset = next((item for item in datasets if item.name == dataset_name), None)
+        if dataset is None:
+            return None, []
+        rows = await self._call(self._sdk.datasets.list_data, dataset.id)
+        return dataset, [row for row in rows
+                         if (getattr(row, "external_metadata", None) or {}).get("namespace_key")
+                         == scope.namespace_key]
+
+    async def _resolve_item(self, scope: MemoryScope, memory_id: str) -> tuple[Any | None, Any | None]:
+        dataset, rows = await self._dataset_and_rows(scope)
+        for row in rows:
+            meta = getattr(row, "external_metadata", None) or {}
+            source_id = str(meta.get("source_id") or row.id)
+            if (str(row.id) == memory_id
+                    or self._stable_memory_id(self._dataset(scope), source_id) == memory_id):
+                return dataset, row
+        return dataset, None
+
     async def add_memory(self, scope: MemoryScope, request: MemoryCreateRequest) -> MemoryRecord:
         dataset = self._dataset(scope); source = str(request.metadata.get("source_id") or hashlib.sha256(request.content.encode()).hexdigest())
-        memory_id = hashlib.sha256((dataset + "\0" + source).encode()).hexdigest()[:32]
+        if self._tombstones.contains(scope.namespace_key, source):
+            raise PermanentMemoryProviderError(
+                "This memory source was intentionally deleted and cannot be restored by sync replay."
+            )
+        memory_id = self._stable_memory_id(dataset, source)
+        _, existing_rows = await self._dataset_and_rows(scope)
+        existing_row = next((row for row in existing_rows
+                             if str((getattr(row, "external_metadata", None) or {}).get("source_id", "")) == source), None)
+        if existing_row is not None:
+            existing_meta = getattr(existing_row, "external_metadata", None) or {}
+            if int(existing_meta.get("memory_version", 1)) > 1:
+                # Progressive sync replay is an add, not an edit. Keep an
+                # explicitly superseding manual update intact.
+                return self._record(scope, memory_id, "[Cognee updated source]", existing_meta,
+                                    list(existing_meta.get("tags", [])))
         from cognee.tasks.ingestion.data_item import DataItem
         # Keep the email body as plain text for graph extraction. Store source
         # provenance in Cognee's supported external_metadata field rather than
@@ -471,6 +533,7 @@ class CogneeMemoryProvider(_ProviderBase):
                 "account_id": scope.account_id,
                 "provider_name": self.provider_name,
                 "namespace_key": scope.namespace_key,
+                "memory_version": 1,
             },
         )
         t_add = time.perf_counter()
@@ -495,13 +558,21 @@ class CogneeMemoryProvider(_ProviderBase):
         if not requests:
             return []
         dataset = self._dataset(scope)
+        _, existing_rows = await self._dataset_and_rows(scope)
+        updated_sources = {
+            str((getattr(row, "external_metadata", None) or {}).get("source_id", ""))
+            for row in existing_rows
+            if int(((getattr(row, "external_metadata", None) or {}).get("memory_version", 1))) > 1
+        }
         from cognee.tasks.ingestion.data_item import DataItem
 
         items: list[Any] = []
         records: list[MemoryRecord] = []
         for req in requests:
             source = str(req.metadata.get("source_id") or hashlib.sha256(req.content.encode()).hexdigest())
-            memory_id = hashlib.sha256((dataset + "\0" + source).encode()).hexdigest()[:32]
+            if self._tombstones.contains(scope.namespace_key, source) or source in updated_sources:
+                continue
+            memory_id = self._stable_memory_id(dataset, source)
             items.append(
                 DataItem(
                     data=req.content,
@@ -514,10 +585,14 @@ class CogneeMemoryProvider(_ProviderBase):
                         "account_id": scope.account_id,
                         "provider_name": self.provider_name,
                         "namespace_key": scope.namespace_key,
+                        "memory_version": 1,
                     },
                 )
             )
             records.append(self._record(scope, memory_id, req.content, {**req.metadata, "source_id": source}, req.tags))
+
+        if not items:
+            return []
 
         t_add = time.perf_counter()
         await self._call(
@@ -552,33 +627,147 @@ class CogneeMemoryProvider(_ProviderBase):
         try: from cognee import SearchType
         except ImportError: from cognee.modules.search.types import SearchType
         data = await self._call(self._sdk.search, query_text=query, query_type=SearchType.CHUNKS,
-            datasets=[dataset], top_k=top_k, only_context=True, include_references=True)
+            datasets=[dataset], top_k=top_k, only_context=False, include_references=True)
+        _, rows = await self._dataset_and_rows(scope)
+        by_data_id = {str(row.id): row for row in rows}
         results = []
-        for index, item in enumerate(data):
-            content = str(item)
-            rec = self._record(scope, hashlib.sha256(content.encode()).hexdigest()[:32], content, {"source": "cognee"}, [])
-            results.append(MemorySearchResult(record=rec, score=1.0 / (index + 1), rank=index + 1))
+        seen: set[str] = set()
+        for payload in data:
+            if isinstance(payload, dict):
+                context = payload.get("context", payload.get("text"))
+                refs = payload.get("evidence") or []
+            else:
+                context = getattr(payload, "context", None)
+                refs = getattr(payload, "evidence", None) or []
+            chunks = context if isinstance(context, list) else [context]
+            content = "\n".join(str(chunk) for chunk in chunks if chunk)
+            data_ids = []
+            for ref in refs:
+                ref_id = (ref.get("data_id", ref.get("dataId")) if isinstance(ref, dict)
+                          else getattr(ref, "data_id", None))
+                if ref_id is not None:
+                    data_ids.append(str(ref_id))
+            # Cognee's CHUNKS retriever returns public chunk payloads carrying
+            # data_id but does not implement BaseRetriever.get_context_evidence.
+            # Read the native payload before falling back to an unresolved hit.
+            if isinstance(payload, dict):
+                raw_hits = payload.get("result_object", payload.get("completion"))
+                if raw_hits is None and any(key in payload for key in
+                                            ("data_id", "dataId", "document_id", "documentId")):
+                    raw_hits = [payload]
+            else:
+                raw_hits = getattr(payload, "result_object", None)
+                if raw_hits is None:
+                    raw_hits = getattr(payload, "completion", None)
+            raw_hits = raw_hits if isinstance(raw_hits, list) else [raw_hits]
+            for raw_hit in raw_hits:
+                if isinstance(raw_hit, dict):
+                    data_id = raw_hit.get("data_id", raw_hit.get("dataId"))
+                    if data_id is None:
+                        data_id = raw_hit.get("document_id", raw_hit.get("documentId"))
+                    nested = raw_hit.get("payload")
+                    if data_id is None and isinstance(nested, dict):
+                        data_id = nested.get("data_id", nested.get("dataId"))
+                        if data_id is None:
+                            data_id = nested.get("document_id", nested.get("documentId"))
+                    if data_id is not None:
+                        data_ids.append(str(data_id))
+                else:
+                    raw_payload = getattr(raw_hit, "payload", None)
+                    if isinstance(raw_payload, dict):
+                        data_id = raw_payload.get("data_id", raw_payload.get("dataId"))
+                        if data_id is None:
+                            data_id = raw_payload.get("document_id", raw_payload.get("documentId"))
+                        if data_id is not None:
+                            data_ids.append(str(data_id))
+            matched = [by_data_id.get(data_id) for data_id in data_ids]
+            matched = [row for row in matched if row is not None]
+            if not matched:
+                content = content or str(payload)
+                rec = self._record(
+                    scope, "unresolved:" + hashlib.sha256(content.encode()).hexdigest()[:24],
+                    content, {"source": "cognee", "provenance_available": False}, [],
+                )
+                results.append(MemorySearchResult(record=rec, score=1.0 / (len(results) + 1), rank=len(results) + 1))
+                continue
+            for row in matched:
+                meta = getattr(row, "external_metadata", None) or {}
+                source_id = str(meta.get("source_id") or row.id)
+                memory_id = self._stable_memory_id(dataset, source_id)
+                if memory_id in seen:
+                    continue
+                seen.add(memory_id)
+                rec = self._record(scope, memory_id, content or "[Cognee retrieved source]", meta,
+                                   list(meta.get("tags", [])))
+                results.append(MemorySearchResult(record=rec, score=1.0 / (len(results) + 1), rank=len(results) + 1))
         return results
 
     async def list_memories(self, scope: MemoryScope, *, limit: int = 100) -> list[MemoryRecord]:
-        dataset = self._dataset(scope); datasets = await self._call(self._sdk.datasets.list_datasets)
-        target = next((d for d in datasets if d.name == dataset), None)
+        dataset = self._dataset(scope)
+        target, rows = await self._dataset_and_rows(scope)
         if target is None: return []
-        rows = await self._call(self._sdk.datasets.list_data, target.id)
         out = []
         for row in rows[:limit]:
             meta = getattr(row, "external_metadata", {}) or {}
-            if meta.get("namespace_key") != scope.namespace_key: continue
             content = str(getattr(row, "content", "[Cognee source record]"))
-            out.append(self._record(scope, str(row.id), content or "[Cognee source record]", meta, []))
+            source_id = str(meta.get("source_id") or row.id)
+            out.append(self._record(scope, self._stable_memory_id(dataset, source_id),
+                                    content or "[Cognee source record]", meta,
+                                    list(meta.get("tags", []))))
         return out
 
     async def update_memory(self, scope: MemoryScope, memory_id: str, request: MemoryUpdateRequest) -> MemoryRecord:
-        if not request.content: raise ValueError("Cognee update requires replacement content")
-        raise NotImplementedError("Cognee dataset items do not support safe in-place updates; delete and re-ingest with a new source revision")
+        self._scope(scope)
+        if not request.content:
+            raise ValueError("Cognee update requires replacement content")
+        dataset, row = await self._resolve_item(scope, memory_id)
+        if dataset is None or row is None:
+            raise LookupError("Memory not found in this account namespace")
+        old_meta = getattr(row, "external_metadata", None) or {}
+        source_id = str(old_meta.get("source_id") or row.id)
+        if self._tombstones.contains(scope.namespace_key, source_id):
+            raise LookupError("Memory source was intentionally deleted")
+        meta = {**old_meta, **(request.metadata or {})}
+        meta.update({"source_id": source_id, "user_id": scope.user_id,
+                     "account_id": scope.account_id, "provider_name": self.provider_name,
+                     "namespace_key": scope.namespace_key,
+                     "tags": request.tags if request.tags is not None else old_meta.get("tags", []),
+                     "memory_version": int(old_meta.get("memory_version", 1)) + 1})
+        from cognee.tasks.ingestion.data_item import DataItem
+        item = DataItem(data=request.content, data_id=row.id, external_metadata=meta)
+        result = await self._call(self._sdk.update, data_id=row.id, data=item,
+                                  dataset_id=dataset.id, data_cache=False)
+        if isinstance(result, dict) and result.get("status") == "failed":
+            raise RetryableMemoryProviderError("Cognee stored the replacement but did not finish rebuilding memory")
+        _, remaining = await self._dataset_and_rows(scope)
+        updated = next((candidate for candidate in remaining if str(candidate.id) == str(row.id)), None)
+        if updated is None:
+            raise RetryableMemoryProviderError("Cognee update did not retain the source record")
+        updated_meta = getattr(updated, "external_metadata", None) or {}
+        if int(updated_meta.get("memory_version", 0)) != meta["memory_version"]:
+            raise RetryableMemoryProviderError("Cognee update metadata/version verification failed")
+        return self._record(scope, self._stable_memory_id(self._dataset(scope), source_id),
+                            request.content, updated_meta, list(updated_meta.get("tags", [])))
 
     async def delete_memory(self, scope: MemoryScope, memory_id: str) -> bool:
-        raise NotImplementedError("Cognee does not expose a verified item deletion API in this adapter")
+        self._scope(scope)
+        dataset, row = await self._resolve_item(scope, memory_id)
+        if dataset is None or row is None:
+            return False
+        meta = getattr(row, "external_metadata", None) or {}
+        source_id = str(meta.get("source_id") or row.id)
+        self._tombstones.begin(scope.namespace_key, source_id)
+        receipt = await self._call(self._sdk.datasets.delete_data,
+                                   dataset_id=dataset.id, data_id=row.id)
+        if not isinstance(receipt, dict) or receipt.get("status") != "success":
+            return False
+        if receipt.get("data_record_found") and receipt.get("data_remaining") is not False:
+            raise RetryableMemoryProviderError("Cognee deletion receipt did not confirm source-record removal")
+        _, remaining = await self._dataset_and_rows(scope)
+        if any(str(candidate.id) == str(row.id) for candidate in remaining):
+            raise RetryableMemoryProviderError("Cognee source record remains after delete")
+        self._tombstones.finish(scope.namespace_key, source_id)
+        return True
 
     async def clear_namespace(self, scope: MemoryScope) -> int:
         dataset = self._dataset(scope); rows = await self._call(self._sdk.datasets.list_datasets)

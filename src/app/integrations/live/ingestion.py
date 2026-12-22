@@ -298,6 +298,18 @@ class EmailMemoryIngestor:
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
+                        if "intentionally deleted" in str(exc).casefold():
+                            skipped += 1
+                            await asyncio.to_thread(
+                                self._commit,
+                                user_id,
+                                scope.account_id,
+                                scope.provider_name,
+                                mail.message_id,
+                                digest,
+                                obj_key,
+                            )
+                            break
                         if _is_permanent_error(exc) or attempt >= self._max_retries:
                             failures_in_batch += 1
                             await asyncio.to_thread(

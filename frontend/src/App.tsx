@@ -932,7 +932,8 @@ export function App() {
                                   setSelectedMemory(null);
                                   setMemoryOpStatus("Memory updated.");
                                 } catch (err) {
-                                  setMemoryOpStatus(err instanceof Error ? err.message : "Update failed");
+                                  const msg = err instanceof Error ? err.message : "Update failed";
+                                  setMemoryOpStatus(`Update outcome uncertain or failed (${msg}) — refreshing memory state.`);
                                 }
                               }}
                             >
@@ -968,7 +969,8 @@ export function App() {
                                   setConfirmDeleteMemId(null);
                                   setMemoryOpStatus("Memory deleted.");
                                 } catch (err) {
-                                  setMemoryOpStatus(err instanceof Error ? err.message : "Delete failed");
+                                  const msg = err instanceof Error ? err.message : "Delete failed";
+                                  setMemoryOpStatus(`Delete outcome uncertain or failed (${msg}) — verify memory state.`);
                                 }
                               }}
                             >

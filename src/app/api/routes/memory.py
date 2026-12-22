@@ -146,6 +146,49 @@ async def add_memory_item(
     return record.model_dump(mode="json")
 
 
+@router.put("/items/{memory_id}")
+@router.patch("/items/{memory_id}")
+async def update_memory_item(
+    memory_id: str,
+    payload: MemoryUpdateRequest,
+    provider_name: str | None = Query(default=None),
+    scope: tuple[str, str] = Depends(require_account_scope),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    user_id, account_id = scope
+    try:
+        record = await container.memory_lifecycle.update_memory(
+            user_id=user_id,
+            account_id=account_id,
+            memory_id=memory_id,
+            request=payload,
+            provider_name=provider_name,
+        )
+        return record.model_dump(mode="json")
+    except NotImplementedError as exc:
+        raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)) from exc
+
+
+@router.delete("/items/{memory_id}")
+async def delete_memory_item(
+    memory_id: str,
+    provider_name: str | None = Query(default=None),
+    scope: tuple[str, str] = Depends(require_account_scope),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    user_id, account_id = scope
+    try:
+        deleted = await container.memory_lifecycle.delete_memory(
+            user_id=user_id,
+            account_id=account_id,
+            memory_id=memory_id,
+            provider_name=provider_name,
+        )
+        return {"deleted": deleted, "memory_id": memory_id}
+    except NotImplementedError as exc:
+        raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)) from exc
+
+
 @router.get("/items")
 async def list_memory_items(
     provider_name: str | None = Query(default=None),
@@ -178,45 +221,3 @@ async def search_memory_items(
         top_k=payload.top_k,
     )
     return [hit.model_dump(mode="json") for hit in hits]
-
-
-@router.patch("/items/{memory_id}")
-async def update_memory_item(
-    memory_id: str,
-    payload: MemoryUpdateRequest,
-    provider_name: str | None = Query(default=None),
-    scope: tuple[str, str] = Depends(require_account_scope),
-    container: AppContainer = Depends(get_container),
-) -> dict[str, object]:
-    user_id, account_id = scope
-    try:
-        record = await container.memory_lifecycle.update_memory(
-            user_id=user_id,
-            account_id=account_id,
-            memory_id=memory_id,
-            provider_name=provider_name,
-            request=payload,
-        )
-        return record.model_dump(mode="json")
-    except NotImplementedError as exc:
-        raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)) from exc
-
-
-@router.delete("/items/{memory_id}")
-async def delete_memory_item(
-    memory_id: str,
-    provider_name: str | None = Query(default=None),
-    scope: tuple[str, str] = Depends(require_account_scope),
-    container: AppContainer = Depends(get_container),
-) -> dict[str, object]:
-    user_id, account_id = scope
-    try:
-        deleted = await container.memory_lifecycle.delete_memory(
-            user_id=user_id,
-            account_id=account_id,
-            memory_id=memory_id,
-            provider_name=provider_name,
-        )
-        return {"deleted": deleted, "memory_id": memory_id}
-    except NotImplementedError as exc:
-        raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)) from exc
