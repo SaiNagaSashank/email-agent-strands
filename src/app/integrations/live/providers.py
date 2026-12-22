@@ -501,9 +501,11 @@ class CogneeMemoryProvider(_ProviderBase):
         gc.collect()
         try:
             from cognee.infrastructure.databases.graph.get_graph_engine import create_graph_engine
+
             cache_clear = getattr(create_graph_engine, "cache_clear", None)
             if cache_clear:
                 cache_clear()
+            gc.collect()
             await_closed = getattr(create_graph_engine, "cache_await_closed", None)
             if await_closed:
                 await asyncio.wait_for(await_closed(), self._timeout)
@@ -788,6 +790,7 @@ class CogneeMemoryProvider(_ProviderBase):
                         "provider_name": self.provider_name,
                         "namespace_key": scope.namespace_key,
                         "memory_version": 1,
+                        "memory_content_digest": content_digest(req.content),
                     },
                 )
             )

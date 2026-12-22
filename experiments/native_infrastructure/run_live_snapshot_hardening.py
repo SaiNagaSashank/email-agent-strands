@@ -59,7 +59,10 @@ def _configure_env(
 ) -> dict[str, str]:
     from app.config import Settings
 
-    env_settings = Settings(_env_file=ROOT / ".env")
+    env_path = ROOT / ".env"
+    if not env_path.exists() and (ROOT.parents[1] / ".env").exists():
+        env_path = ROOT.parents[1] / ".env"
+    env_settings = Settings(_env_file=env_path)
     s3_data = json.loads(s3_config.read_text(encoding="utf-8"))
     cred = s3_data["identities"][0]["credentials"][0]
     _ensure_bucket(endpoint, s3_config, bucket, env_settings.seaweedfs_region)
@@ -157,7 +160,8 @@ def _seed_extra_emails(
 
 
 async def _exercise(args: argparse.Namespace) -> dict[str, object]:
-    run_root = (ROOT / "data" / "native" / "live-snapshot-hardening" / args.run_id).resolve()
+    base_root = ROOT.parents[1] if ROOT.parent.name == ".worktrees" else ROOT
+    run_root = (base_root / "data" / "native" / "live-accept" / args.run_id).resolve()
     if run_root.exists():
         shutil.rmtree(run_root, ignore_errors=True)
     run_root.mkdir(parents=True, exist_ok=True)
@@ -231,6 +235,10 @@ async def _exercise(args: argparse.Namespace) -> dict[str, object]:
             t0 = time.perf_counter()
             try:
                 return orig_install(*a, **kw)
+            except Exception:
+                import traceback
+                traceback.print_exc()
+                raise
             finally:
                 if active_phase["name"] == "restore_a":
                     timings["provider_installation_seconds"] += time.perf_counter() - t0
@@ -648,7 +656,8 @@ async def _exercise(args: argparse.Namespace) -> dict[str, object]:
 
 
 async def _verify(args: argparse.Namespace) -> dict[str, object]:
-    run_root = (ROOT / "data" / "native" / "live-snapshot-hardening" / args.run_id).resolve()
+    base_root = ROOT.parents[1] if ROOT.parent.name == ".worktrees" else ROOT
+    run_root = (base_root / "data" / "native" / "live-accept" / args.run_id).resolve()
     state = json.loads((run_root / "restart-state.json").read_text(encoding="utf-8"))
     _configure_env(
         run_root=run_root,
