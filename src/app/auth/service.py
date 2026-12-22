@@ -79,6 +79,7 @@ class AccountService:
         *,
         default_memory_provider: str,
         workspace: "WorkspaceCoordinator | None" = None,
+        ingestor: object | None = None,
     ) -> None:
         from app.auth.workspace import WorkspaceCoordinator
 
@@ -87,6 +88,7 @@ class AccountService:
         self._storage = storage
         self._default_memory_provider = default_memory_provider
         self._workspace = workspace or WorkspaceCoordinator(db)
+        self._ingestor = ingestor
         self._users = UserRepository()
         self._accounts = AccountRepository()
         self._sessions = SessionRepository()
@@ -400,6 +402,37 @@ class AccountService:
         )
         return new_account, summary
 
+    async def recover_incomplete_reset(self, *, user_id: str) -> str | None:
+        """Retry an incomplete workspace reset before allowing new account activation."""
+
+        async def _cleanup_pending(pending_account_id: str) -> None:
+            if self._accounts.get_scoped_or_none if hasattr(self._accounts, "get_scoped_or_none") else False:
+                pass
+            with self._db.session() as db:
+                exists = self._accounts.get_scoped(
+                    db, user_id=user_id, account_id=pending_account_id
+                )
+            if exists is not None:
+                await self.remove_account(
+                    user_id=user_id,
+                    account_id=pending_account_id,
+                    retention_action=RetentionAction.CLEAR,
+                    confirm_clear=True,
+                )
+            else:
+                await self._memory_lifecycle.clear_account_memories(
+                    user_id=user_id, account_id=pending_account_id
+                )
+                await self._storage.delete_account_prefix(
+                    user_id=user_id, account_id=pending_account_id
+                )
+                if self._ingestor is not None:
+                    await self._ingestor.clear_account(user_id, pending_account_id)
+
+        return await self._workspace.recover_pending_reset(
+            user_id=user_id, cleanup_fn=_cleanup_pending
+        )
+
     async def clear_account_data(self, *, user_id: str, account_id: str) -> AccountClearSummary:
         """Delete all retained data belonging ONLY to ``(user_id, account_id)``."""
         self.get_account(user_id=user_id, account_id=account_id)
@@ -411,6 +444,8 @@ class AccountService:
             user_id=user_id,
             account_id=account_id,
         )
+        if self._ingestor is not None:
+            await self._ingestor.clear_account(user_id, account_id)
         with self._db.session() as db:
             messages_deleted = self._messages.delete_all_for_account(
                 db, user_id=user_id, account_id=account_id

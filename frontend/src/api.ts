@@ -6,6 +6,7 @@ import type {
   EmailSyncCheckpoint,
   EmailThread,
   GmailAuthorizeResponse,
+  IngestionCoverageItem,
   ProviderCapability,
   ProvidersStatusReport,
   SessionMessage,
@@ -212,6 +213,14 @@ export const api = {
     ),
   listMemorySyncStatus: (accessToken: string, accountId: string) =>
     request<SyncStatusItem[]>("/api/v1/memory/sync-status", {}, { accessToken, accountId }),
+  getMemoryCoverage: (accessToken: string, accountId: string) =>
+    request<IngestionCoverageItem[]>("/api/v1/memory/coverage", {}, { accessToken, accountId }),
+  backfillMemory: (accessToken: string, accountId: string, providerName?: string) =>
+    request<{ processed: number; duplicates_skipped: number }>(
+      `/api/v1/memory/backfill${providerName ? `?provider_name=${encodeURIComponent(providerName)}` : ""}`,
+      { method: "POST" },
+      { accessToken, accountId },
+    ),
   listSessions: (accessToken: string, accountId: string) =>
     request<AgentSession[]>("/api/v1/sessions", {}, { accessToken, accountId }),
   createSession: (accessToken: string, accountId: string, title: string) =>

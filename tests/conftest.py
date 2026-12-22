@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -13,11 +14,12 @@ from app.config import AppEnvironment, Settings
 
 
 @pytest.fixture()
-def test_settings() -> Settings:
+def test_settings(tmp_path: Path) -> Settings:
     return Settings(
         _env_file=None,
         app_env=AppEnvironment.TEST,
         database_url="sqlite:///:memory:",
+        ingestion_ledger_path=str(tmp_path / "ingestion_ledger.sqlite3"),
         default_memory_provider="mock_cognee",
         enable_live_memory_providers=False,
         object_storage_provider="mock",

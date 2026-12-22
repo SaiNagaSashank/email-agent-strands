@@ -13,7 +13,7 @@ from app.agents.base import (
     SourceReference,
 )
 from app.auth.workspace import WorkspaceCoordinator
-from app.errors import ProviderUnavailableError
+from app.errors import ProviderUnavailableError, ScopeIsolationError
 from app.integrations.live.agent import StrandsAgentService
 
 
@@ -75,15 +75,31 @@ class LiveStrandsAgentAdapter(AgentService):
             allow_live_llm_for_gmail=self._allow_gmail,
         )
         try:
-            raw = await self._inner.run_turn(
-                user_id=user_id,
-                account_id=account_id,
-                session_id=session_id,
-                user_input=user_input,
-                top_k=top_k,
-                remember_input=remember_input,
-            )
-        except PermissionError:
+            if lease := self._workspace.get_lease(user_id=user_id):
+                if lease.account_id == account_id:
+                    raw = await self._workspace.run_fenced_write(
+                        lease,
+                        lambda: self._inner.run_turn(
+                            user_id=user_id,
+                            account_id=account_id,
+                            session_id=session_id,
+                            user_input=user_input,
+                            top_k=top_k,
+                            remember_input=remember_input,
+                        ),
+                    )
+                else:
+                    raise ScopeIsolationError("Active workspace lease does not match account")
+            else:
+                raw = await self._inner.run_turn(
+                    user_id=user_id,
+                    account_id=account_id,
+                    session_id=session_id,
+                    user_input=user_input,
+                    top_k=top_k,
+                    remember_input=remember_input,
+                )
+        except (PermissionError, ScopeIsolationError):
             raise
         except Exception as exc:
             raise ProviderUnavailableError(

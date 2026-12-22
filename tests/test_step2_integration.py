@@ -75,6 +75,7 @@ async def test_workspace_coordinator_fences_stale_leases(container: AppContainer
 
 async def test_bedrock_privacy_consent_endpoint_and_no_silent_fallback(
     client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     u = client.post("/api/v1/users", json={"display_name": "Consent User"}).json()
     token = u["access_token"]
@@ -94,7 +95,18 @@ async def test_bedrock_privacy_consent_endpoint_and_no_silent_fallback(
     assert c_set.status_code == 200
     assert c_set.json()["bedrock_gmail_authorized"] is True
 
-    # Live agent mode must NOT silently fall back to mock when live Strands is unavailable
+    # Live agent mode must NOT silently fall back to mock when live Strands fails
+    from app.integrations.live.agent import StrandsAgentService
+
+    def _failing_agent(**_: object) -> object:
+        raise RuntimeError("Simulated Bedrock transport failure")
+
+    monkeypatch.setattr(
+        StrandsAgentService,
+        "from_bedrock",
+        classmethod(lambda cls, **kw: cls(model=object(), agent_factory=_failing_agent, **kw)),
+    )
+
     settings = Settings(
         _env_file=None,
         app_env=AppEnvironment.TEST,

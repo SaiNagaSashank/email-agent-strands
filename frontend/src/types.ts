@@ -156,3 +156,13 @@ export interface SyncStatusItem {
   status: string;
   updated_at: string;
 }
+
+export interface IngestionCoverageItem {
+  provider_name: string;
+  processed: number;
+  available: number;
+  pending: number;
+  complete: boolean;
+  next_cursor: string | null;
+  is_mock: boolean;
+}

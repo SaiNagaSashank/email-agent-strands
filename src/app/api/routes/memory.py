@@ -72,6 +72,29 @@ async def list_sync_statuses(
     ]
 
 
+@router.get("/coverage")
+async def get_ingestion_coverage(
+    scope: tuple[str, str] = Depends(require_account_scope),
+    container: AppContainer = Depends(get_container),
+) -> list[dict[str, object]]:
+    user_id, account_id = scope
+    return await container.email_sync.get_ingestion_coverage(
+        user_id=user_id, account_id=account_id
+    )
+
+
+@router.post("/backfill")
+async def backfill_memory_provider(
+    provider_name: str | None = Query(default=None),
+    scope: tuple[str, str] = Depends(require_account_scope),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, int]:
+    user_id, account_id = scope
+    return await container.email_sync.backfill_provider(
+        user_id=user_id, account_id=account_id, provider_name=provider_name
+    )
+
+
 @router.post("/items", status_code=status.HTTP_201_CREATED)
 async def add_memory_item(
     payload: MemoryCreateRequest,

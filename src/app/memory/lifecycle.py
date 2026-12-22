@@ -265,6 +265,12 @@ class MemoryLifecycleService:
                 operation=f"{scope.provider_name}:add_memory_and_embeddings",
                 allow_live_llm_for_gmail=self._allow_live_llm_for_gmail,
             )
+        if self._workspace is not None:
+            lease = self._workspace.get_lease(user_id=scope.user_id)  # type: ignore[attr-defined]
+            if lease is not None and lease.account_id == scope.account_id:
+                return await self._workspace.run_fenced_write(  # type: ignore[attr-defined]
+                    lease, lambda: provider.add_memory(scope, request)
+                )
         return await provider.add_memory(scope, request)
 
     async def search_memories(
@@ -308,6 +314,19 @@ class MemoryLifecycleService:
             provider_name=provider_name,
         )
         provider = self._registry.get(scope.provider_name)
+        if not provider.capabilities.is_mock and self._workspace is not None:
+            self._workspace.assert_ai_processing_allowed(  # type: ignore[attr-defined]
+                user_id=scope.user_id,
+                account_id=scope.account_id,
+                operation=f"{scope.provider_name}:update_memory",
+                allow_live_llm_for_gmail=self._allow_live_llm_for_gmail,
+            )
+        if self._workspace is not None:
+            lease = self._workspace.get_lease(user_id=scope.user_id)  # type: ignore[attr-defined]
+            if lease is not None and lease.account_id == scope.account_id:
+                return await self._workspace.run_fenced_write(  # type: ignore[attr-defined]
+                    lease, lambda: provider.update_memory(scope, memory_id, request)
+                )
         return await provider.update_memory(scope, memory_id, request)
 
     async def delete_memory(
@@ -324,6 +343,19 @@ class MemoryLifecycleService:
             provider_name=provider_name,
         )
         provider = self._registry.get(scope.provider_name)
+        if not provider.capabilities.is_mock and self._workspace is not None:
+            self._workspace.assert_ai_processing_allowed(  # type: ignore[attr-defined]
+                user_id=scope.user_id,
+                account_id=scope.account_id,
+                operation=f"{scope.provider_name}:delete_memory",
+                allow_live_llm_for_gmail=self._allow_live_llm_for_gmail,
+            )
+        if self._workspace is not None:
+            lease = self._workspace.get_lease(user_id=scope.user_id)  # type: ignore[attr-defined]
+            if lease is not None and lease.account_id == scope.account_id:
+                return await self._workspace.run_fenced_write(  # type: ignore[attr-defined]
+                    lease, lambda: provider.delete_memory(scope, memory_id)
+                )
         return await provider.delete_memory(scope, memory_id)
 
     async def list_memories(
@@ -356,25 +388,32 @@ class MemoryLifecycleService:
             namespaces = [ns for ns in namespaces if ns.provider_name == provider_name]
 
         deleted_counts: dict[str, int] = {}
-        for ns in namespaces:
-            if not self._registry.has(ns.provider_name):
+        # Clear ALL registered non-stub providers for this account (not only DB-recorded namespaces).
+        target_names = (
+            [provider_name]
+            if provider_name is not None
+            else list(self._registry.list_names())
+        )
+        for name in target_names:
+            if not self._registry.has(name):
                 continue
-            provider = self._registry.get(ns.provider_name)
+            provider = self._registry.get(name)
             if not provider.capabilities.supports_scoped_clear:
                 continue
-            scope = MemoryScope(
-                user_id=ns.user_id,
-                account_id=ns.account_id,
-                provider_name=ns.provider_name,
-                namespace_key=ns.namespace_key,
+            if "Stub only" in provider.capabilities.notes:
+                continue
+            scope = MemoryScope.create(
+                user_id=user_id,
+                account_id=account_id,
+                provider_name=name,
             )
-            deleted_counts[ns.provider_name] = await provider.clear_namespace(scope)
+            deleted_counts[name] = await provider.clear_namespace(scope)
             with self._db.session() as db:
                 self._namespaces.mark_cleared(
                     db,
                     user_id=user_id,
                     account_id=account_id,
-                    provider_name=ns.provider_name,
+                    provider_name=name,
                 )
 
         logger.info(

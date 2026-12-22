@@ -22,6 +22,7 @@ from app.email.gmail import GmailOAuthConnector
 from app.email.mock import MockEmailConnector
 from app.email.sync import EmailSyncService
 from app.errors import AuthenticationError
+from app.integrations.live.ingestion import EmailMemoryIngestor
 from app.jobs.service import BackgroundJobService
 from app.memory.adapters.cognee import CogneeMemoryAdapter
 from app.memory.adapters.mem0 import Mem0MemoryAdapter
@@ -52,6 +53,7 @@ class AppContainer:
     sessions: SessionService
     email_connector: EmailConnector
     gmail_connector: GmailOAuthConnector
+    ingestor: EmailMemoryIngestor
     email_sync: EmailSyncService
     jobs: BackgroundJobService
     orchestrator: AgentOrchestrator
@@ -73,6 +75,8 @@ class AppContainer:
         mem0 = Mem0MemoryProvider.from_env()
         self.memory_registry.replace(cognee)
         self.memory_registry.replace(mem0)
+        self.ingestor._providers["cognee"] = cognee
+        self.ingestor._providers["mem0"] = mem0
 
     async def aclose(self) -> None:
         """Cleanly close live provider, storage, HTTP, and DB handles."""
@@ -139,12 +143,18 @@ def build_container(settings: Settings) -> AppContainer:
         allow_live_llm_for_gmail=settings.allow_live_llm_for_gmail,
     )
     sync_service = ProviderSyncService(db=db, registry=registry)
+    ingestor = EmailMemoryIngestor(
+        ledger_path=settings.ingestion_ledger_path,
+        storage=storage,
+        providers={name: registry.get(name) for name in registry.list_names()},
+    )
     accounts = AccountService(
         db=db,
         memory_lifecycle=memory_lifecycle,
         storage=storage,
         default_memory_provider=settings.default_memory_provider,
         workspace=workspace,
+        ingestor=ingestor,
     )
     secret = settings.app_secret_key.get_secret_value() if settings.app_secret_key else None
     token_cipher = TokenCipher(secret)
@@ -170,6 +180,10 @@ def build_container(settings: Settings) -> AppContainer:
             gmail_connector.provider_name: gmail_connector,
         },
         batch_size=settings.gmail_sync_batch_size,
+        workspace=workspace,
+        ingestor=ingestor,
+        memory_registry=registry,
+        allow_live_llm_for_gmail=settings.allow_live_llm_for_gmail,
     )
     jobs = BackgroundJobService(db=db)
     agent_service: AgentService
@@ -223,6 +237,7 @@ def build_container(settings: Settings) -> AppContainer:
         sessions=sessions,
         email_connector=email_connector,
         gmail_connector=gmail_connector,
+        ingestor=ingestor,
         email_sync=email_sync,
         jobs=jobs,
         orchestrator=orchestrator,

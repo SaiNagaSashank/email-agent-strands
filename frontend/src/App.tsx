@@ -7,6 +7,7 @@ import type {
   EmailMessage,
   EmailSyncCheckpoint,
   EmailThread,
+  IngestionCoverageItem,
   ProviderCapability,
   ProvidersStatusReport,
   SessionMessage,
@@ -37,6 +38,7 @@ export function App() {
   const [providers, setProviders] = useState<ProviderCapability[]>([]);
   const [providersStatus, setProvidersStatus] = useState<ProvidersStatusReport | null>(null);
   const [memorySync, setMemorySync] = useState<SyncStatusItem[]>([]);
+  const [ingestionCoverage, setIngestionCoverage] = useState<IngestionCoverageItem[]>([]);
 
   const [sessions, setSessions] = useState<AgentSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -86,18 +88,20 @@ export function App() {
     setJobs([]);
     setMemorySync([]);
 
-    const [thrList, syncRes, jobList, sessList, memSyncList] = await Promise.all([
+    const [thrList, syncRes, jobList, sessList, memSyncList, covList] = await Promise.all([
       api.listThreads(token, accountId),
       api.getSyncStatus(token, accountId),
       api.listJobs(token, accountId),
       api.listSessions(token, accountId),
       api.listMemorySyncStatus(token, accountId),
+      api.getMemoryCoverage(token, accountId),
     ]);
     setThreads(thrList);
     setCheckpoint(syncRes.checkpoint);
     setJobs(jobList);
     setSessions(sessList);
     setMemorySync(memSyncList);
+    setIngestionCoverage(covList);
 
     if (account.provider === "gmail") {
       const gStatus = await api.getGmailStatus(token, accountId);
@@ -298,9 +302,29 @@ export function App() {
   const handleSwitchProvider = async (providerName: string) => {
     if (!accessToken || !activeAccountId) return;
     setErrorMsg(null);
-    await api.switchProvider(accessToken, activeAccountId, providerName, activeSessionId || undefined);
-    setAccounts(await api.listAccounts(accessToken));
-    setMemorySync(await api.listMemorySyncStatus(accessToken, activeAccountId));
+    try {
+      await api.switchProvider(accessToken, activeAccountId, providerName, activeSessionId || undefined);
+      setAccounts(await api.listAccounts(accessToken));
+      setMemorySync(await api.listMemorySyncStatus(accessToken, activeAccountId));
+      setIngestionCoverage(await api.getMemoryCoverage(accessToken, activeAccountId));
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to switch memory provider");
+    }
+  };
+
+  const handleBackfillProvider = async () => {
+    if (!accessToken || !activeAccountId) return;
+    setErrorMsg(null);
+    try {
+      await api.backfillMemory(
+        accessToken,
+        activeAccountId,
+        activeAccount?.active_memory_provider,
+      );
+      setIngestionCoverage(await api.getMemoryCoverage(accessToken, activeAccountId));
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Backfill failed");
+    }
   };
 
   const handleSendChat = async (e: React.FormEvent) => {
@@ -588,6 +612,19 @@ export function App() {
               <div style={{ fontSize: 11, color: "#64748b", marginTop: 2 }}>
                 Provider sync rows: {memorySync.length} (independent per provider)
               </div>
+              {ingestionCoverage.map((cov) => (
+                <div key={cov.provider_name} style={{ fontSize: 11, color: "#475569", marginTop: 3 }}>
+                  {cov.provider_name}: {cov.processed}/{cov.available} ingested (pending: {cov.pending})
+                </div>
+              ))}
+              <button
+                className="btn"
+                style={{ marginTop: 6 }}
+                disabled={!activeAccount}
+                onClick={() => void handleBackfillProvider()}
+              >
+                Backfill / Resume Ingestion
+              </button>
               {providersStatus && (
                 <div style={{ marginTop: 8, fontSize: 11, color: "#334155" }}>
                   <div>

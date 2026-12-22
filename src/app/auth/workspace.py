@@ -103,6 +103,33 @@ class WorkspaceCoordinator:
         logger.info("bedrock_gmail_consent_updated", user_id=user_id, authorized=authorized)
         return authorized
 
+    def has_pending_reset(self, *, user_id: str) -> str | None:
+        with self._db.session() as db:
+            row = db.get(WorkspaceLeaseORM, user_id)
+            return row.pending_reset_account_id if row else None
+
+    async def recover_pending_reset(
+        self,
+        *,
+        user_id: str,
+        cleanup_fn: Callable[[str], Awaitable[None]],
+    ) -> str | None:
+        """Recover an incomplete reset left in ``pending_reset_account_id`` (fail closed)."""
+        async with self._gate:
+            with self._db.session() as db:
+                row = db.get(WorkspaceLeaseORM, user_id)
+                pending = row.pending_reset_account_id if row else None
+            if not pending:
+                return None
+            await cleanup_fn(pending)
+            with self._db.session() as db:
+                row = self._get_or_create_row(db, user_id)
+                row.pending_reset_account_id = None
+                row.active_account_id = None
+                row.generation += 1
+                row.updated_at = utc_now()
+            return pending
+
     def mark_active_account(self, *, user_id: str, account_id: str) -> WorkspaceLease:
         with self._db.session() as db:
             row = self._get_or_create_row(db, user_id)
