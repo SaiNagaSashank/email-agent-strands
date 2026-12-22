@@ -14,7 +14,7 @@ import asyncio
 import contextvars
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from app.db.base import DatabaseManager
 from app.db.orm import WorkspaceLeaseORM
@@ -39,9 +39,11 @@ class WorkspaceCoordinator:
     def __init__(self, db: DatabaseManager) -> None:
         self._db = db
         self._gate = asyncio.Lock()
-        self._held_lease: contextvars.ContextVar[tuple[str, str, int] | None] = (
-            contextvars.ContextVar("workspace_held_lease", default=None)
-        )
+        self._owner_task: asyncio.Task[Any] | None = None
+        self._owner_lease: tuple[str, str, int] | None = None
+        self._held_owner: contextvars.ContextVar[
+            tuple[asyncio.Task[Any], tuple[str, str, int]] | None
+        ] = contextvars.ContextVar("workspace_held_owner", default=None)
 
     def _get_or_create_row(self, db: object, user_id: str) -> WorkspaceLeaseORM:
         row = db.get(WorkspaceLeaseORM, user_id)  # type: ignore[attr-defined]
@@ -178,36 +180,72 @@ class WorkspaceCoordinator:
                     user_id=user_id, account_id=new_account_id, generation=row.generation
                 )
 
+    def _assert_lease_active(self, lease: WorkspaceLease) -> None:
+        with self._db.session() as db:
+            row = db.get(WorkspaceLeaseORM, lease.user_id)
+            if (
+                row is None
+                or row.pending_reset_account_id is not None
+                or row.active_account_id != lease.account_id
+                or row.generation != lease.generation
+            ):
+                raise ScopeIsolationError(
+                    "Workspace lease is stale or blocked by pending reset."
+                )
+
     async def run_fenced_write(
         self,
         lease: WorkspaceLease,
         write_fn: Callable[[], Awaitable[T]],
     ) -> T:
-        """Execute a write only while holding the barrier and matching the durable generation."""
+        """Execute a write only while holding the barrier and matching the durable generation.
+
+        Re-entrant permission is bound strictly to the owning ``asyncio.Task``,
+        active workspace generation, and lifetime of ``self._gate``. Child tasks
+        spawned via ``asyncio.create_task`` have a distinct ``Task`` object and
+        must acquire ``self._gate`` and re-validate the durable lease.
+        """
         lease_key = (lease.user_id, lease.account_id, lease.generation)
+        current_task = asyncio.current_task()
+        inherited_owner = self._held_owner.get()
 
-        async def _check_and_run() -> T:
-            with self._db.session() as db:
-                row = db.get(WorkspaceLeaseORM, lease.user_id)
+        if inherited_owner is not None:
+            inherited_task, inherited_lease = inherited_owner
+            if current_task is inherited_task:
                 if (
-                    row is None
-                    or row.pending_reset_account_id is not None
-                    or row.active_account_id != lease.account_id
-                    or row.generation != lease.generation
+                    not self._gate.locked()
+                    or self._owner_task is not current_task
+                    or self._owner_lease != inherited_lease
                 ):
+                    raise ScopeIsolationError("Workspace re-entrant owner is no longer active.")
+                if inherited_lease != lease_key:
                     raise ScopeIsolationError(
-                        "Workspace lease is stale or blocked by pending reset."
+                        "Cannot re-enter workspace lock with a different lease or during reset."
                     )
-            return await write_fn()
+                self._assert_lease_active(lease)
+                return await write_fn()
 
-        # Allow re-entrant fenced writes in the same task for the same lease
-        # (e.g. LiveStrandsAgentAdapter.run_turn calling MemoryLifecycleService.add_memory).
-        if self._held_lease.get() == lease_key:
-            return await _check_and_run()
+            # ContextVars are copied into child asyncio tasks. Reject an
+            # inherited call while its parent owns the barrier: waiting here
+            # can deadlock if the parent awaits the child task.
+            if (
+                self._gate.locked()
+                and self._owner_task is inherited_task
+                and self._owner_lease == inherited_lease
+            ):
+                raise ScopeIsolationError(
+                    "A child task cannot inherit an active workspace write fence."
+                )
 
         async with self._gate:
-            token = self._held_lease.set(lease_key)
+            self._assert_lease_active(lease)
+            self._owner_task = current_task
+            self._owner_lease = lease_key
+            token = self._held_owner.set((current_task, lease_key)) if current_task is not None else None
             try:
-                return await _check_and_run()
+                return await write_fn()
             finally:
-                self._held_lease.reset(token)
+                if token is not None:
+                    self._held_owner.reset(token)
+                self._owner_task = None
+                self._owner_lease = None

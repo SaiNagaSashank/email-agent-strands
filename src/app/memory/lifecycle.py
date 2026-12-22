@@ -237,6 +237,15 @@ class MemoryLifecycleService:
         with self._db.session() as db:
             return self._configs.list_scoped(db, user_id=user_id, account_id=account_id)
 
+    async def _add_memory_unlocked(
+        self,
+        *,
+        scope: MemoryScope,
+        provider: Any,
+        request: MemoryCreateRequest,
+    ) -> MemoryRecord:
+        return await provider.add_memory(scope, request)
+
     async def add_memory(
         self,
         *,
@@ -269,9 +278,12 @@ class MemoryLifecycleService:
             lease = self._workspace.get_lease(user_id=scope.user_id)  # type: ignore[attr-defined]
             if lease is not None and lease.account_id == scope.account_id:
                 return await self._workspace.run_fenced_write(  # type: ignore[attr-defined]
-                    lease, lambda: provider.add_memory(scope, request)
+                    lease,
+                    lambda: self._add_memory_unlocked(
+                        scope=scope, provider=provider, request=request
+                    ),
                 )
-        return await provider.add_memory(scope, request)
+        return await self._add_memory_unlocked(scope=scope, provider=provider, request=request)
 
     async def search_memories(
         self,
@@ -299,6 +311,16 @@ class MemoryLifecycleService:
             )
         return await provider.search_memories(scope, query, top_k=top_k)
 
+    async def _update_memory_unlocked(
+        self,
+        *,
+        scope: MemoryScope,
+        provider: Any,
+        memory_id: str,
+        request: MemoryUpdateRequest,
+    ) -> MemoryRecord:
+        return await provider.update_memory(scope, memory_id, request)
+
     async def update_memory(
         self,
         *,
@@ -325,9 +347,23 @@ class MemoryLifecycleService:
             lease = self._workspace.get_lease(user_id=scope.user_id)  # type: ignore[attr-defined]
             if lease is not None and lease.account_id == scope.account_id:
                 return await self._workspace.run_fenced_write(  # type: ignore[attr-defined]
-                    lease, lambda: provider.update_memory(scope, memory_id, request)
+                    lease,
+                    lambda: self._update_memory_unlocked(
+                        scope=scope, provider=provider, memory_id=memory_id, request=request
+                    ),
                 )
-        return await provider.update_memory(scope, memory_id, request)
+        return await self._update_memory_unlocked(
+            scope=scope, provider=provider, memory_id=memory_id, request=request
+        )
+
+    async def _delete_memory_unlocked(
+        self,
+        *,
+        scope: MemoryScope,
+        provider: Any,
+        memory_id: str,
+    ) -> bool:
+        return await provider.delete_memory(scope, memory_id)
 
     async def delete_memory(
         self,
@@ -354,9 +390,14 @@ class MemoryLifecycleService:
             lease = self._workspace.get_lease(user_id=scope.user_id)  # type: ignore[attr-defined]
             if lease is not None and lease.account_id == scope.account_id:
                 return await self._workspace.run_fenced_write(  # type: ignore[attr-defined]
-                    lease, lambda: provider.delete_memory(scope, memory_id)
+                    lease,
+                    lambda: self._delete_memory_unlocked(
+                        scope=scope, provider=provider, memory_id=memory_id
+                    ),
                 )
-        return await provider.delete_memory(scope, memory_id)
+        return await self._delete_memory_unlocked(
+            scope=scope, provider=provider, memory_id=memory_id
+        )
 
     async def list_memories(
         self,
