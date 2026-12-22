@@ -13,11 +13,33 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import NAMESPACE_URL, uuid5
 
 from app.memory.base import MemoryProvider
 from app.models.memory import (MemoryCreateRequest,
     MemoryHealthStatus, MemoryRecord, MemoryScope, MemorySearchResult,
     MemoryUpdateRequest, ProviderCapabilities, build_namespace_key)
+
+
+class RetryableMemoryProviderError(RuntimeError):
+    """Provider operation failed without a confirmed durable result."""
+
+    retryable = True
+
+
+class PermanentMemoryProviderError(RuntimeError):
+    """Provider operation cannot succeed again without changing configuration/input."""
+
+    retryable = False
+
+
+def _error_is_permanent(exc: Exception) -> bool:
+    label = f"{type(exc).__name__} {exc}".casefold()
+    return any(marker in label for marker in (
+        "authentication", "accessdenied", "access denied", "unauthorized",
+        "invalid api key", "invalid model", "validationerror", "badrequest",
+        "unsupported model",
+    ))
 
 
 def _validate(scope: MemoryScope, provider: str) -> None:
@@ -41,13 +63,15 @@ class _ProviderBase(MemoryProvider):
     def _scope(self, scope: MemoryScope) -> None:
         _validate(scope, self.provider_name)
 
-    async def _call(self, function: Any, *args: Any, **kwargs: Any) -> Any:
+    async def _call(self, function: Any, *args: Any, deadline: float | None = None,
+                    **kwargs: Any) -> Any:
+        timeout = self._timeout if deadline is None else deadline
         if asyncio.iscoroutinefunction(function):
             task = asyncio.create_task(function(*args, **kwargs))
         else:
             task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
         try:
-            result = await asyncio.wait_for(asyncio.shield(task), self._timeout)
+            result = await asyncio.wait_for(asyncio.shield(task), timeout)
         except asyncio.TimeoutError:
             # `to_thread` cannot stop a running SDK write. Drain it before the
             # timeout reaches the workspace gate so reset cannot race it.
@@ -58,7 +82,7 @@ class _ProviderBase(MemoryProvider):
             raise
         if asyncio.iscoroutine(result):
             async_task = asyncio.create_task(result)
-            try: return await asyncio.wait_for(asyncio.shield(async_task), self._timeout)
+            try: return await asyncio.wait_for(asyncio.shield(async_task), timeout)
             except (asyncio.TimeoutError, asyncio.CancelledError):
                 await async_task
                 raise
@@ -122,7 +146,45 @@ class Mem0MemoryProvider(_ProviderBase):
                 "max_tokens": 256, "provider_override": "anthropic"}},
             "history_db_path": os.getenv("MEM0_HISTORY_DB", str(Path(path) / "history.db")),
         }
-        return cls(Memory.from_config(config), timeout=timeout)
+        memory = Memory.from_config(config)
+        # Mem0 2.2.1 requests JSON mode but silently converts malformed model
+        # output into an empty extraction. Validate the contract at the LLM
+        # boundary and retry only the extraction call, before any vector write.
+        original_generate = memory.llm.generate_response
+
+        def validated_generate(messages: Any, response_format: Any = None, **kwargs: Any) -> Any:
+            if not isinstance(response_format, dict) or response_format.get("type") != "json_object":
+                return original_generate(messages=messages, response_format=response_format, **kwargs)
+            retry_messages = list(messages)
+            last_error: Exception | None = None
+            for attempt in range(3):
+                response = original_generate(messages=retry_messages, response_format=response_format, **kwargs)
+                try:
+                    text = response if isinstance(response, str) else json.dumps(response)
+                    cleaned = text.strip()
+                    if cleaned.startswith("```"):
+                        cleaned = cleaned.strip("`")
+                        if cleaned.lower().startswith("json"):
+                            cleaned = cleaned[4:].strip()
+                    parsed = json.loads(cleaned, strict=False)
+                    if not isinstance(parsed, dict) or not isinstance(parsed.get("memory"), list):
+                        raise ValueError("expected an object containing a memory array")
+                    if any(not isinstance(item, dict) or not isinstance(item.get("text"), str)
+                           or not item["text"].strip() for item in parsed["memory"]):
+                        raise ValueError("memory entries must contain non-empty text")
+                    return cleaned
+                except (TypeError, ValueError, json.JSONDecodeError) as exc:
+                    last_error = exc
+                    if attempt < 2:
+                        retry_messages = [*messages, {"role": "user", "content":
+                            "Your previous extraction response did not match the required JSON schema. "
+                            "Return only a JSON object with a memory array; each item must have non-empty text."}]
+            raise RetryableMemoryProviderError(
+                f"Mem0 Bedrock extraction returned invalid structured output after 3 attempts ({type(last_error).__name__})."
+            ) from last_error
+
+        memory.llm.generate_response = validated_generate
+        return cls(memory, timeout=timeout)
 
     async def add_memory(self, scope: MemoryScope, request: MemoryCreateRequest) -> MemoryRecord:
         self._scope(scope)
@@ -136,12 +198,33 @@ class Mem0MemoryProvider(_ProviderBase):
             found = next((r for r in existing if r.metadata.get("source_id") == source_id), None)
             if found:
                 return found
-            receipt = await self._call(self._memory.add, [{"role": "user", "content": request.content}],
-                user_id=scope.user_id, agent_id="email-assistant", run_id=scope.session_id,
-                metadata=metadata)
+            try:
+                receipt = await self._call(self._memory.add, [{"role": "user", "content": request.content}],
+                    user_id=scope.user_id, agent_id="email-assistant", run_id=scope.session_id,
+                    metadata=metadata)
+            except Exception as exc:
+                # A provider error may happen after a durable vector write.
+                # Check the stable source id before exposing a retryable error.
+                existing = await self.list_memories(scope, limit=10000)
+                found = next((r for r in existing if r.metadata.get("source_id") == source_id), None)
+                if found:
+                    return found
+                if isinstance(exc, RetryableMemoryProviderError):
+                    raise
+                if _error_is_permanent(exc):
+                    raise PermanentMemoryProviderError(
+                        f"Mem0 provider rejected the request permanently ({type(exc).__name__})."
+                    ) from exc
+                raise RetryableMemoryProviderError(
+                    f"Mem0 extraction/write did not confirm a durable result ({type(exc).__name__})."
+                ) from exc
         rows = receipt.get("results", []) if isinstance(receipt, dict) else []
         if not rows or not rows[0].get("id"):
-            raise RuntimeError("Mem0 did not confirm the memory write")
+            existing = await self.list_memories(scope, limit=10000)
+            found = next((r for r in existing if r.metadata.get("source_id") == source_id), None)
+            if found:
+                return found
+            raise RetryableMemoryProviderError("Mem0 returned no confirmed memory for this source id.")
         return self._record(scope, str(rows[0]["id"]), request.content, metadata, request.tags)
 
     async def search_memories(self, scope: MemoryScope, query: str, *, top_k: int = 5) -> list[MemorySearchResult]:
@@ -196,7 +279,16 @@ class Mem0MemoryProvider(_ProviderBase):
 
     async def health_check(self) -> MemoryHealthStatus:
         try:
-            await self._call(self._memory.get_all, top_k=1, timeout=5)
+            # Probe one configured collection only. Mem0's get_all requires
+            # identity filters and would read user memories.
+            store = getattr(self._memory, "vector_store", None)
+            client = getattr(store, "client", None)
+            if client is None or not callable(getattr(client, "collection_exists", None)):
+                raise RuntimeError("Mem0 embedded Qdrant client is unavailable")
+            exists = await self._call(client.collection_exists,
+                collection_name=os.getenv("MEM0_COLLECTION", "email_memories"), deadline=5)
+            if not exists:
+                raise RuntimeError("Mem0 Qdrant collection is unavailable")
             return MemoryHealthStatus(provider_name=self.provider_name, healthy=True, status="ready")
         except Exception as exc:
             return MemoryHealthStatus(provider_name=self.provider_name, healthy=False, status="unavailable", details={"error_type": type(exc).__name__})
@@ -222,30 +314,78 @@ class CogneeMemoryProvider(_ProviderBase):
                 if asyncio.iscoroutine(result): await asyncio.wait_for(result, self._timeout)
 
     @classmethod
-    async def initialize(cls, *, data_root: str, timeout: float = 180) -> "CogneeMemoryProvider":
+    async def initialize(cls, *, data_root: str, timeout: float = 180,
+                         llm_api_key: str | None = None,
+                         embedding_api_key: str | None = None,
+                         llm_model: str = "nvidia.nemotron-super-3-120b",
+                         llm_region: str = "us-east-1",
+                         embedding_model: str = "amazon.titan-embed-text-v2:0",
+                         embedding_region: str = "ap-south-1") -> "CogneeMemoryProvider":
         root = Path(data_root).expanduser().resolve()
         root.mkdir(parents=True, exist_ok=True)
-        os.environ.setdefault("VECTOR_DB_PROVIDER", "lancedb")
-        os.environ.setdefault("GRAPH_DATABASE_PROVIDER", "ladybug")
+        # Cognee otherwise reads the repository .env, which can override
+        # process configuration. Match the proven standalone setup: isolate
+        # Cognee's env-file lookup and pass Bedrock bearer auth to LiteLLM.
+        cognee_env = root / ".env"
+        cognee_env.touch(exist_ok=True)
+        os.environ["COGNEE_ENV_FILE"] = str(cognee_env)
+        os.environ["COGNEE_LOG_FILE"] = "false"
+        os.environ["COGNEE_SKIP_CONNECTION_TEST"] = "true"
+        os.environ["TELEMETRY_DISABLED"] = "1"
+        os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+        os.environ.update({
+            "VECTOR_DB_PROVIDER": "lancedb",
+            "GRAPH_DATABASE_PROVIDER": "ladybug",
+            "ENABLE_BACKEND_ACCESS_CONTROL": "false",
+            "DB_PROVIDER": "sqlite",
+            "DB_PATH": str(root / "db"),
+            "DB_NAME": "email_memory",
+            "SYSTEM_ROOT_DIRECTORY": str(root / "system"),
+            "DATA_ROOT_DIRECTORY": str(root / "data"),
+            "GRAPH_DATABASE_URL": str(root / "graph"),
+            "GRAPH_DATASET_DATABASE_HANDLER": "",
+            "GRAPH_DATABASE_SUBPROCESS_ENABLED": "false",
+            "VECTOR_DB_URL": str(root / "vectors.lance.db"),
+            "VECTOR_DB_SUBPROCESS_ENABLED": "false",
+            "VECTOR_DATASET_DATABASE_HANDLER": "",
+        })
         # The SDK-level ACL relies on a Cognee request/user context that the
         # current app contract does not carry. POC access is guarded by the
         # app's explicit account scope, opaque dataset names and single-process
         # workspace fence. Do not expose the Cognee SDK directly to clients.
-        os.environ.setdefault("ENABLE_BACKEND_ACCESS_CONTROL", "false")
-        os.environ.setdefault("DB_PROVIDER", "sqlite")
-        os.environ.setdefault("DB_PATH", str(root / "db"))
-        os.environ.setdefault("DB_NAME", "email_memory")
-        os.environ.setdefault("SYSTEM_ROOT_DIRECTORY", str(root / "system"))
-        os.environ.setdefault("DATA_ROOT_DIRECTORY", str(root / "data"))
-        os.environ.setdefault("GRAPH_DATABASE_URL", str(root / "graph"))
-        os.environ.setdefault("GRAPH_DATASET_DATABASE_HANDLER", "")
-        os.environ.setdefault("VECTOR_DB_URL", str(root / "vectors.lance.db"))
-        os.environ.setdefault("VECTOR_DATASET_DATABASE_HANDLER", "")
-        os.environ.setdefault("LLM_PROVIDER", "bedrock")
-        os.environ.setdefault("LLM_MODEL", "bedrock/nvidia.nemotron-super-3-120b")
-        os.environ.setdefault("EMBEDDING_PROVIDER", "bedrock")
-        os.environ.setdefault("EMBEDDING_MODEL", "bedrock/amazon.titan-embed-text-v2:0")
-        os.environ.setdefault("EMBEDDING_DIMENSIONS", "1024")
+        os.environ.update({
+            "LLM_PROVIDER": "bedrock",
+            "LLM_MODEL": f"bedrock/{llm_model}",
+            "LLM_API_KEY": llm_api_key or "",
+            "LLM_ARGS": json.dumps({"aws_region_name": llm_region, "num_retries": 0}),
+            "LLM_MAX_COMPLETION_TOKENS": "512",
+            "EMBEDDING_PROVIDER": "bedrock",
+            "EMBEDDING_MODEL": f"bedrock/{embedding_model}",
+            "EMBEDDING_API_KEY": embedding_api_key or "",
+            "EMBEDDING_AWS_REGION": embedding_region,
+            "EMBEDDING_DIMENSIONS": "1024",
+            "EMBEDDING_BATCH_SIZE": "1",
+            "AWS_REGION": llm_region,
+            "AWS_DEFAULT_REGION": llm_region,
+        })
+        if llm_api_key:
+            os.environ["AWS_BEARER_TOKEN_BEDROCK"] = llm_api_key
+        # LiteLLM's Bedrock embedding path otherwise inherits AWS_DEFAULT_REGION
+        # (the LLM region), ignoring Cognee's embedding-specific region setting.
+        # Mirror the verified standalone POC while leaving other models alone.
+        import litellm
+        litellm._cognee_embedding_region = embedding_region
+        if not getattr(litellm, "_cognee_region_wrapper_installed", False):
+            original_aembedding = litellm.aembedding
+
+            async def region_aware_aembedding(*args: Any, **kwargs: Any) -> Any:
+                model = str(kwargs.get("model", ""))
+                if model.startswith("bedrock/amazon.titan-embed-text-v2"):
+                    kwargs["aws_region_name"] = litellm._cognee_embedding_region
+                return await original_aembedding(*args, **kwargs)
+
+            litellm.aembedding = region_aware_aembedding
+            litellm._cognee_region_wrapper_installed = True
         import cognee
         provider = cls(cognee, timeout=timeout)
         return provider
@@ -263,14 +403,24 @@ class CogneeMemoryProvider(_ProviderBase):
     async def add_memory(self, scope: MemoryScope, request: MemoryCreateRequest) -> MemoryRecord:
         dataset = self._dataset(scope); source = str(request.metadata.get("source_id") or hashlib.sha256(request.content.encode()).hexdigest())
         memory_id = hashlib.sha256((dataset + "\0" + source).encode()).hexdigest()[:32]
-        envelope = json.dumps({"content": request.content, "source_id": source,
-            "scope": {"user_id": scope.user_id, "account_id": scope.account_id,
-                      "provider_name": self.provider_name, "namespace_key": scope.namespace_key},
-            "metadata": request.metadata, "tags": request.tags}, ensure_ascii=False)
-        # Cognee's supported V1 public path handles string data reliably on
-        # Windows; DataItem literal_text currently triggers a tokenizer path
-        # that cannot resolve Bedrock Titan's model name in Cognee 1.6.14.
-        await self._call(self._sdk.add, envelope, dataset_name=dataset, data_cache=False)
+        from cognee.tasks.ingestion.data_item import DataItem
+        # Keep the email body as plain text for graph extraction. Store source
+        # provenance in Cognee's supported external_metadata field rather than
+        # embedding a JSON envelope into the text given to the graph builder.
+        item = DataItem(
+            data=request.content,
+            data_id=uuid5(NAMESPACE_URL, f"{dataset}:{source}"),
+            external_metadata={
+                **request.metadata,
+                "source_id": source,
+                "tags": request.tags,
+                "user_id": scope.user_id,
+                "account_id": scope.account_id,
+                "provider_name": self.provider_name,
+                "namespace_key": scope.namespace_key,
+            },
+        )
+        await self._call(self._sdk.add, item, dataset_name=dataset, data_cache=False)
         await self._call(self._sdk.cognify, datasets=[dataset], data_cache=False)
         return self._record(scope, memory_id, request.content, {**request.metadata, "source_id": source}, request.tags)
 
@@ -323,7 +473,7 @@ class CogneeMemoryProvider(_ProviderBase):
 
     async def health_check(self) -> MemoryHealthStatus:
         try:
-            await self._call(self._sdk.datasets.list_datasets, timeout=10)
+            await self._call(self._sdk.datasets.list_datasets, deadline=10)
             return MemoryHealthStatus(provider_name=self.provider_name, healthy=True, status="ready")
         except Exception as exc:
             return MemoryHealthStatus(provider_name=self.provider_name, healthy=False, status="unavailable", details={"error_type": type(exc).__name__})

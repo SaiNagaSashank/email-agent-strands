@@ -62,16 +62,30 @@ class AppContainer:
         """Initialize live Cognee and Mem0 providers when MEMORY_PROVIDER_MODE=live."""
         if self.settings.memory_provider_mode != "live":
             return
-        os.environ.setdefault("BEDROCK_MODEL_ID", self.settings.bedrock_llm_model_id)
-        os.environ.setdefault("BEDROCK_REGION", self.settings.aws_default_region)
-        os.environ.setdefault("TITAN_EMBEDDING_MODEL", self.settings.bedrock_embedding_model_id)
-        os.environ.setdefault("TITAN_REGION", self.settings.bedrock_embedding_region)
-        os.environ.setdefault("MEM0_QDRANT_PATH", self.settings.mem0_qdrant_path)
-        os.environ.setdefault("MEM0_COLLECTION", self.settings.mem0_collection)
+        os.environ.update({
+            "BEDROCK_MODEL_ID": self.settings.bedrock_llm_model_id,
+            "BEDROCK_REGION": self.settings.aws_default_region,
+            "TITAN_EMBEDDING_MODEL": self.settings.bedrock_embedding_model_id,
+            "TITAN_REGION": self.settings.bedrock_embedding_region,
+            "MEM0_QDRANT_PATH": self.settings.mem0_qdrant_path,
+            "MEM0_COLLECTION": self.settings.mem0_collection,
+            "MEM0_DIR": os.path.join(self.settings.mem0_qdrant_path, ".mem0"),
+            "MEM0_HISTORY_DB": os.path.join(self.settings.mem0_qdrant_path, "history.db"),
+        })
 
         from app.integrations.live.providers import CogneeMemoryProvider, Mem0MemoryProvider
 
-        cognee = await CogneeMemoryProvider.initialize(data_root=self.settings.cognee_data_root)
+        cognee = await CogneeMemoryProvider.initialize(
+            data_root=self.settings.cognee_data_root,
+            llm_api_key=(self.settings.aws_bearer_token_bedrock.get_secret_value()
+                         if self.settings.aws_bearer_token_bedrock else None),
+            embedding_api_key=(self.settings.bedrock_embedding_api_key.get_secret_value()
+                               if self.settings.bedrock_embedding_api_key else None),
+            llm_model=self.settings.bedrock_llm_model_id,
+            llm_region=self.settings.aws_default_region,
+            embedding_model=self.settings.bedrock_embedding_model_id,
+            embedding_region=self.settings.bedrock_embedding_region,
+        )
         mem0 = Mem0MemoryProvider.from_env()
         self.memory_registry.replace(cognee)
         self.memory_registry.replace(mem0)
@@ -194,8 +208,11 @@ def build_container(settings: Settings) -> AppContainer:
             email_sync=email_sync,
         )
     elif settings.agent_provider_mode == "live":
-        os.environ.setdefault("BEDROCK_MODEL_ID", settings.bedrock_llm_model_id)
-        os.environ.setdefault("BEDROCK_REGION", settings.aws_default_region)
+        os.environ["BEDROCK_MODEL_ID"] = settings.bedrock_llm_model_id
+        os.environ["BEDROCK_REGION"] = settings.aws_default_region
+        os.environ["AWS_DEFAULT_REGION"] = settings.aws_default_region
+        if settings.aws_bearer_token_bedrock:
+            os.environ["AWS_BEARER_TOKEN_BEDROCK"] = settings.aws_bearer_token_bedrock.get_secret_value()
         from app.integrations.live.agent import StrandsAgentService
 
         inner = StrandsAgentService.from_bedrock(
