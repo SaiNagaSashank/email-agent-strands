@@ -75,6 +75,113 @@ while True:
     return script
 
 
+class _TerminationRefusedProcess:
+    """Deterministically model an OS process that ignores every stop request."""
+
+    pid = 73123
+    returncode = None
+    stdin = None
+
+    def terminate(self) -> None:
+        raise OSError("injected terminate failure")
+
+    def kill(self) -> None:
+        raise OSError("injected kill failure")
+
+    async def wait(self) -> int:
+        raise OSError("injected process exit could not be observed")
+
+
+@pytest.mark.asyncio
+async def test_force_stop_does_not_forget_process_without_exit_confirmation(tmp_path: Path) -> None:
+    provider = CogneeSubprocessProvider(
+        CogneeWorkerConfig(
+            data_root=str(tmp_path / "unconfirmed"),
+            llm_api_key=None,
+            embedding_api_key=None,
+            llm_model="m",
+            llm_region="us-east-1",
+            embedding_model="e",
+            embedding_region="ap-south-1",
+        )
+    )
+    proc = _TerminationRefusedProcess()
+    provider._process = proc  # type: ignore[assignment]
+
+    with pytest.raises(RuntimeError, match="Could not confirm"):
+        await provider._force_stop_locked()
+
+    assert provider._process is proc
+    assert provider.confirm_handles_released() is False
+
+
+@pytest.mark.asyncio
+async def test_close_failure_keeps_unconfirmed_worker_and_blocks_reopen(tmp_path: Path) -> None:
+    provider = CogneeSubprocessProvider(
+        CogneeWorkerConfig(
+            data_root=str(tmp_path / "unconfirmed-close"),
+            llm_api_key=None,
+            embedding_api_key=None,
+            llm_model="m",
+            llm_region="us-east-1",
+            embedding_model="e",
+            embedding_region="ap-south-1",
+        )
+    )
+    proc = _TerminationRefusedProcess()
+    provider._process = proc  # type: ignore[assignment]
+
+    with pytest.raises(RuntimeError):
+        await provider.close()
+
+    assert provider._process is proc
+    assert provider.confirm_handles_released() is False
+    assert provider.lifecycle_state == ManagedProviderState.FAILED
+    provider._quiesced = False
+    with pytest.raises(RuntimeError, match="may still be running"):
+        await provider._start_locked()
+    assert provider._process is proc
+    with pytest.raises(RuntimeError, match="process reference retained"):
+        await provider.reopen()
+
+
+@pytest.mark.asyncio
+async def test_force_stop_clears_process_only_after_kill_exit_is_confirmed(tmp_path: Path) -> None:
+    class KilledProcess:
+        pid = 73124
+        returncode = None
+        stdin = None
+
+        def terminate(self) -> None:
+            raise OSError("injected terminate failure")
+
+        def kill(self) -> None:
+            self.returncode = 137
+
+        async def wait(self) -> int:
+            if self.returncode is None:
+                raise OSError("process is still running")
+            return self.returncode
+
+    provider = CogneeSubprocessProvider(
+        CogneeWorkerConfig(
+            data_root=str(tmp_path / "confirmed"),
+            llm_api_key=None,
+            embedding_api_key=None,
+            llm_model="m",
+            llm_region="us-east-1",
+            embedding_model="e",
+            embedding_region="ap-south-1",
+        )
+    )
+    provider._process = KilledProcess()  # type: ignore[assignment]
+
+    await provider._force_stop_locked()
+
+    assert provider._process is None
+    assert provider.confirm_handles_released() is True
+
+
 @pytest.mark.asyncio
 async def test_worker_quiesce_close_file_replace_reopen_and_generation_fence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -189,8 +189,14 @@ class CogneeSubprocessProvider(MemoryProvider):
     async def _start_locked(self) -> None:
         if self._quiesced:
             raise ConflictError("Cognee worker is quiesced and cannot be started during maintenance")
-        if self._process is not None and self._process.returncode is None and self._state == ManagedProviderState.READY:
-            return
+        if self._process is not None:
+            if self._process.returncode is None:
+                if self._state == ManagedProviderState.READY:
+                    return
+                raise RuntimeError(
+                    "Cognee worker may still be running; refusing to replace an unconfirmed process"
+                )
+            self._process = None
         self._state = ManagedProviderState.STARTING
         logger.info("cognee_worker_spawning", data_root=self._config.data_root)
         env = os.environ.copy()
@@ -269,16 +275,31 @@ class CogneeSubprocessProvider(MemoryProvider):
         if proc.returncode is None:
             try:
                 proc.terminate()
-                await asyncio.wait_for(proc.wait(), timeout=5.0)
             except Exception:
+                # The process may have exited concurrently with terminate().
+                # Only wait()/returncode can establish that fact.
+                pass
+            try:
+                await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=5.0)
+            except Exception:
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
                 try:
-                    proc.kill()
-                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                    await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=5.0)
                 except Exception:
                     pass
+        if proc.returncode is None:
+            self._state = ManagedProviderState.FAILED
+            raise RuntimeError(
+                "Could not confirm Cognee worker process termination; process reference retained"
+            )
         if proc.stdin is not None and not proc.stdin.is_closing():
             proc.stdin.close()
-        self._process = None
+        if self._process is proc:
+            self._process = None
 
     async def close(self) -> None:
         """Quiesce, drain in-flight calls, shut down worker, and confirm OS exit."""
