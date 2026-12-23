@@ -68,7 +68,7 @@ class Settings(BaseSettings):
     database_url: str = Field(default="sqlite:///./data/app.sqlite3", min_length=1)
 
     # Memory provider selection (Step 1 defaults to mock providers)
-    default_memory_provider: str = Field(default="mock_cognee", min_length=1)
+    default_memory_provider: str = Field(default="cognee", min_length=1)
     enable_live_memory_providers: bool = Field(default=False)
     agent_provider_mode: Literal["mock", "live", "unavailable"] = Field(default="mock")
     memory_provider_mode: Literal["mock", "live", "unavailable"] = Field(default="mock")

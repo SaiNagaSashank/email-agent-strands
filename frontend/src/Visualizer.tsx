@@ -131,6 +131,10 @@ export default function Visualizer({
   }, []);
   useEffect(() => {
     const request = new AbortController();
+    if (!["cognee", "mem0"].includes(provider)) {
+      fail(true);
+      return () => request.abort();
+    }
     const timer = setTimeout(async () => {
       try {
         const result = await api.listMemoryItems(
@@ -231,7 +235,7 @@ export default function Visualizer({
         </div>
       ) : error ? (
         <div role="alert" className="empty">
-          Could not load scoped memories.
+          {!["cognee", "mem0"].includes(provider) ? "No live memory provider is selected for this account. Choose Cognee or Mem0." : "Could not load scoped memories."}
           <button onClick={refresh}>Retry</button>
         </div>
       ) : !rows ? (

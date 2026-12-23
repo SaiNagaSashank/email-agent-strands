@@ -268,16 +268,9 @@ export function Assistant({
             />
             <div className="row">
               <small>
-                {w.providersStatus?.agent.mode === "live"
-                  ? "Live"
-                  : w.providersStatus?.agent.mode === "mock"
-                    ? "Simulated"
-                    : "Unavailable"}{" "}
+                {w.providersStatus?.agent.mode === "live" ? "Live" : "Unavailable"}{" "}
                 ·{" "}
-                {w.activeAccount?.active_memory_provider
-                  .replace("mock_", "")
-                  .replace("cognee", "Cognee")
-                  .replace("mem0", "Mem0")}
+                {w.activeAccount?.active_memory_provider === "cognee" ? "Cognee" : w.activeAccount?.active_memory_provider === "mem0" ? "Mem0" : "No live memory provider selected"}
               </small>
               <i />
               {w.streamAbort ? (

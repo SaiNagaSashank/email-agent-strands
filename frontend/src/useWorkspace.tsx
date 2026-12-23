@@ -62,8 +62,6 @@ export function useWorkspace() {
   });
   const [chatInput, setChatInput] = useState("");
 
-  const [newLabel, setNewLabel] = useState("");
-  const [newEmail, setNewEmail] = useState("");
   const [accountModal, setAccountModal] = useState<{
     mode: "reconnect" | "remove";
     account: ConnectedAccount;
@@ -224,19 +222,6 @@ export function useWorkspace() {
             "strands_auth_session",
             JSON.stringify({ user: activeUser, accessToken: token }),
           );
-          if (
-            pStatus.agent.mode === "mock" &&
-            !connInfo.gmail_oauth_configured
-          ) {
-            const acctA = await api.connectAccount(token, {
-              display_label: "Work Gmail (Simulated)",
-              email: "work@enterprise.example",
-              provider: "mock_gmail",
-              memory_provider: "mock_cognee",
-            });
-            await api.syncEmails(token, acctA.account_id);
-            allAccounts = await api.listAccounts(token);
-          }
         }
 
         if (cancelled) return;
@@ -298,7 +283,7 @@ export function useWorkspace() {
           }
         }
 
-        const firstActive = allAccounts.find((a) => a.status === "active");
+        const firstActive = allAccounts.find((a) => a.status === "active" && a.provider === "gmail");
         if (firstActive) {
           setActiveAccountId(firstActive.account_id);
           await loadAccountScope(token, firstActive);
@@ -317,29 +302,11 @@ export function useWorkspace() {
   }, [loadAccountScope]);
 
   const handleSelectAccount = async (acct: ConnectedAccount) => {
-    if (!accessToken || acct.status !== "active") return;
+    if (!accessToken || acct.status !== "active" || acct.provider !== "gmail") return;
     setErrorMsg(null);
     await api.switchAccount(accessToken, acct.account_id);
     setActiveAccountId(acct.account_id);
     await loadAccountScope(accessToken, acct);
-  };
-
-  const handleConnectMockAccount = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!accessToken || !newLabel.trim()) return;
-    setErrorMsg(null);
-    const created = await api.connectAccount(accessToken, {
-      display_label: newLabel.trim(),
-      email: newEmail.trim() || undefined,
-      provider: "mock_gmail",
-      memory_provider: "mock_cognee",
-    });
-    await api.syncEmails(accessToken, created.account_id);
-    setNewLabel("");
-    setNewEmail("");
-    setAccounts(await api.listAccounts(accessToken));
-    setActiveAccountId(created.account_id);
-    await loadAccountScope(accessToken, created);
   };
 
   const handleConnectGmail = async () => {
@@ -457,6 +424,14 @@ export function useWorkspace() {
     e.preventDefault();
     if (!accessToken || !activeAccountId || !chatInput.trim())
       return;
+    if (providersStatus?.agent.mode !== "live") {
+      setErrorMsg(providersStatus?.agent.reason || `Live assistant unavailable (${providersStatus?.agent.status || "not ready"}).`);
+      return;
+    }
+    if (!["cognee", "mem0"].includes(activeAccount?.active_memory_provider || "")) {
+      setErrorMsg("Select Cognee or Mem0 before starting an assistant turn.");
+      return;
+    }
     const rev = epoch.current;
     let finished = false;
     if (streamAbort) return;
@@ -1110,11 +1085,6 @@ export function useWorkspace() {
     handleConnectGmail,
     gmailConfigured,
     gmailAuthStatus,
-    newEmail,
-    setNewEmail,
-    newLabel,
-    setNewLabel,
-    handleConnectMockAccount,
     handleSelectAccount,
     errorMsg,
     setErrorMsg,

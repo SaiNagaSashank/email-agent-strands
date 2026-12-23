@@ -4,22 +4,24 @@ import { api } from "./api";
 import type { MemoryItem } from "./types";
 import { RefreshCw, Search, Mail } from "lucide-react";
 export function Provider({ w }: { w: Workspace }) {
+  const names = ["cognee", "mem0"];
   return (
     <select
       aria-label="Memory provider"
       disabled={!!w.streamAbort || w.syncInProgress}
-      value={w.activeAccount?.active_memory_provider}
+      value={["cognee", "mem0"].includes(w.activeAccount?.active_memory_provider || "") ? w.activeAccount?.active_memory_provider : ""}
       onChange={(e) => w.handleSwitchProvider(e.target.value)}
     >
-      {w.providers.map((p) => {
-        const s = w.providersStatus?.memory[p.provider_name];
+      <option value="">Select live provider</option>
+      {names.map((name) => {
+        const s = w.providersStatus?.memory[name];
         return (
           <option
             disabled={!s?.ready}
-            key={p.provider_name}
-            value={p.provider_name}
+            key={name}
+            value={name}
           >
-            {p.provider_name} · {s?.ready ? s.mode : "Unavailable"}
+            {name === "cognee" ? "Cognee" : "Mem0"} · {s?.ready ? s.mode : s?.status || "Unavailable"}
           </option>
         );
       })}
@@ -46,6 +48,11 @@ function Memory({
     set(true);
     select(undefined);
     list([]);
+    if (!["cognee", "mem0"].includes(p)) {
+      tell("This account has no live memory provider selected. Choose Cognee or Mem0 before reading memories.");
+      set(false);
+      return;
+    }
     try {
       list(
         q.trim()
@@ -209,15 +216,15 @@ export function Tools({
           <section>
             <h3>Accounts</h3>
             {w.accounts
-              .filter((x) => ["active", "disconnected"].includes(x.status))
+              .filter((x) => x.provider === "gmail" && ["active", "disconnected"].includes(x.status))
               .map((x) => (
                 <div className="row" key={x.account_id}>
                   <div className="grow">
                     <b>{x.display_label}</b>
                     <small>
-                      {x.email} ·{" "}
-                      {x.provider === "gmail" ? "Read-only Gmail" : "Synthetic"}{" "}
-                      · {x.status}
+                      {x.email} Â·{" "}
+                      Read-only Gmail{" "}
+                      Â· {x.status}
                     </small>
                   </div>
                   {x.status === "active" ? (
@@ -268,9 +275,9 @@ export function Tools({
           </section>
           <section>
             <h3>Service status</h3>
-            <p>Frontend SHA · {__BUILD_ID__}</p>
-            <p>Backend SHA · {String(w.healthInfo?.commit_sha || "unknown")}</p>
-            <p>Application version · {String(w.healthInfo?.version || "unknown")}</p>
+            <p>Frontend SHA Â· {__BUILD_ID__}</p>
+            <p>Backend SHA Â· {String(w.healthInfo?.commit_sha || "unknown")}</p>
+            <p>Application version Â· {String(w.healthInfo?.version || "unknown")}</p>
             <p>
               Assistant ? {w.providersStatus?.agent.mode} ?{" "}
               {w.providersStatus?.agent.status}
@@ -280,10 +287,11 @@ export function Tools({
               {w.providersStatus?.object_storage?.provider || "Unavailable"} ?{" "}
               {w.providersStatus?.object_storage?.status}
             </p>
-            {Object.entries(w.providersStatus?.memory || {}).map(
+            {Object.entries(w.providersStatus?.memory || {}).filter(([name]) => ["cognee", "mem0"].includes(name)).map(
               ([name, s]) => (
                 <p key={name}>
                   {name} ? {s.mode} ? {s.ready ? "Ready" : "Unavailable"}
+                  {!s.ready && typeof s.details?.reason === "string" ? ` — ${s.details.reason}` : ""}
                 </p>
               ),
             )}
@@ -313,31 +321,6 @@ export function Tools({
               Allow AWS Bedrock to process Gmail content
             </label>
           </section>
-          <section>
-            <details>
-              <summary>Developer · Synthetic accounts</summary>
-              <form
-                className="row"
-                onSubmit={(e) => w.run(() => w.handleConnectMockAccount(e))}
-              >
-                <input
-                  required
-                  aria-label="Account label"
-                  placeholder="Account label"
-                  value={w.newLabel}
-                  onChange={(e) => w.setNewLabel(e.target.value)}
-                />
-                <input
-                  type="email"
-                  aria-label="Synthetic email"
-                  placeholder="Email (optional)"
-                  value={w.newEmail}
-                  onChange={(e) => w.setNewEmail(e.target.value)}
-                />
-                <button disabled={locked}>Add synthetic account</button>
-              </form>
-            </details>
-          </section>
         </>
       ) : page === "Archived Workspaces" ? (
         <>
@@ -351,10 +334,10 @@ export function Tools({
             .map((s) => (
               <section key={s.snapshot_id}>
                 <h3>{s.display_label}</h3>
-                {s.email} · {new Date(s.created_at).toLocaleString()} ·{" "}
+                {s.email} Â· {new Date(s.created_at).toLocaleString()} Â·{" "}
                 {Math.ceil(s.size_bytes / 1024)} KB
                 <p>
-                  {s.status} · {s.progress_stage?.replaceAll("_", " ")}{" "}
+                  {s.status} Â· {s.progress_stage?.replaceAll("_", " ")}{" "}
                   {s.error_message}
                 </p>
                 <button
@@ -396,7 +379,7 @@ export function Tools({
                   ? cov.processed +
                     " of " +
                     cov.available +
-                    " indexed · " +
+                    " indexed Â· " +
                     cov.pending +
                     " pending"
                   : "Coverage unavailable"}
@@ -412,7 +395,7 @@ export function Tools({
                   }
                 }}
               >
-                {busy ? "Indexing…" : "Index missing emails"}
+                {busy ? "Indexingâ€¦" : "Index missing emails"}
               </button>
             </div>
           </section>
@@ -423,25 +406,25 @@ export function Tools({
               <section>
                 <h3>Inbox availability</h3>
                 <p>
-                  {c?.coverage_label || "No checkpoint"} ·{" "}
-                  {c?.stage?.replaceAll("_", " ") || "Idle"} ·{" "}
+                  {c?.coverage_label || "No checkpoint"} Â·{" "}
+                  {c?.stage?.replaceAll("_", " ") || "Idle"} Â·{" "}
                   {w.gmailAuthStatus}
                 </p>
                 <p>
-                  {c?.emails_synced ?? "—"} fetched · {cov?.available ?? "—"}{" "}
-                  available for local search · {c?.failed_count ?? "—"} sync
+                  {c?.emails_synced ?? "â€”"} fetched Â· {cov?.available ?? "â€”"}{" "}
+                  available for local search Â· {c?.failed_count ?? "â€”"} sync
                   failures
                 </p>
-                <button disabled={locked} onClick={w.handleSyncNow}>
+                <button disabled={locked || !["cognee", "mem0"].includes(p || "")} onClick={w.handleSyncNow}>
                   <RefreshCw />
-                  {w.syncInProgress ? "Syncing…" : "Sync next batch"}
+                  {w.syncInProgress ? "Syncingâ€¦" : "Sync next batch"}
                 </button>
                 <button onClick={() => w.run(w.refreshInbox)}>Refresh</button>
               </section>
-              {w.ingestionCoverage.map((x) => (
+              {w.ingestionCoverage.filter((x) => ["cognee", "mem0"].includes(x.provider_name)).map((x) => (
                 <section key={x.provider_name}>
                   <h3>
-                    {x.provider_name} ·{" "}
+                    {x.provider_name} Â·{" "}
                     {w.providersStatus?.memory[x.provider_name]?.status}
                   </h3>
                   {x.available > 0 && (
@@ -452,10 +435,10 @@ export function Tools({
                     />
                   )}
                   <p>
-                    {x.processed} indexed · {x.pending} pending ·{" "}
-                    {x.failed_count ?? "—"} failed batches ·{" "}
-                    {x.retried_count ?? "—"} retries ·{" "}
-                    {x.artifacts_stored ?? "—"} artifacts
+                    {x.processed} indexed Â· {x.pending} pending Â·{" "}
+                    {x.failed_count ?? "â€”"} failed batches Â·{" "}
+                    {x.retried_count ?? "â€”"} retries Â·{" "}
+                    {x.artifacts_stored ?? "â€”"} artifacts
                   </p>
                 </section>
               ))}
