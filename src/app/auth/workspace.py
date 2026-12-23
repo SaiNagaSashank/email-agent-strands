@@ -73,6 +73,8 @@ class WorkspaceCoordinator:
                     "workspace_state": "active",
                     "operation_stage": None,
                     "operation_error": None,
+                    "recovery_status": None,
+                    "recovery_cause": None,
                 }
             return {
                 "user_id": user_id,
@@ -83,6 +85,23 @@ class WorkspaceCoordinator:
                 "workspace_state": row.workspace_state,
                 "operation_stage": row.operation_stage,
                 "operation_error": row.operation_error,
+                "recovery_status": (
+                    row.operation_stage
+                    if row.operation_stage in {
+                        "provider_shutdown_failed", "file_lock_detected", "installation_failed",
+                        "rollback_pending", "recovery_completed", "provider_readiness_failed",
+                        "restore_recovery_required",
+                    }
+                    else None
+                ),
+                "recovery_cause": (
+                    row.operation_error
+                    if row.operation_stage in {
+                        "provider_shutdown_failed", "file_lock_detected", "installation_failed",
+                        "rollback_pending", "provider_readiness_failed", "restore_recovery_required",
+                    }
+                    else None
+                ),
             }
 
     def set_workspace_operation(

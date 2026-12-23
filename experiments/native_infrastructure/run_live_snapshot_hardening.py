@@ -142,8 +142,8 @@ def _seed_extra_emails(
                     external_attachment_id=f"{account_id}_extra_att_{idx}",
                     filename=f"benchmark-{idx}.txt",
                     content_type="text/plain",
-                    size_bytes=48,
-                    data=f"BENCH-{idx:03d} payload for {run_id}".encode("utf-8"),
+                    size_bytes=len(f"BENCH-{idx:03d} payload for {run_id}".encode("utf-8")),
+                    content_bytes=f"BENCH-{idx:03d} payload for {run_id}".encode("utf-8"),
                 )
             ],
         )

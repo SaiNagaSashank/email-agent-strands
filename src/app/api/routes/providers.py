@@ -15,7 +15,7 @@ async def providers_status(
 ) -> dict[str, object]:
     """Report independent readiness and mode for agent, memory, storage, and email providers."""
     agent_health = await container.orchestrator.health_check()
-    memory_health = await container.memory_registry.health_checks()
+    memory_health = await container.memory_health_checks()
     storage_health = await container.storage.health_check()
 
     return {

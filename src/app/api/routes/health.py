@@ -36,7 +36,7 @@ async def readiness(
         db_error = "database_unreachable"
 
     storage_health = await container.storage.health_check()
-    provider_health = await container.memory_registry.health_checks()
+    provider_health = await container.memory_health_checks()
 
     default_provider_health = provider_health.get(container.settings.default_memory_provider)
     default_provider_ok = bool(default_provider_health and default_provider_health.healthy)

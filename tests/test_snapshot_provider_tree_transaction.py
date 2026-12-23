@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import ctypes
 import os
 from pathlib import Path
+from ctypes import wintypes
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,6 +13,29 @@ from app.auth import snapshots
 from app.api.main import create_app
 from app.config import Settings
 from fastapi.testclient import TestClient
+
+
+def _hold_windows_file_without_delete_sharing(path: Path):
+    """Open a real Windows handle that denies rename/replace until closed."""
+    if os.name != "nt":
+        pytest.skip("Windows file sharing semantics are required")
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    create_file.restype = wintypes.HANDLE
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+    handle = create_file(
+        str(path), 0x80000000, 0x00000003, None, 3, 0x00000080, None
+    )
+    invalid = ctypes.c_void_p(-1).value
+    if handle == invalid:
+        raise OSError(ctypes.get_last_error(), "CreateFileW failed for lock test")
+    return lambda: close_handle(handle)
 
 
 def _restore_test_client(tmp_path: Path):
@@ -293,6 +319,7 @@ async def test_provider_reopen_failure_rolls_back_before_reopening(tmp_path: Pat
         assert status["active_account_id"] is None
         assert status["workspace_state"] == "failed"
     finally:
+        container.memory_registry._providers.pop("cognee", None)
         client.__exit__(None, None, None)
 
 
@@ -321,4 +348,158 @@ async def test_sqlite_restore_failure_rolls_back_provider_trees(tmp_path: Path) 
         assert container.workspace.get_workspace_status(user_id=user["user_id"])["active_account_id"] is None
     finally:
         client.__exit__(None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_windows_locked_provider_fails_closed_then_recovers_idempotently(tmp_path: Path) -> None:
+    client, container = _restore_test_client(tmp_path)
+    close_lock = None
+    try:
+        user, account, archived, hashes = await _archive_provider_trees(client, container, tmp_path)
+        active_file = tmp_path / "cognee" / "graph.db"
+        previous_generation = container.workspace.get_workspace_status(user_id=user["user_id"])["generation"]
+        close_lock = _hold_windows_file_without_delete_sharing(active_file)
+
+        with pytest.raises(Exception, match="Workspace restore failed"):
+            await container.snapshots.restore_workspace(
+                user_id=user["user_id"], snapshot_id=archived["snapshot_id"]
+            )
+
+        journals = list(tmp_path.glob(".cognee.*.restore-journal.json"))
+        assert len(journals) == 1
+        journal = snapshots._read_provider_transaction_journal(
+            journals[0], expected_destination=tmp_path / "cognee"
+        )
+        assert journal.backup is not None and journal.backup.is_dir()
+        assert snapshots._provider_tree_inventory(journal.backup) == journal.original_inventory
+        assert hashlib.sha256(active_file.read_bytes()).hexdigest() == hashes["cognee"]
+
+        status = container.workspace.get_workspace_status(user_id=user["user_id"])
+        assert status["active_account_id"] is None
+        assert status["workspace_state"] == "failed"
+        assert status["operation_stage"] == "rollback_pending"
+        assert status["recovery_status"] == "rollback_pending"
+        assert status["recovery_cause"] == "file_lock_detected"
+        assert status["generation"] > previous_generation
+        assert container.accounts.get_account(
+            user_id=user["user_id"], account_id=account.account_id
+        ).status.value == "archived"
+        auth = {"Authorization": f"Bearer {user['access_token']}", "X-Account-Id": account.account_id}
+        status_response = client.get("/api/v1/accounts/workspace-status", headers=auth)
+        assert status_response.status_code == 200
+        assert status_response.json()["recovery_status"] == "rollback_pending"
+        assert status_response.json()["recovery_cause"] == "file_lock_detected"
+        assert client.get("/api/v1/email/threads", headers=auth).status_code == 403
+
+        # Health APIs must not probe providers while the durable rollback is pending.
+        health = await container.memory_health_checks()
+        assert health
+        assert all(not item.healthy for item in health.values())
+        assert journals[0].exists()
+        assert journal.backup and journal.backup.exists()
+    finally:
+        if close_lock is not None:
+            close_lock()
+
+    try:
+        recovered = await container.snapshots.recover_provider_install_transactions()
+        assert recovered["rolled_back"] == 1
+        assert hashlib.sha256(active_file.read_bytes()).hexdigest() == hashes["cognee"]
+        status = container.workspace.get_workspace_status(user_id=user["user_id"])
+        assert status["recovery_status"] == "recovery_completed"
+        assert status["active_account_id"] is None
+        assert not list(tmp_path.glob(".cognee.*.restore-journal.json"))
+
+        repeated = await container.snapshots.recover_provider_install_transactions()
+        assert repeated == {"rolled_back": 0, "committed_cleanup": 0, "recovery_required": 0}
+    finally:
+        client.__exit__(None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_provider_shutdown_failure_does_not_mutate_original_files(tmp_path: Path) -> None:
+    client, container = _restore_test_client(tmp_path)
+    try:
+        user, account, archived, hashes = await _archive_provider_trees(client, container, tmp_path)
+
+        async def no_op_reopen():
+            return None
+
+        class ShutdownFailure:
+            capabilities = SimpleNamespace(is_mock=False)
+
+            async def close(self):
+                raise OSError("provider shutdown timeout")
+
+        container.memory_registry._providers["cognee"] = ShutdownFailure()
+        container.snapshots._reinit_providers_fn = no_op_reopen
+        with pytest.raises(Exception, match="Workspace restore failed"):
+            await container.snapshots.restore_workspace(
+                user_id=user["user_id"], snapshot_id=archived["snapshot_id"]
+            )
+
+        for provider, path in (("cognee", tmp_path / "cognee" / "graph.db"),
+                               ("mem0", tmp_path / "mem0" / "qdrant.db")):
+            assert hashlib.sha256(path.read_bytes()).hexdigest() == hashes[provider]
+        assert not list(tmp_path.glob(".cognee.*.restore-journal.json"))
+        status = container.workspace.get_workspace_status(user_id=user["user_id"])
+        assert status["active_account_id"] is None
+        assert status["recovery_status"] == "provider_shutdown_failed"
+        assert container.accounts.get_account(
+            user_id=user["user_id"], account_id=account.account_id
+        ).status.value == "archived"
+    finally:
+        container.memory_registry._providers.pop("cognee", None)
+        client.__exit__(None, None, None)
+
+
+def test_application_restart_recovers_pending_journal_before_provider_startup(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source, active = tmp_path / "stage", tmp_path / "active"
+    source.mkdir()
+    active.mkdir()
+    old_hash = _write(active / "graph.db", b"old durable graph")
+    _write(source / "graph.db", b"snapshot graph")
+    real_replace = os.replace
+
+    def terminate_install(src, dst):
+        source_path, target_path = Path(src), Path(dst)
+        if source_path == active and target_path.name.endswith("restore-displaced"):
+            raise PermissionError("Windows directory lock")
+        if source_path.name.endswith("restore-tmp") and target_path == active / "graph.db":
+            raise SystemExit("terminate process after journal is durable")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(snapshots.os, "replace", terminate_install)
+    with pytest.raises(SystemExit):
+        snapshots._install_provider_trees(
+            {"cognee": source}, {"cognee": active}, operation_id="startup-recovery"
+        )
+    monkeypatch.setattr(snapshots.os, "replace", real_replace)
+    assert list(tmp_path.glob(".active.*.restore-journal.json"))
+
+    from app.api import main as api_main
+
+    settings = Settings(
+        database_url=f"sqlite:///{(tmp_path / 'startup.sqlite3').as_posix()}",
+        ingestion_ledger_path=str(tmp_path / "startup-ledger.sqlite3"),
+        agent_provider_mode="mock",
+        memory_provider_mode="mock",
+        object_storage_mode="mock",
+        default_memory_provider="mock_cognee",
+        allow_live_llm_for_gmail=False,
+        app_secret_key="synthetic-startup-recovery-key",
+    )
+    real_build_container = api_main.build_container
+
+    def build_with_recovery_root(app_settings):
+        container = real_build_container(app_settings)
+        container.snapshots._cognee_data_root = str(active)
+        return container
+
+    monkeypatch.setattr(api_main, "build_container", build_with_recovery_root)
+    with TestClient(create_app(settings)):
+        assert hashlib.sha256((active / "graph.db").read_bytes()).hexdigest() == old_hash
+        assert not list(tmp_path.glob(".active.*.restore-journal.json"))
 

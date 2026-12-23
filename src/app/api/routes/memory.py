@@ -22,7 +22,7 @@ async def list_providers(
 async def provider_health(
     container: AppContainer = Depends(get_container),
 ) -> dict[str, dict[str, object]]:
-    statuses = await container.memory_registry.health_checks()
+    statuses = await container.memory_health_checks()
     return {name: item.model_dump(mode="json") for name, item in statuses.items()}
 
 
