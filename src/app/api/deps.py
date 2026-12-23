@@ -75,20 +75,54 @@ class AppContainer:
             "MEM0_HISTORY_DB": os.path.join(self.settings.mem0_qdrant_path, "history.db"),
         })
 
-        from app.integrations.live.providers import CogneeMemoryProvider, Mem0MemoryProvider
+        from app.integrations.live.providers import Mem0MemoryProvider
+        from app.integrations.live.worker import CogneeSubprocessProvider, CogneeWorkerConfig
 
-        cognee = await CogneeMemoryProvider.initialize(
-            data_root=self.settings.cognee_data_root,
-            llm_api_key=(self.settings.aws_bearer_token_bedrock.get_secret_value()
-                         if self.settings.aws_bearer_token_bedrock else None),
-            embedding_api_key=(self.settings.bedrock_embedding_api_key.get_secret_value()
-                               if self.settings.bedrock_embedding_api_key else None),
-            llm_model=self.settings.bedrock_llm_model_id,
-            llm_region=self.settings.aws_default_region,
-            embedding_model=self.settings.bedrock_embedding_model_id,
-            embedding_region=self.settings.bedrock_embedding_region,
-            timeout=180,
+        def _generation_for(user_id: str, _account_id: str) -> int | None:
+            lease = self.workspace.get_lease(user_id=user_id)
+            return lease.generation if lease is not None else None
+
+        existing_cognee = (
+            self.memory_registry.get("cognee")
+            if "cognee" in self.memory_registry.list_names()
+            else None
         )
+        if isinstance(existing_cognee, CogneeSubprocessProvider):
+            await existing_cognee.reopen()
+            cognee = existing_cognee
+        else:
+            cognee = CogneeSubprocessProvider(
+                CogneeWorkerConfig(
+                    data_root=self.settings.cognee_data_root,
+                    llm_api_key=(
+                        self.settings.aws_bearer_token_bedrock.get_secret_value()
+                        if self.settings.aws_bearer_token_bedrock
+                        else None
+                    ),
+                    embedding_api_key=(
+                        self.settings.bedrock_embedding_api_key.get_secret_value()
+                        if self.settings.bedrock_embedding_api_key
+                        else None
+                    ),
+                    llm_model=self.settings.bedrock_llm_model_id,
+                    llm_region=self.settings.aws_default_region,
+                    embedding_model=self.settings.bedrock_embedding_model_id,
+                    embedding_region=self.settings.bedrock_embedding_region,
+                    timeout=180.0,
+                ),
+                generation_fn=_generation_for,
+            )
+            await cognee.start()
+
+        existing_mem0 = (
+            self.memory_registry.get("mem0")
+            if "mem0" in self.memory_registry.list_names()
+            else None
+        )
+        if existing_mem0 is not None and not existing_mem0.capabilities.is_mock:
+            close_mem0 = getattr(existing_mem0, "close", None)
+            if close_mem0 is not None:
+                await close_mem0()
         mem0 = Mem0MemoryProvider.from_env()
         self.memory_registry.replace(cognee)
         self.memory_registry.replace(mem0)

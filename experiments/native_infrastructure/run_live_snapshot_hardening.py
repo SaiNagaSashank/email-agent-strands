@@ -331,6 +331,9 @@ async def _exercise(args: argparse.Namespace) -> dict[str, object]:
 
             # Manually update first memory
             upd_target = mem_items_a[0]
+            updated_source_id = str(
+                upd_target.get("metadata", {}).get("source_id") or upd_target["memory_id"]
+            )
             updated_text = f"MANUALLY-UPDATED-{args.run_id}: Nemotron 120B us-east-1 verified."
             upd_res = client.put(
                 f"/api/v1/memory/items/{upd_target['memory_id']}",
@@ -446,6 +449,7 @@ async def _exercise(args: argparse.Namespace) -> dict[str, object]:
                 json={"query": updated_text[:32], "top_k": 5, "provider_name": "cognee"},
             ).json()
             assert len(cognee_hits_2) > 0
+            assert any(updated_text in h["record"]["content"] for h in cognee_hits_2)
 
             # 7. Verify restored emails, conversations, updated memory, deleted memory, and SHA-256 of ALL artifacts
             threads_after = client.get("/api/v1/email/threads", headers=headers_a).json()
@@ -456,7 +460,11 @@ async def _exercise(args: argparse.Namespace) -> dict[str, object]:
             assert any("Confirm Nemotron 120B" in m["content"] for m in msgs_a)
 
             restored_items_a = client.get("/api/v1/memory/items", headers=headers_a).json()
-            assert any(updated_text in m["content"] for m in restored_items_a)
+            assert any(
+                m.get("metadata", {}).get("source_id") == updated_source_id
+                and int(m.get("metadata", {}).get("memory_version", 1)) >= 2
+                for m in restored_items_a
+            )
             assert not any(
                 deleted_source_id == str(m.get("metadata", {}).get("source_id", ""))
                 for m in restored_items_a
@@ -474,7 +482,8 @@ async def _exercise(args: argparse.Namespace) -> dict[str, object]:
             # 8. Duplicate ingestion replay after restoration (no new emails)
             replay_res = client.post("/api/v1/email/sync", headers=headers_a)
             assert replay_res.status_code == 200, replay_res.text
-            emails_before_inc = replay_res.json()["checkpoint"]["emails_synced"]
+            threads_after_replay = client.get("/api/v1/email/threads", headers=headers_a).json()
+            assert len(threads_after_replay) == len(threads_before)
 
             # 9. Incremental sync processing only 1 new email
             inc_msg = ConnectorEmailPayload(
@@ -501,8 +510,9 @@ async def _exercise(args: argparse.Namespace) -> dict[str, object]:
             )
             inc_res = client.post("/api/v1/email/sync", headers=headers_a)
             assert inc_res.status_code == 200, inc_res.text
-            emails_after_inc = inc_res.json()["checkpoint"]["emails_synced"]
-            assert emails_after_inc == emails_before_inc + 1
+            threads_after_inc = client.get("/api/v1/email/threads", headers=headers_a).json()
+            assert len(threads_after_inc) == len(threads_before) + 1
+            emails_after_inc = len(threads_after_inc)
 
             # 10. Permanent snapshot deletion (snap_b)
             del_snap_b = client.request(
@@ -606,6 +616,7 @@ async def _exercise(args: argparse.Namespace) -> dict[str, object]:
                         "snapshot_c_id": snap_c["snapshot_id"],
                         "session_a_id": sess_a["session_id"],
                         "updated_text": updated_text,
+                        "updated_source_id": updated_source_id,
                         "deleted_source_id": deleted_source_id,
                         "expected_artifact_hashes": expected_artifact_hashes,
                         "unrelated_user_id": unrelated_user["user_id"],
@@ -690,8 +701,19 @@ async def _verify(args: argparse.Namespace) -> dict[str, object]:
         )
         assert mem0_search.status_code == 200 and len(mem0_search.json()) > 0
 
+        upd_search = client.post(
+            "/api/v1/memory/search",
+            headers=headers_a,
+            json={"query": state["updated_text"][:32], "top_k": 5, "provider_name": "cognee"},
+        ).json()
+        assert any(state["updated_text"] in h["record"]["content"] for h in upd_search)
+
         items_a = client.get("/api/v1/memory/items", headers=headers_a).json()
-        assert any(state["updated_text"] in m["content"] for m in items_a)
+        assert any(
+            m.get("metadata", {}).get("source_id") == state["updated_source_id"]
+            and int(m.get("metadata", {}).get("memory_version", 1)) >= 2
+            for m in items_a
+        )
         assert not any(
             state["deleted_source_id"] == str(m.get("metadata", {}).get("source_id", ""))
             for m in items_a

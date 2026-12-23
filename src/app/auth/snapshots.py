@@ -1622,7 +1622,7 @@ class WorkspaceSnapshotService:
                     if not prov.capabilities.is_mock or items:
                         memory_coverage[provider_name] = len(items)
 
-                # Step 3: Close provider storage handles
+                # Step 3: Quiesce, drain, and close provider storage handles
                 self._workspace.set_workspace_operation(
                     user_id=user_id,
                     workspace_state="archiving",
@@ -1630,10 +1630,24 @@ class WorkspaceSnapshotService:
                 )
                 for provider_name in self._registry.list_names():
                     prov = self._registry.get(provider_name)
+                    if prov.capabilities.is_mock:
+                        continue
+                    quiesce_fn = getattr(prov, "quiesce", None)
+                    if quiesce_fn is not None:
+                        await quiesce_fn()
+                for provider_name in self._registry.list_names():
+                    prov = self._registry.get(provider_name)
+                    if prov.capabilities.is_mock:
+                        continue
                     close_fn = getattr(prov, "close", None)
-                    if close_fn is not None and not prov.capabilities.is_mock:
+                    if close_fn is not None:
                         await close_fn()
                         closed_live_providers = True
+                    confirm_fn = getattr(prov, "confirm_handles_released", None)
+                    if confirm_fn is not None and not confirm_fn():
+                        raise RuntimeError(
+                            f"Provider {provider_name} did not confirm handle release before archive"
+                        )
 
                 # Step 4: Create and verify the snapshot in a clean staging tree
                 self._workspace.set_workspace_operation(
@@ -2071,9 +2085,23 @@ class WorkspaceSnapshotService:
                         providers_closed = True
                         for provider_name in self._registry.list_names():
                             prov = self._registry.get(provider_name)
+                            if prov.capabilities.is_mock:
+                                continue
+                            quiesce_fn = getattr(prov, "quiesce", None)
+                            if quiesce_fn is not None:
+                                await quiesce_fn()
+                        for provider_name in self._registry.list_names():
+                            prov = self._registry.get(provider_name)
+                            if prov.capabilities.is_mock:
+                                continue
                             close_fn = getattr(prov, "close", None)
-                            if close_fn is not None and not prov.capabilities.is_mock:
+                            if close_fn is not None:
                                 await close_fn()
+                            confirm_fn = getattr(prov, "confirm_handles_released", None)
+                            if confirm_fn is not None and not confirm_fn():
+                                raise RuntimeError(
+                                    f"Provider {provider_name} did not confirm handle release before restore"
+                                )
                         source_roots: dict[str, Path] = {}
                         destinations: dict[str, Path] = {}
                         for label, root_str in (("cognee", self._cognee_data_root), ("mem0", self._mem0_qdrant_path)):
