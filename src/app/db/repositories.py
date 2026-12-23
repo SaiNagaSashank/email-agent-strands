@@ -313,6 +313,16 @@ class SessionRepository:
         db.flush()
         return _to_session(row)
 
+    def update_title(self, db: Session, *, user_id: str, account_id: str, session_id: str, title: str) -> AgentSession | None:
+        stmt = select(AgentSessionORM).where(AgentSessionORM.user_id == user_id, AgentSessionORM.account_id == account_id, AgentSessionORM.session_id == session_id)
+        row = db.execute(stmt).scalar_one_or_none()
+        if row is None:
+            return None
+        row.title = title
+        row.updated_at = utc_now()
+        db.flush()
+        return _to_session(row)
+
     def delete_scoped(
         self, db: Session, *, user_id: str, account_id: str, session_id: str
     ) -> bool:

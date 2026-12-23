@@ -74,6 +74,13 @@ class SessionService:
                 db, user_id=user_id, account_id=account_id, session_id=session_id
             )
 
+    def rename_session(self, *, user_id: str, account_id: str, session_id: str, title: str) -> AgentSession:
+        with self._db.session() as db:
+            session = self._sessions.update_title(db, user_id=user_id, account_id=account_id, session_id=session_id, title=title)
+        if session is None:
+            raise NotFoundError("Session not found in account scope")
+        return session
+
     def add_message(
         self,
         *,

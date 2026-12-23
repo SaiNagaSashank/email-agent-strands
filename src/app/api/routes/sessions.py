@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, Request, status
 from fastapi.responses import StreamingResponse
 
 from app.api.deps import AppContainer, get_container, require_account_scope
-from app.api.schemas import AddMessageRequest, AgentTurnRequest, CreateSessionRequest
+from app.api.schemas import AddMessageRequest, AgentTurnRequest, CreateSessionRequest, RenameSessionRequest
 from app.errors import AppError, ScopeIsolationError
 
 router = APIRouter(prefix="/api/v1/sessions", tags=["sessions"])
@@ -76,6 +76,20 @@ async def get_session(
         account_id=account_id,
         session_id=session_id,
     ).model_dump(mode="json")
+
+
+@router.put("/{session_id}")
+async def rename_session(session_id: str, payload: RenameSessionRequest, scope: tuple[str, str] = Depends(require_account_scope), container: AppContainer = Depends(get_container)) -> dict[str, object]:
+    user_id, account_id = scope
+    session = await _fenced_session_write(container, user_id, account_id, lambda: asyncio.to_thread(container.sessions.rename_session, user_id=user_id, account_id=account_id, session_id=session_id, title=payload.title))
+    return session.model_dump(mode="json")
+
+
+@router.delete("/{session_id}")
+async def delete_session(session_id: str, scope: tuple[str, str] = Depends(require_account_scope), container: AppContainer = Depends(get_container)) -> dict[str, bool]:
+    user_id, account_id = scope
+    deleted = await _fenced_session_write(container, user_id, account_id, lambda: asyncio.to_thread(container.sessions.delete_session, user_id=user_id, account_id=account_id, session_id=session_id))
+    return {"deleted": deleted}
 
 
 @router.post("/{session_id}/messages", status_code=status.HTTP_201_CREATED)

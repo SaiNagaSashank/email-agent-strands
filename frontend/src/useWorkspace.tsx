@@ -168,15 +168,8 @@ export function useWorkspace() {
         if (epoch.current !== rev) return;
         if (initial === selection.current) setThreadMessages(detail.messages);
       }
-      if (sessList.length > 0) {
-        setActiveSessionId(sessList[0].session_id);
-        const rows = await api.listSessionMessages(
-          token,
-          accountId,
-          sessList[0].session_id,
-        );
-        if (epoch.current === rev) setChatMessages(rows);
-      }
+      // A new app load always starts with an empty, unsaved conversation.
+      // Existing sessions remain available from the history panel.
     },
     [],
   );
@@ -242,7 +235,6 @@ export function useWorkspace() {
               memory_provider: "mock_cognee",
             });
             await api.syncEmails(token, acctA.account_id);
-            await api.createSession(token, acctA.account_id, "Inbox Assistant");
             allAccounts = await api.listAccounts(token);
           }
         }
@@ -297,17 +289,6 @@ export function useWorkspace() {
             setConfirmClear(false);
             setConfirmFresh(false);
           } else if (cb.account) {
-            const existingSessions = await api.listSessions(
-              token,
-              cb.account.account_id,
-            );
-            if (existingSessions.length === 0) {
-              await api.createSession(
-                token,
-                cb.account.account_id,
-                "Gmail Assistant",
-              );
-            }
             const refreshed = await api.listAccounts(token);
             setAccounts(refreshed);
             await refreshWorkspaceLists(token);
@@ -354,7 +335,6 @@ export function useWorkspace() {
       memory_provider: "mock_cognee",
     });
     await api.syncEmails(accessToken, created.account_id);
-    await api.createSession(accessToken, created.account_id, "Inbox Assistant");
     setNewLabel("");
     setNewEmail("");
     setAccounts(await api.listAccounts(accessToken));
@@ -475,18 +455,14 @@ export function useWorkspace() {
 
   const handleSendChat = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (
-      !accessToken ||
-      !activeAccountId ||
-      !activeSessionId ||
-      !chatInput.trim()
-    )
+    if (!accessToken || !activeAccountId || !chatInput.trim())
       return;
     const rev = epoch.current;
     let finished = false;
     if (streamAbort) return;
     setRetry("");
     const text = chatInput.trim();
+    let sessionId = activeSessionId;
     setChatInput("");
     setErrorMsg(null);
     const tempUserMsg: SessionMessage = {
@@ -503,10 +479,20 @@ export function useWorkspace() {
     const controller = new AbortController();
     setStreamAbort(controller);
     try {
+      if (!sessionId) {
+        const created = await api.createSession(
+          accessToken,
+          activeAccountId,
+          text.slice(0, 80) || "New conversation",
+        );
+        if (rev !== epoch.current) return;
+        sessionId = created.session_id;
+        setActiveSessionId(sessionId);
+      }
       await api.streamTurn(
         accessToken,
         activeAccountId,
-        activeSessionId,
+        sessionId,
         text,
         {
           onAccepted: () =>
@@ -536,6 +522,9 @@ export function useWorkspace() {
               payload.user_message,
               payload.assistant_message,
             ]);
+            void api.listSessions(accessToken, activeAccountId).then((rows) => {
+              if (rev === epoch.current) setSessions(rows);
+            });
           },
         },
         controller.signal,
@@ -893,17 +882,6 @@ export function useWorkspace() {
                         confirmFresh,
                       },
                     );
-                    const existingSessions = await api.listSessions(
-                      accessToken,
-                      res.account.account_id,
-                    );
-                    if (existingSessions.length === 0) {
-                      await api.createSession(
-                        accessToken,
-                        res.account.account_id,
-                        "Gmail Assistant",
-                      );
-                    }
                     setPendingGmailSwitch(null);
                     setConfirmClear(false);
                     setConfirmFresh(false);

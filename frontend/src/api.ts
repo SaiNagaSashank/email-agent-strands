@@ -313,6 +313,10 @@ export const api = {
       { method: "POST", body: JSON.stringify({ title }) },
       { accessToken, accountId },
     ),
+  renameSession: (accessToken: string, accountId: string, sessionId: string, title: string) =>
+    request<AgentSession>(`/api/v1/sessions/${sessionId}`, { method: "PUT", body: JSON.stringify({ title }) }, { accessToken, accountId }),
+  deleteSession: (accessToken: string, accountId: string, sessionId: string) =>
+    request<{ deleted: boolean }>(`/api/v1/sessions/${sessionId}`, { method: "DELETE" }, { accessToken, accountId }),
   listSessionMessages: (accessToken: string, accountId: string, sessionId: string) =>
     request<SessionMessage[]>(
       `/api/v1/sessions/${sessionId}/messages`,

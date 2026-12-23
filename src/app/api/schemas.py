@@ -101,6 +101,11 @@ class CreateSessionRequest(BaseModel):
     metadata: dict[str, object] = Field(default_factory=dict)
 
 
+class RenameSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(min_length=1, max_length=240)
+
+
 class AddMessageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

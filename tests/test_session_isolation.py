@@ -84,3 +84,17 @@ def test_disconnected_account_cannot_create_session(container: AppContainer) -> 
 
     with pytest.raises(AccountInactiveError):
         container.sessions.create_session(user_id=user.user_id, account_id=acct.account_id)
+
+
+def test_session_rename_and_delete_stay_account_scoped(container: AppContainer) -> None:
+    user = container.accounts.create_user(display_name="Session owner")
+    owned = container.accounts.connect_account(user_id=user.user_id, display_label="Owned")
+    other = container.accounts.connect_account(user_id=user.user_id, display_label="Other")
+    session = container.sessions.create_session(user_id=user.user_id, account_id=owned.account_id, title="First message")
+    renamed = container.sessions.rename_session(user_id=user.user_id, account_id=owned.account_id, session_id=session.session_id, title="Project notes")
+    assert renamed.title == "Project notes"
+    with pytest.raises(NotFoundError):
+        container.sessions.rename_session(user_id=user.user_id, account_id=other.account_id, session_id=session.session_id, title="Cross account")
+    assert container.sessions.delete_session(user_id=user.user_id, account_id=other.account_id, session_id=session.session_id) is False
+    assert container.sessions.get_session(user_id=user.user_id, account_id=owned.account_id, session_id=session.session_id).title == "Project notes"
+    assert container.sessions.delete_session(user_id=user.user_id, account_id=owned.account_id, session_id=session.session_id) is True

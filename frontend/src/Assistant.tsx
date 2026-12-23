@@ -11,6 +11,9 @@ import {
   X,
   Mail,
   Sparkles,
+  Search,
+  Pencil,
+  Trash2,
 } from "lucide-react";
 import { safe } from "./Mail";
 import type { Workspace } from "./useWorkspace";
@@ -38,7 +41,8 @@ export function Assistant({
   source: (s: SourceReference) => void;
 }) {
   const [history, toggle] = useState(false),
-    [pending, wait] = useState(false);
+    [pending, wait] = useState(false),
+    [query, setQuery] = useState("");
   const end = useRef<HTMLDivElement>(null);
   useEffect(() => {
     end.current?.scrollIntoView({ block: "nearest" });
@@ -49,15 +53,14 @@ export function Assistant({
       const rev = w.epoch.current;
       wait(true);
       try {
-        const session =
-          id ||
-          (
-            await api.createSession(
-              w.accessToken,
-              w.activeAccountId!,
-              "Inbox assistant",
-            )
-          ).session_id;
+        if (!id) {
+          w.setActiveSessionId(null);
+          w.setChatMessages([]);
+          w.setChatInput("");
+          toggle(false);
+          return;
+        }
+        const session = id;
         const rows = await api.listSessionMessages(
           w.accessToken,
           w.activeAccountId!,
@@ -160,14 +163,18 @@ export function Assistant({
       </header>
       {history ? (
         <div className="scroll">
-          {w.sessions.map((s) => (
+          <input aria-label="Search conversations" placeholder="Search conversations" value={query} onChange={(e) => setQuery(e.target.value)} />
+          {w.sessions.filter((s) => s.title.toLowerCase().includes(query.toLowerCase())).map((s) => (
+            <div className="history-row" key={s.session_id}>
             <button
-              key={s.session_id}
               className="source"
               onClick={() => choose(s.session_id)}
             >
               {s.title} · {new Date(s.created_at).toLocaleString()}
             </button>
+            <button title="Rename conversation" onClick={async () => { const title = prompt("Rename conversation", s.title)?.trim(); if (title) { const updated = await api.renameSession(w.accessToken,w.activeAccountId!,s.session_id,title); w.setSessions(w.sessions.map(row => row.session_id === s.session_id ? updated : row)); } }}><Pencil /></button>
+            <button title="Delete conversation" onClick={async () => { if (confirm(`Delete this conversation?`)) { await api.deleteSession(w.accessToken,w.activeAccountId!,s.session_id); w.setSessions(w.sessions.filter(row => row.session_id !== s.session_id)); if (w.activeSessionId === s.session_id) { w.setActiveSessionId(null); w.setChatMessages([]); } } }}><Trash2 /></button>
+            </div>
           ))}
         </div>
       ) : (
@@ -243,7 +250,7 @@ export function Assistant({
                   !e.nativeEvent.isComposing
                 ) {
                   e.preventDefault();
-                  if (!busy && w.activeSessionId)
+                  if (!busy)
                     e.currentTarget.form?.requestSubmit();
                 }
               }}
@@ -270,17 +277,13 @@ export function Assistant({
                 >
                   <Square />
                 </button>
-              ) : w.activeSessionId ? (
+              ) : (
                 <button
                   className="primary"
                   disabled={busy || !w.chatInput.trim()}
                   title="Send"
                 >
                   <ArrowUp />
-                </button>
-              ) : (
-                <button type="button" disabled={busy} onClick={() => choose()}>
-                  Start chat
                 </button>
               )}
             </div>

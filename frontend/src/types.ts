@@ -125,6 +125,7 @@ export interface BackgroundJob {
   status: string;
   progress: number;
   created_at: string;
+  updated_at?: string;
 }
 
 export interface AgentSession {
@@ -133,6 +134,7 @@ export interface AgentSession {
   title: string;
   active_memory_provider: string;
   created_at: string;
+  updated_at?: string;
 }
 
 export interface SourceReference {
