@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, Fragment } from "react";
 import Markdown from "react-markdown";
 import {
   ArrowUp,
@@ -29,6 +29,13 @@ function progress(stage: string | null) {
     return "Generating response";
   return "Processing your request";
 }
+function sessionDay(value: string) {
+  const date = new Date(value);
+  const today = new Date();
+  if (date.toDateString() === today.toDateString()) return "Today";
+  if (date.toDateString() === new Date(today.getTime() - 86400000).toDateString()) return "Yesterday";
+  return date.toLocaleDateString(undefined, { month: "long", year: "numeric" });
+}
 export function Assistant({
   w,
   mode,
@@ -48,6 +55,7 @@ export function Assistant({
     end.current?.scrollIntoView({ block: "nearest" });
   }, [w.streamingText, w.chatMessages, mode]);
   const busy = !!w.streamAbort || pending;
+  const visibleSessions = w.sessions.filter((s) => s.title.toLowerCase().includes(query.toLowerCase()));
   const choose = (id?: string) =>
     w.run(async () => {
       const rev = w.epoch.current;
@@ -164,7 +172,9 @@ export function Assistant({
       {history ? (
         <div className="scroll">
           <input aria-label="Search conversations" placeholder="Search conversations" value={query} onChange={(e) => setQuery(e.target.value)} />
-          {w.sessions.filter((s) => s.title.toLowerCase().includes(query.toLowerCase())).map((s) => (
+          {visibleSessions.map((s, index) => (
+            <Fragment key={s.session_id}>
+            {(index === 0 || sessionDay(visibleSessions[index - 1].created_at) !== sessionDay(s.created_at)) && <h3>{sessionDay(s.created_at)}</h3>}
             <div className="history-row" key={s.session_id}>
             <button
               className="source"
@@ -175,6 +185,7 @@ export function Assistant({
             <button title="Rename conversation" onClick={async () => { const title = prompt("Rename conversation", s.title)?.trim(); if (title) { const updated = await api.renameSession(w.accessToken,w.activeAccountId!,s.session_id,title); w.setSessions(w.sessions.map(row => row.session_id === s.session_id ? updated : row)); } }}><Pencil /></button>
             <button title="Delete conversation" onClick={async () => { if (confirm(`Delete this conversation?`)) { await api.deleteSession(w.accessToken,w.activeAccountId!,s.session_id); w.setSessions(w.sessions.filter(row => row.session_id !== s.session_id)); if (w.activeSessionId === s.session_id) { w.setActiveSessionId(null); w.setChatMessages([]); } } }}><Trash2 /></button>
             </div>
+            </Fragment>
           ))}
         </div>
       ) : (
