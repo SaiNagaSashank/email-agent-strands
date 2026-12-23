@@ -311,3 +311,36 @@ async def test_scheduler_indexes_messages_using_thread_id_and_naive_retry_at(tmp
     assert len(ingested_ids) == 1
     assert ingested_ids[0][0] == "ext_m1"
     assert ingested_ids[0][1].startswith("thr_")
+
+
+@pytest.mark.asyncio
+async def test_scheduler_deduplicates_duplicate_active_gmail_mailboxes_on_startup(tmp_path: Path) -> None:
+    db = _make_db(tmp_path)
+    svc = _make_svc(db)
+    u1 = svc.create_user(display_name="Old User", email="old@example.com")
+    a1 = svc.connect_account(
+        user_id=u1.user_id,
+        display_label="Gmail Old",
+        provider="gmail",
+        external_account_id="shared@example.com",
+        email="shared@example.com",
+    )
+    u2 = svc.create_user(display_name="Current User", email="cur@example.com")
+    a2 = svc.connect_account(
+        user_id=u2.user_id,
+        display_label="Gmail Current",
+        provider="gmail",
+        external_account_id="shared@example.com",
+        email="shared@example.com",
+    )
+
+    class _DummyConn:
+        provider_name = "gmail"
+
+    email_sync = EmailSyncService(db, _DummyConn())  # type: ignore[arg-type]
+    scheduler = SyncScheduler(db=db, email_sync=email_sync, poll_interval_seconds=60.0)
+    resumed = scheduler.resume_eligible_on_startup()
+    await scheduler.stop()
+
+    assert resumed == [(u2.user_id, a2.account_id)]
+    assert (u1.user_id, a1.account_id) not in resumed

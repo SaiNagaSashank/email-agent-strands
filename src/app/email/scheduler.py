@@ -74,6 +74,7 @@ class SyncScheduler:
         self._accounts = AccountRepository()
         self._repo = EmailRepository()
         self._tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
+        self._index_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
         self._wake_events: dict[tuple[str, str], asyncio.Event] = {}
         self._stopping = False
 
@@ -87,23 +88,30 @@ class SyncScheduler:
 
     async def stop(self) -> None:
         self._stopping = True
-        tasks = list(self._tasks.values())
+        tasks = list(self._tasks.values()) + list(self._index_tasks.values())
         for task in tasks:
             if not task.done():
                 task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
+        self._index_tasks.clear()
         self._wake_events.clear()
 
     def resume_eligible_on_startup(self) -> list[tuple[str, str]]:
-        """Resume active, non-paused accounts after application restart."""
+        """Resume active, non-paused accounts after application restart.
+
+        If multiple local users share the same external Gmail address, only the
+        most recently connected active workspace is resumed automatically so
+        competing schedulers never contend on the same mailbox or worker pipe.
+        """
         resumed: list[tuple[str, str]] = []
+        seen_external: set[tuple[str, str]] = set()
         with self._db.session() as db:
             active_rows = db.execute(
-                select(ConnectedAccountORM).where(
-                    ConnectedAccountORM.status == AccountStatus.ACTIVE.value
-                )
+                select(ConnectedAccountORM)
+                .where(ConnectedAccountORM.status == AccountStatus.ACTIVE.value)
+                .order_by(ConnectedAccountORM.last_connected_at.desc(), ConnectedAccountORM.created_at.desc())
             ).scalars().all()
             for acct in active_rows:
                 chk = db.execute(
@@ -114,6 +122,17 @@ class SyncScheduler:
                 ).scalar_one_or_none()
                 if chk is not None and chk.paused:
                     continue
+                if acct.provider == "gmail" and acct.external_account_id:
+                    ext_key = (acct.provider, acct.external_account_id.lower())
+                    if ext_key in seen_external:
+                        logger.warning(
+                            "sync_scheduler_skipping_duplicate_active_mailbox",
+                            user_id=acct.user_id,
+                            account_id=acct.account_id,
+                            provider=acct.provider,
+                        )
+                        continue
+                    seen_external.add(ext_key)
                 if chk is not None or acct.provider == "gmail":
                     resumed.append((acct.user_id, acct.account_id))
         for uid, aid in resumed:
@@ -157,13 +176,13 @@ class SyncScheduler:
 
     async def pause(self, *, user_id: str, account_id: str) -> EmailSyncCheckpoint | None:
         key = (user_id, account_id)
-        task = self._tasks.pop(key, None)
-        if task is not None and not task.done():
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        for task in (self._tasks.pop(key, None), self._index_tasks.pop(key, None)):
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
         with self._db.session() as db:
             acct = self._accounts.get_scoped(db, user_id=user_id, account_id=account_id)
             if acct is None:
@@ -260,8 +279,9 @@ class SyncScheduler:
                         except Exception as task_exc:
                             logger.warning("scheduler_task_extraction_error", account_id=account_id, error=type(task_exc).__name__)
 
-                    # Step 3: Separate memory indexing for selected provider ONLY when AI consent is present.
-                    await self._index_missing_memories_step(user_id=user_id, account_id=account_id)
+                    # Step 3: Schedule memory indexing separately so slow LLM/Cognee batches
+                    # never block raw Gmail sync or interactive email search.
+                    self._schedule_indexing_task(user_id=user_id, account_id=account_id)
 
                     # If progressive sync still has pending historical batches, continue immediately (yield 0.05s).
                     if checkpoint.stage != "completed" and not checkpoint.paused:
@@ -309,6 +329,31 @@ class SyncScheduler:
             pass
         finally:
             self._tasks.pop((user_id, account_id), None)
+
+    def _schedule_indexing_task(self, *, user_id: str, account_id: str) -> None:
+        if self._stopping:
+            return
+        key = (user_id, account_id)
+        existing = self._index_tasks.get(key)
+        if existing is not None and not existing.done():
+            return
+        self._index_tasks[key] = asyncio.create_task(
+            self._run_indexing_background(user_id=user_id, account_id=account_id)
+        )
+
+    async def _run_indexing_background(self, *, user_id: str, account_id: str) -> None:
+        try:
+            await self._index_missing_memories_step(user_id=user_id, account_id=account_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "scheduler_memory_indexing_error",
+                account_id=account_id,
+                error=f"{type(exc).__name__}: {exc}"[:200],
+            )
+        finally:
+            self._index_tasks.pop((user_id, account_id), None)
 
     async def _index_missing_memories_step(self, *, user_id: str, account_id: str) -> None:
         if self._ingestor is None or self._memory_registry is None:

@@ -611,6 +611,35 @@ class CogneeMemoryProvider(_ProviderBase):
             litellm.acompletion = timed_acompletion
             litellm._cognee_region_wrapper_installed = True
         import cognee
+        # Cognee 1.6.14's embedding tokenizer resolver has no branch for 'bedrock'
+        # and tries to load 'bedrock/amazon.titan-embed-text-v2:0' from HuggingFace,
+        # logging a noisy HFValidationError / ImportError traceback before falling
+        # back to TikToken anyway. Short-circuit bedrock to TikToken directly so
+        # chunk sizing uses the exact same fallback without bogus HF lookups.
+        from cognee.infrastructure.llm.tokenizer import resolver as _tok_resolver
+        if not getattr(_tok_resolver, "_bedrock_tiktoken_patch_installed", False):
+            _orig_resolve_embedding_tokenizer = _tok_resolver.resolve_embedding_tokenizer
+
+            def _bedrock_safe_resolve_embedding_tokenizer(
+                *,
+                provider: str | None,
+                model: str | None,
+                max_completion_tokens: int = 512,
+                huggingface_tokenizer: str | None = None,
+            ) -> Any:
+                if (provider or "").lower() == "bedrock" and not huggingface_tokenizer:
+                    return _tok_resolver.TikTokenTokenizer(
+                        model=None, max_completion_tokens=max_completion_tokens
+                    )
+                return _orig_resolve_embedding_tokenizer(
+                    provider=provider,
+                    model=model,
+                    max_completion_tokens=max_completion_tokens,
+                    huggingface_tokenizer=huggingface_tokenizer,
+                )
+
+            _tok_resolver.resolve_embedding_tokenizer = _bedrock_safe_resolve_embedding_tokenizer
+            _tok_resolver._bedrock_tiktoken_patch_installed = True
         from cognee.modules.engine.operations.setup import setup
         await setup()
         provider = cls(cognee, timeout=timeout,
