@@ -89,7 +89,6 @@ export interface EmailAttachment {
 
 export interface EmailMessage {
   external_message_id?: string;
-  body_html?: string;
   email_id: string;
   thread_id: string;
   sender: string;
