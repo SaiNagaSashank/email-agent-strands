@@ -376,6 +376,12 @@ export function Tools({
               </section>
             ))}
         </>
+      ) : page === "My Tasks" || page === "Calendar" ? (
+        <section>
+          <h2>{page} data is not connected yet</h2>
+          <p>The current backend does not expose an account scoped task service contract. No Gmail derived tasks or calendar events are being shown.</p>
+          <p>When the task API is available, tasks and calendar views can share completion state and source email links.</p>
+        </section>
       ) : !a ? (
         <p>Select an active account in Settings.</p>
       ) : (

@@ -118,6 +118,29 @@ nav,
 .assistant {
   display: flex;
 }
+.home {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  background: var(--bg);
+}
+.home .assistant.home-chat {
+  width: 100%;
+  min-height: min(690px, 72vh);
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: linear-gradient(155deg, var(--tint), var(--soft) 46%);
+}
+.home .assistant.home-chat .grip,
+.home .assistant.home-chat header button[title="Toggle full screen"],
+.home .assistant.home-chat header button[title="Close assistant"] { display: none; }
+.home .assistant.home-chat .chat { max-width: 860px; padding-top: 42px; }
+.home .assistant.home-chat .compose { width: min(90%, 820px); margin: 18px auto 28px; }
+.recent { max-width: 920px; margin: 0 auto; padding: 22px 24px 60px; }
+.recent-item { display: grid; grid-template-columns: minmax(0, 1fr) 180px; gap: 5px 18px; width: 100%; text-align: left; border-bottom: 1px solid var(--line); }
+.recent-item span { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recent-item small { grid-column: 2; grid-row: 1; text-align: right; }
+@media (max-width: 700px) { .home .assistant.home-chat { min-height: 580px; } .recent-item { grid-template-columns: 1fr; } .recent-item small { grid-column: 1; grid-row: auto; text-align: left; } }
 .row,
 header,
 h4,

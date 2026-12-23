@@ -11,9 +11,6 @@ import {
   X,
   Mail,
   Sparkles,
-  ListChecks,
-  MessagesSquare,
-  TextQuote,
 } from "lucide-react";
 import { safe } from "./Mail";
 import type { Workspace } from "./useWorkspace";
@@ -109,7 +106,7 @@ export function Assistant({
     document.documentElement.style.setProperty("--dock", size + "px");
   };
   return (
-    <aside className={"assistant " + mode}>
+    <aside className={"assistant " + (mode === "home" ? "home-chat" : mode)}>
       <div
         className="grip"
         role="separator"
@@ -210,30 +207,6 @@ export function Assistant({
                   </span>
                   <h2>How can I help?</h2>
                   <p>Ask about your emails, threads or saved memories.</p>
-                  {[
-                    "Summarize this thread",
-                    "Find my action items",
-                    "Catch me up on recent emails",
-                  ].map((label, i) => {
-                    const Icon = [TextQuote, ListChecks, MessagesSquare][i];
-                    return (
-                      <button
-                        className="prompt"
-                        key={label}
-                        onClick={() =>
-                          w.setChatInput(
-                            i === 0 && w.threadMessages.length
-                              ? label + ": " + w.threadMessages[0].subject
-                              : label,
-                          )
-                        }
-                      >
-                        <Icon />
-                        {label}
-                        <ArrowUpRight />
-                      </button>
-                    );
-                  })}
                 </div>
               )}
               {w.chatMessages.map((m) => (

@@ -196,6 +196,7 @@ try {
   });
   await page.goto("http://127.0.0.1:14982");
   const click = (s) => page.getByText(s, { exact: true }).first().click();
+  await click("Inbox");
   await page.locator("article").first().waitFor();
   await page.evaluate(() => document.fonts.ready);
   for (const [width, height] of [

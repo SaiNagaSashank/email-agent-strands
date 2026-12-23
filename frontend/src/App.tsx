@@ -14,6 +14,8 @@ import {
   PanelLeft,
   X,
   Menu,
+  ListTodo,
+  CalendarDays,
 } from "lucide-react";
 import { useWorkspace } from "./useWorkspace";
 import { Mail, Avatar } from "./Mail";
@@ -21,10 +23,12 @@ import { Assistant } from "./Assistant";
 import { Tools } from "./Tools";
 const Visualizer = lazy(() => import("./Visualizer"));
 const nav = [
-  ["Inbox", Inbox],
   ["AI Assistant", Sparkles],
+  ["My Tasks", ListTodo],
+  ["Calendar", CalendarDays],
   ["Memory Explorer", Brain],
   ["Memory Visualizer", Network],
+  ["Inbox", Inbox],
   ["Archived Workspaces", Archive],
   ["Synchronization", RefreshCw],
   ["Settings", Settings],
@@ -32,7 +36,7 @@ const nav = [
 export function App() {
   const w = useWorkspace(),
     a = w.activeAccount;
-  const [page, go] = useState("Inbox"),
+  const [page, go] = useState("AI Assistant"),
     [compact, collapse] = useState(false),
     [drawer, toggle] = useState(false),
     [mode, dock] = useState(innerWidth >= 1200 ? "dock" : "off"),
@@ -44,6 +48,9 @@ export function App() {
   }, [dark]);
   useEffect(() => {
     setFocus("");
+  }, [a?.account_id]);
+  useEffect(() => {
+    if (a) go("AI Assistant");
   }, [a?.account_id]);
   const open = (thread: string, email: string) => {
     const id =
@@ -61,12 +68,8 @@ export function App() {
   };
   const visit = (p: string) => {
     toggle(false);
-    if (p === "AI Assistant" && a) {
-      dock("expanded");
-      return;
-    }
-    dock(p === "Memory Visualizer" ? "off" : mode === "dock" ? "dock" : "off");
-    go(p === "AI Assistant" ? "Settings" : p);
+    dock("off");
+    go(p);
   };
   useEffect(() => {
     const mq = matchMedia("(max-width:1199px)");
@@ -141,7 +144,7 @@ export function App() {
         </button>
         {nav.map(([name, Icon], i) => (
           <div key={name}>
-            {[0, 4].includes(i) && (
+            {[0, 6].includes(i) && (
               <div className="eyebrow">{i ? "Manage" : "Workspace"}</div>
             )}
             <button
@@ -207,7 +210,25 @@ export function App() {
           <div className="skeleton" />
         ) : (
           <div className="panes" key={a?.account_id || "empty"}>
-            {current === "Memory Visualizer" && a ? (
+            {current === "AI Assistant" && a ? (
+              <div className="home scroll">
+                <Assistant
+                  w={w}
+                  mode="home"
+                  setMode={() => {}}
+                  source={(s) => open(s.thread_id, s.email_id)}
+                />
+                <section className="recent">
+                  <div className="row"><h2>Recent inbox</h2><i /><button onClick={() => visit("Inbox")}>Open inbox</button></div>
+                  {w.threads.slice(0, 5).map((t) => (
+                    <button className="recent-item" key={t.thread_id} onClick={() => open(t.thread_id, "")}>
+                      <b>{t.subject || "(No subject)"}</b><span>{t.snippet || "Open this conversation"}</span><small>{t.participants?.join(", ") || "Email"}</small>
+                    </button>
+                  ))}
+                  {!w.threads.length && <p>Recent email appears here after inbox synchronization.</p>}
+                </section>
+              </div>
+            ) : current === "Memory Visualizer" && a ? (
               <Suspense fallback={<div className="skeleton" />}>
                 <Visualizer
                   key={JSON.stringify([
@@ -236,7 +257,7 @@ export function App() {
             ) : (
               <Tools w={w} page={current} open={open} />
             )}
-            {a && (
+            {a && current !== "AI Assistant" && (
               <>
                 <button
                   className="launch primary"
