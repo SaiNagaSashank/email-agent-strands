@@ -19,7 +19,14 @@ export interface ConnectedAccount {
   provider: string;
   display_label: string;
   email: string | null;
-  status: "active" | "archiving" | "archived" | "restoring" | "disconnected" | "clearing" | "failed";
+  status:
+    | "active"
+    | "archiving"
+    | "archived"
+    | "restoring"
+    | "disconnected"
+    | "clearing"
+    | "failed";
   retention_policy: string;
   active_memory_provider: string;
   last_connected_at: string;
@@ -61,6 +68,7 @@ export interface WorkspaceStatus {
 }
 
 export interface EmailThread {
+  external_thread_id?: string;
   thread_id: string;
   account_id: string;
   provider: string;
@@ -80,6 +88,8 @@ export interface EmailAttachment {
 }
 
 export interface EmailMessage {
+  external_message_id?: string;
+  body_html?: string;
   email_id: string;
   thread_id: string;
   sender: string;
