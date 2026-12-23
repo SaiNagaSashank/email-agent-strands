@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import subprocess
+import time
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Response, status
@@ -10,6 +12,9 @@ from fastapi import APIRouter, Depends, Response, status
 from app.api.deps import AppContainer, get_container
 
 router = APIRouter(tags=["health"])
+
+_READY_CACHE_TTL_S = 10.0
+_ready_cache: dict[tuple[str, str, str], dict[str, object]] = {}
 
 
 def _resolve_backend_sha() -> str:
@@ -57,8 +62,53 @@ async def readiness(
         db_ok = False
         db_error = "database_unreachable"
 
-    storage_health = await container.storage.health_check()
-    provider_health = await container.memory_health_checks()
+    now_m = time.monotonic()
+    ws_busy = False
+    try:
+        # Never serve cached readiness while workspace gate / maintenance is active.
+        ws_busy = container.workspace._gate.locked()
+    except Exception:
+        ws_busy = False
+
+    cache_key = (
+        container.settings.database_url,
+        container.settings.default_memory_provider,
+        container.settings.object_storage_mode,
+    )
+    entry = _ready_cache.get(cache_key)
+    cached_at = float(entry.get("at") or 0.0) if entry else 0.0
+    use_cache = (
+        db_ok
+        and not ws_busy
+        and entry is not None
+        and entry.get("storage") is not None
+        and entry.get("providers") is not None
+        and (now_m - cached_at) < _READY_CACHE_TTL_S
+    )
+
+    if use_cache:
+        assert entry is not None
+        storage_health = entry["storage"]
+        provider_health = entry["providers"]
+    else:
+        try:
+            storage_health = await asyncio.wait_for(container.storage.health_check(), timeout=3.0)
+        except asyncio.TimeoutError:
+            storage_health = (entry.get("storage") if (entry and not ws_busy) else None) or {
+                "provider": container.settings.object_storage_provider,
+                "healthy": False,
+                "status": "timeout",
+            }
+        try:
+            provider_health = await asyncio.wait_for(container.memory_health_checks(), timeout=3.0)
+        except asyncio.TimeoutError:
+            provider_health = (entry.get("providers") if (entry and not ws_busy) else None) or {}
+        if db_ok and not ws_busy and provider_health:
+            _ready_cache[cache_key] = {
+                "at": now_m,
+                "storage": storage_health,
+                "providers": provider_health,
+            }
 
     default_provider_health = provider_health.get(container.settings.default_memory_provider)
     default_provider_ok = bool(default_provider_health and default_provider_health.healthy)
