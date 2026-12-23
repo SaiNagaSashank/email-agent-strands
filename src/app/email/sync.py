@@ -91,6 +91,7 @@ class EmailSyncService:
         account_id: str,
         batch_size: int | None = None,
         job_id: str | None = None,
+        ingest_memories: bool = True,
     ) -> EmailSyncCheckpoint:
         """Run progressive/incremental sync strictly for ``(user_id, account_id)``.
 
@@ -194,6 +195,7 @@ class EmailSyncService:
                                 recipients=msg_payload.recipients,
                                 subject=msg_payload.subject,
                                 body_text=msg_payload.body_text,
+                                body_html=msg_payload.body_html,
                                 snippet=msg_payload.snippet,
                                 labels=msg_payload.labels,
                                 is_unread=msg_payload.is_unread,
@@ -242,8 +244,8 @@ class EmailSyncService:
         else:
             checkpoint = await _persist_sync_batch()
 
-        # Progressive memory + object storage ingestion for newly synced batch
-        if self._ingestor is not None and self._memory_registry is not None and threads_batch:
+        # Progressive memory + object storage ingestion for newly synced batch (optional so raw sync stays fast)
+        if ingest_memories and self._ingestor is not None and self._memory_registry is not None and threads_batch:
             if self._memory_registry.has(active_memory_provider):
                 mem_prov = self._memory_registry.get(active_memory_provider)
                 if "Stub only" not in mem_prov.capabilities.notes:

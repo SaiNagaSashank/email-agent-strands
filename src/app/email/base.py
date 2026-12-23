@@ -28,6 +28,7 @@ class ConnectorEmailPayload:
     body_text: str
     snippet: str
     sent_at: datetime
+    body_html: str | None = None
     labels: list[str] = field(default_factory=list)
     is_unread: bool = False
     attachments: list[ConnectorAttachmentPayload] = field(default_factory=list)

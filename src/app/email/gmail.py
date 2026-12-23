@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -62,16 +63,44 @@ def _header_map(headers: list[dict[str, Any]]) -> dict[str, str]:
     }
 
 
+def _tidy_tracking_urls(text: str) -> str:
+    """Shorten huge raw tracking URLs (>120 chars) in plain-text display without losing domain."""
+    def _repl(match: re.Match[str]) -> str:
+        url = match.group(0)
+        if len(url) <= 120:
+            return url
+        domain = url.split("://", 1)[-1].split("/", 1)[0]
+        return f"[{domain} link]"
+
+    return re.sub(r"https?://[^\s<>()\"']+", _repl, text)
+
+
+def _html_to_readable_text(raw_html: str) -> str:
+    """Convert MIME HTML into clean, readable plain text when text/plain is absent or flattened."""
+    import html as _html
+
+    cleaned = re.sub(r"(?is)<(script|style)\b[^>]*>.*?</\1>", " ", raw_html)
+    cleaned = re.sub(r"(?i)<br\s*/?>", "\n", cleaned)
+    cleaned = re.sub(r"(?i)</?(?:p|div|li|tr|h[1-6]|blockquote|section|article)\b[^>]*>", "\n", cleaned)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    cleaned = _html.unescape(cleaned)
+    cleaned = re.sub(r"[ \t\r\f\v]+", " ", cleaned)
+    cleaned = re.sub(r" *\n *", "\n", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return _tidy_tracking_urls(cleaned)
+
+
 def _extract_body_and_attachments(
     payload: dict[str, Any],
-) -> tuple[str, list[ConnectorAttachmentPayload]]:
+) -> tuple[str, str | None, list[ConnectorAttachmentPayload]]:
     text_parts: list[str] = []
+    html_parts: list[str] = []
     attachments: list[ConnectorAttachmentPayload] = []
 
     def _walk(part: dict[str, Any]) -> None:
         filename = str(part.get("filename") or "")
         body = part.get("body") or {}
-        mime_type = str(part.get("mimeType") or "application/octet-stream")
+        mime_type = str(part.get("mimeType") or "application/octet-stream").lower()
         if filename and body.get("attachmentId"):
             attachments.append(
                 ConnectorAttachmentPayload(
@@ -86,17 +115,30 @@ def _extract_body_and_attachments(
                 text_parts.append(_b64url_decode(str(body["data"])).decode("utf-8", errors="replace"))
             except Exception:
                 pass
+        elif mime_type == "text/html" and body.get("data"):
+            try:
+                html_parts.append(_b64url_decode(str(body["data"])).decode("utf-8", errors="replace"))
+            except Exception:
+                pass
         for sub in part.get("parts") or []:
             _walk(sub)
 
     _walk(payload)
-    return ("\n".join(text_parts).strip(), attachments)
+    body_html = "\n".join(html_parts).strip() or None
+    raw_plain = "\n".join(text_parts).strip()
+    if raw_plain:
+        body_text = _tidy_tracking_urls(raw_plain)
+    elif body_html:
+        body_text = _html_to_readable_text(body_html)
+    else:
+        body_text = ""
+    return (body_text, body_html, attachments)
 
 
 def _parse_gmail_message(raw: dict[str, Any]) -> ConnectorEmailPayload:
     payload = raw.get("payload") or {}
     headers = _header_map(payload.get("headers") or [])
-    body_text, attachments = _extract_body_and_attachments(payload)
+    body_text, body_html, attachments = _extract_body_and_attachments(payload)
     sent_at = utc_now()
     if raw.get("internalDate"):
         try:
@@ -124,6 +166,7 @@ def _parse_gmail_message(raw: dict[str, Any]) -> ConnectorEmailPayload:
         recipients=recipients,
         subject=headers.get("subject", "(No Subject)"),
         body_text=body_text or str(raw.get("snippet") or ""),
+        body_html=body_html,
         snippet=str(raw.get("snippet") or "")[:900],
         sent_at=sent_at,
         labels=labels,

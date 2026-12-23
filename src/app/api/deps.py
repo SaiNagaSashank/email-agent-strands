@@ -62,6 +62,8 @@ class AppContainer:
     email_sync: EmailSyncService
     jobs: BackgroundJobService
     orchestrator: AgentOrchestrator
+    tasks: Any
+    sync_scheduler: Any
 
     async def memory_health_checks(self) -> dict[str, MemoryHealthStatus]:
         """Serialize provider probes behind workspace replacement and fail closed.
@@ -182,6 +184,9 @@ class AppContainer:
 
     async def aclose(self) -> None:
         """Cleanly close live provider, storage, HTTP, and DB handles."""
+        stop_scheduler = getattr(self.sync_scheduler, "stop", None)
+        if stop_scheduler is not None:
+            await stop_scheduler()
         for name in self.memory_registry.list_names():
             prov = self.memory_registry.get(name)
             close_fn = getattr(prov, "close", None)
@@ -345,6 +350,20 @@ def build_container(settings: Settings) -> AppContainer:
         agent_service=agent_service,
     )
 
+    from app.email.scheduler import SyncScheduler
+    from app.tasks import TaskExtractionService
+
+    tasks_svc = TaskExtractionService(db)
+    sync_scheduler = SyncScheduler(
+        db=db,
+        email_sync=email_sync,
+        ingestor=ingestor,
+        memory_registry=registry,
+        task_service=tasks_svc,
+        workspace=workspace,
+        allow_live_llm_for_gmail=settings.allow_live_llm_for_gmail,
+    )
+
     return AppContainer(
         settings=settings,
         db=db,
@@ -364,6 +383,8 @@ def build_container(settings: Settings) -> AppContainer:
         email_sync=email_sync,
         jobs=jobs,
         orchestrator=orchestrator,
+        tasks=tasks_svc,
+        sync_scheduler=sync_scheduler,
     )
 
 

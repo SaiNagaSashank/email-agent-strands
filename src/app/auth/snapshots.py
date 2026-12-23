@@ -36,7 +36,9 @@ from app.db.orm import (
     EmailAttachmentORM,
     EmailMessageORM,
     EmailSyncCheckpointORM,
+    EmailTaskORM,
     EmailThreadORM,
+    TaskExtractionCheckpointORM,
     MemoryNamespaceORM,
     MemoryProviderConfigORM,
     MessageORM,
@@ -1183,6 +1185,18 @@ class WorkspaceSnapshotService:
                     EmailSyncCheckpointORM.account_id == account_id,
                 )
             ).scalars().all()
+            tasks = db.execute(
+                select(EmailTaskORM).where(
+                    EmailTaskORM.user_id == user_id,
+                    EmailTaskORM.account_id == account_id,
+                )
+            ).scalars().all()
+            task_checkpoints = db.execute(
+                select(TaskExtractionCheckpointORM).where(
+                    TaskExtractionCheckpointORM.user_id == user_id,
+                    TaskExtractionCheckpointORM.account_id == account_id,
+                )
+            ).scalars().all()
 
             last_sync_at: datetime | None = None
             for cp in checkpoints:
@@ -1291,6 +1305,7 @@ class WorkspaceSnapshotService:
                         "recipients_json": e.recipients_json,
                         "subject": e.subject,
                         "body_text": e.body_text,
+                        "body_html": e.body_html,
                         "snippet": e.snippet,
                         "labels_json": e.labels_json,
                         "is_unread": e.is_unread,
@@ -1343,6 +1358,9 @@ class WorkspaceSnapshotService:
                         "cursor": cp.cursor,
                         "stage": cp.stage,
                         "page_token": cp.page_token,
+                        "paused": cp.paused,
+                        "consecutive_failures": cp.consecutive_failures,
+                        "next_retry_at": _dt_to_iso(cp.next_retry_at),
                         "progress_percent": cp.progress_percent,
                         "pending_emails": cp.pending_emails,
                         "failed_count": cp.failed_count,
@@ -1354,6 +1372,45 @@ class WorkspaceSnapshotService:
                         "updated_at": _dt_to_iso(cp.updated_at),
                     }
                     for cp in checkpoints
+                ],
+                "email_tasks": [
+                    {
+                        "task_id": tk.task_id,
+                        "user_id": tk.user_id,
+                        "account_id": tk.account_id,
+                        "title": tk.title,
+                        "description": tk.description,
+                        "due_at": _dt_to_iso(tk.due_at),
+                        "due_timezone": tk.due_timezone,
+                        "status": tk.status,
+                        "priority": tk.priority,
+                        "source_email_id": tk.source_email_id,
+                        "source_thread_id": tk.source_thread_id,
+                        "source_evidence": tk.source_evidence,
+                        "confidence": tk.confidence,
+                        "uncertainty_reason": tk.uncertainty_reason,
+                        "dedupe_key": tk.dedupe_key,
+                        "created_at": _dt_to_iso(tk.created_at),
+                        "updated_at": _dt_to_iso(tk.updated_at),
+                    }
+                    for tk in tasks
+                ],
+                "task_extraction_checkpoints": [
+                    {
+                        "checkpoint_id": tcp.checkpoint_id,
+                        "user_id": tcp.user_id,
+                        "account_id": tcp.account_id,
+                        "last_processed_email_at": _dt_to_iso(tcp.last_processed_email_at),
+                        "last_email_id": tcp.last_email_id,
+                        "processed_count": tcp.processed_count,
+                        "extracted_count": tcp.extracted_count,
+                        "skipped_count": tcp.skipped_count,
+                        "failed_count": tcp.failed_count,
+                        "status": tcp.status,
+                        "last_error": tcp.last_error,
+                        "updated_at": _dt_to_iso(tcp.updated_at),
+                    }
+                    for tcp in task_checkpoints
                 ],
             }
             return payload, last_sync_at
@@ -1375,6 +1432,8 @@ class WorkspaceSnapshotService:
             EmailMessageORM,
             EmailThreadORM,
             EmailSyncCheckpointORM,
+            EmailTaskORM,
+            TaskExtractionCheckpointORM,
             OAuthTokenORM,
             OAuthStateORM,
         ):
@@ -1489,6 +1548,7 @@ class WorkspaceSnapshotService:
                         recipients_json=e.get("recipients_json", []),
                         subject=e["subject"],
                         body_text=e.get("body_text", ""),
+                        body_html=e.get("body_html"),
                         snippet=e.get("snippet", ""),
                         labels_json=e.get("labels_json", []),
                         is_unread=bool(e.get("is_unread", False)),
@@ -1547,10 +1607,52 @@ class WorkspaceSnapshotService:
                         failed_count=int(cp.get("failed_count", 0)),
                         coverage_label=cp.get("coverage_label", "Not synced yet"),
                         status=cp.get("status", "idle"),
+                        paused=bool(cp.get("paused", False)),
+                        consecutive_failures=int(cp.get("consecutive_failures", 0)),
+                        next_retry_at=_iso_to_dt(cp.get("next_retry_at")),
                         emails_synced=int(cp.get("emails_synced", 0)),
                         last_synced_at=_iso_to_dt(cp.get("last_synced_at")),
                         error_summary=cp.get("error_summary"),
                         updated_at=_iso_to_dt(cp.get("updated_at")) or utc_now(),
+                    )
+                )
+            for tk in data.get("email_tasks", []):
+                db.add(
+                    EmailTaskORM(
+                        task_id=tk["task_id"],
+                        user_id=user_id,
+                        account_id=account_id,
+                        title=tk["title"],
+                        description=tk.get("description", ""),
+                        due_at=_iso_to_dt(tk.get("due_at")),
+                        due_timezone=tk.get("due_timezone"),
+                        status=tk.get("status", "open"),
+                        priority=tk.get("priority", "medium"),
+                        source_email_id=tk.get("source_email_id"),
+                        source_thread_id=tk.get("source_thread_id"),
+                        source_evidence=tk.get("source_evidence", ""),
+                        confidence=float(tk.get("confidence", 0.8)),
+                        uncertainty_reason=tk.get("uncertainty_reason"),
+                        dedupe_key=tk.get("dedupe_key", ""),
+                        created_at=_iso_to_dt(tk.get("created_at")) or utc_now(),
+                        updated_at=_iso_to_dt(tk.get("updated_at")) or utc_now(),
+                    )
+                )
+            for tcp in data.get("task_extraction_checkpoints", []):
+                db.add(
+                    TaskExtractionCheckpointORM(
+                        checkpoint_id=tcp["checkpoint_id"],
+                        user_id=user_id,
+                        account_id=account_id,
+                        last_processed_email_at=_iso_to_dt(tcp.get("last_processed_email_at")),
+                        last_email_id=tcp.get("last_email_id"),
+                        processed_count=int(tcp.get("processed_count", 0)),
+                        extracted_count=int(tcp.get("extracted_count", 0)),
+                        skipped_count=int(tcp.get("skipped_count", 0)),
+                        failed_count=int(tcp.get("failed_count", 0)),
+                        status=tcp.get("status", "idle"),
+                        last_error=tcp.get("last_error"),
+                        updated_at=_iso_to_dt(tcp.get("updated_at")) or utc_now(),
                     )
                 )
 

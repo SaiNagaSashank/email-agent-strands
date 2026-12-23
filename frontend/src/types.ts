@@ -86,6 +86,7 @@ export interface EmailMessage {
   recipients: string[];
   subject: string;
   body_text: string;
+  body_html?: string | null;
   snippet: string;
   is_unread: boolean;
   has_attachments: boolean;

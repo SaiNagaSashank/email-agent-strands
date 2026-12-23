@@ -164,6 +164,7 @@ async def gmail_callback(
         scope=str(oauth_result["scope"]),
         expires_at=oauth_result.get("expires_at"),
     )
+    container.sync_scheduler.ensure_started(user_id=user_id, account_id=account.account_id)
     return {
         "status": "connected",
         "account": account.model_dump(mode="json"),
@@ -283,6 +284,7 @@ async def confirm_gmail_switch(
         if row is not None:
             db.delete(row)
 
+    container.sync_scheduler.ensure_started(user_id=user_id, account_id=new_account.account_id)
     return {
         "status": "connected",
         "account": new_account.model_dump(mode="json"),
@@ -350,36 +352,57 @@ async def sync_account_emails(
         task_fn=_run,
     )
     checkpoint = container.email_sync.get_sync_checkpoint(user_id=user_id, account_id=account_id)
-    background_job = None
-    if background and checkpoint is not None and checkpoint.stage != "completed":
-        async def _continue_historical(bg_job_id: str) -> dict[str, object]:
-            last_chk = checkpoint
-            while last_chk is not None and last_chk.stage != "completed":
-                if container.jobs.is_cancelled(user_id=user_id, account_id=account_id, job_id=bg_job_id):
-                    break
-                last_chk = await container.email_sync.sync_account(
-                    user_id=user_id,
-                    account_id=account_id,
-                    batch_size=batch_size,
-                    job_id=bg_job_id,
-                )
-            return {
-                "checkpoint_id": last_chk.checkpoint_id if last_chk else None,
-                "emails_synced": last_chk.emails_synced if last_chk else 0,
-                "stage": last_chk.stage if last_chk else "unknown",
-            }
-
-        background_job = container.jobs.enqueue_scoped_task(
-            user_id=user_id,
-            account_id=account_id,
-            job_type="email_historical_sync",
-            task_fn=_continue_historical,
-        ).model_dump(mode="json")
+    scheduler_started = False
+    if background:
+        scheduler_started = container.sync_scheduler.ensure_started(user_id=user_id, account_id=account_id)
 
     return {
         "job": job.model_dump(mode="json"),
-        "background_job": background_job,
+        "scheduler_started": scheduler_started,
+        "scheduler": container.sync_scheduler.get_scheduler_status(user_id=user_id, account_id=account_id),
         "checkpoint": checkpoint.model_dump(mode="json") if checkpoint else None,
+    }
+
+
+@router.post("/sync/pause")
+async def pause_account_sync(
+    scope: tuple[str, str] = Depends(require_account_scope),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    user_id, account_id = scope
+    checkpoint = await container.sync_scheduler.pause(user_id=user_id, account_id=account_id)
+    return {
+        "account_id": account_id,
+        "checkpoint": checkpoint.model_dump(mode="json") if checkpoint else None,
+        "scheduler": container.sync_scheduler.get_scheduler_status(user_id=user_id, account_id=account_id),
+    }
+
+
+@router.post("/sync/resume")
+async def resume_account_sync(
+    scope: tuple[str, str] = Depends(require_account_scope),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    user_id, account_id = scope
+    checkpoint = await container.sync_scheduler.resume(user_id=user_id, account_id=account_id)
+    return {
+        "account_id": account_id,
+        "checkpoint": checkpoint.model_dump(mode="json") if checkpoint else None,
+        "scheduler": container.sync_scheduler.get_scheduler_status(user_id=user_id, account_id=account_id),
+    }
+
+
+@router.post("/sync/retry")
+async def retry_account_sync(
+    scope: tuple[str, str] = Depends(require_account_scope),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    user_id, account_id = scope
+    checkpoint = await container.sync_scheduler.retry_failures(user_id=user_id, account_id=account_id)
+    return {
+        "account_id": account_id,
+        "checkpoint": checkpoint.model_dump(mode="json") if checkpoint else None,
+        "scheduler": container.sync_scheduler.get_scheduler_status(user_id=user_id, account_id=account_id),
     }
 
 
@@ -393,6 +416,7 @@ async def get_sync_status(
     return {
         "account_id": account_id,
         "checkpoint": checkpoint.model_dump(mode="json") if checkpoint else None,
+        "scheduler": container.sync_scheduler.get_scheduler_status(user_id=user_id, account_id=account_id),
     }
 
 

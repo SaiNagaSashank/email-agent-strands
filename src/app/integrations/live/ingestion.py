@@ -158,6 +158,9 @@ class EmailMemoryIngestor:
             ).fetchone()
         return tuple(row) if row else None
 
+    def is_message_ingested(self, *, user_id: str, account_id: str, provider_name: str, message_id: str) -> bool:
+        return self._get(user_id, account_id, provider_name, message_id) is not None
+
     async def _upload_with_limit(self, coro_factory: Any) -> Any:
         async with self._storage_sem:
             t0 = time.perf_counter()

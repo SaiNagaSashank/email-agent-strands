@@ -15,7 +15,9 @@ from app.db.orm import (
     EmailAttachmentORM,
     EmailMessageORM,
     EmailSyncCheckpointORM,
+    EmailTaskORM,
     EmailThreadORM,
+    TaskExtractionCheckpointORM,
     MemoryNamespaceORM,
     MemoryProviderConfigORM,
     MessageORM,
@@ -637,6 +639,7 @@ def _to_email_message(row: EmailMessageORM) -> EmailMessage:
         recipients=list(row.recipients_json or []),
         subject=row.subject,
         body_text=row.body_text,
+        body_html=row.body_html,
         snippet=row.snippet,
         labels=list(row.labels_json or []),
         is_unread=row.is_unread,
@@ -676,6 +679,9 @@ def _to_checkpoint(row: EmailSyncCheckpointORM) -> EmailSyncCheckpoint:
         failed_count=row.failed_count,
         coverage_label=row.coverage_label,
         status=row.status,
+        paused=row.paused,
+        consecutive_failures=row.consecutive_failures,
+        next_retry_at=row.next_retry_at,
         emails_synced=row.emails_synced,
         last_synced_at=row.last_synced_at,
         error_summary=row.error_summary,
@@ -776,6 +782,7 @@ class EmailRepository:
                 recipients_json=msg.recipients,
                 subject=msg.subject,
                 body_text=msg.body_text,
+                body_html=msg.body_html,
                 snippet=msg.snippet,
                 labels_json=msg.labels,
                 is_unread=msg.is_unread,
@@ -788,6 +795,8 @@ class EmailRepository:
             row.thread_id = msg.thread_id
             row.subject = msg.subject
             row.body_text = msg.body_text
+            if msg.body_html is not None:
+                row.body_html = msg.body_html
             row.snippet = msg.snippet
             row.labels_json = msg.labels
             row.is_unread = msg.is_unread
@@ -903,6 +912,9 @@ class EmailRepository:
                 failed_count=checkpoint.failed_count,
                 coverage_label=checkpoint.coverage_label,
                 status=checkpoint.status,
+                paused=checkpoint.paused,
+                consecutive_failures=checkpoint.consecutive_failures,
+                next_retry_at=checkpoint.next_retry_at,
                 emails_synced=checkpoint.emails_synced,
                 last_synced_at=checkpoint.last_synced_at,
                 error_summary=checkpoint.error_summary,
@@ -918,6 +930,9 @@ class EmailRepository:
             row.failed_count = checkpoint.failed_count
             row.coverage_label = checkpoint.coverage_label
             row.status = checkpoint.status
+            row.paused = checkpoint.paused
+            row.consecutive_failures = checkpoint.consecutive_failures
+            row.next_retry_at = checkpoint.next_retry_at
             row.emails_synced = checkpoint.emails_synced
             row.last_synced_at = checkpoint.last_synced_at
             row.error_summary = checkpoint.error_summary
@@ -963,11 +978,25 @@ class EmailRepository:
                 EmailSyncCheckpointORM.account_id == account_id,
             )
         )
+        tsk = db.execute(
+            delete(EmailTaskORM).where(
+                EmailTaskORM.user_id == user_id,
+                EmailTaskORM.account_id == account_id,
+            )
+        )
+        tchk = db.execute(
+            delete(TaskExtractionCheckpointORM).where(
+                TaskExtractionCheckpointORM.user_id == user_id,
+                TaskExtractionCheckpointORM.account_id == account_id,
+            )
+        )
         return {
             "attachments": int(att.rowcount or 0),
             "emails": int(msg.rowcount or 0),
             "threads": int(thr.rowcount or 0),
             "checkpoints": int(chk.rowcount or 0),
+            "tasks": int(tsk.rowcount or 0),
+            "task_checkpoints": int(tchk.rowcount or 0),
         }
 
 

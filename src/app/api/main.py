@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.deps import build_container
-from app.api.routes import accounts, email, health, jobs, memory, providers, sessions
+from app.api.routes import accounts, email, health, jobs, memory, providers, sessions, tasks
 from app.config import Settings, get_settings
 from app.errors import (
     AccountInactiveError,
@@ -43,6 +43,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await container.snapshots.recover_provider_install_transactions()
         await container.initialize_live_providers()
         await container.snapshots.recover_interrupted_operations()
+        container.sync_scheduler.start()
         app.state.container = container
         logger.info(
             "application_started",
@@ -96,6 +97,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(email.router)
     app.include_router(jobs.router)
     app.include_router(providers.router)
+    app.include_router(tasks.router)
 
     return app
 

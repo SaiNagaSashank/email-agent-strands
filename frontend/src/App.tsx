@@ -1199,9 +1199,24 @@ export function App() {
                     <div style={{ fontSize: 12, color: "#475569", margin: "4px 0 10px" }}>
                       From: {msg.sender} → {msg.recipients.join(", ")}
                     </div>
-                    <pre style={{ whiteSpace: "pre-wrap", fontFamily: "inherit", fontSize: 13, margin: 0 }}>
-                      {msg.body_text}
-                    </pre>
+                    {msg.body_html ? (
+                      <iframe
+                        title={`email-html-${msg.email_id}`}
+                        sandbox=""
+                        srcDoc={msg.body_html}
+                        style={{
+                          width: "100%",
+                          minHeight: 220,
+                          border: "1px solid #f1f5f9",
+                          borderRadius: 6,
+                          background: "#ffffff",
+                        }}
+                      />
+                    ) : (
+                      <pre style={{ whiteSpace: "pre-wrap", fontFamily: "inherit", fontSize: 13, margin: 0 }}>
+                        {msg.body_text}
+                      </pre>
+                    )}
                     {msg.attachments && msg.attachments.length > 0 && (
                       <div style={{ marginTop: 10, display: "flex", gap: 6, flexWrap: "wrap" }}>
                         {msg.attachments.map((att) => (
