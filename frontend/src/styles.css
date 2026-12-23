@@ -171,3 +171,17 @@ select {
   width: 420px;
   max-width: 92vw;
 }
+.source-link {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: #1d4ed8;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.source-link:hover,
+.source-link:focus-visible {
+  color: #1e40af;
+}

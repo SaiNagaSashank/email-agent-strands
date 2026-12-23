@@ -611,8 +611,8 @@ class CogneeMemoryProvider(_ProviderBase):
             litellm.acompletion = timed_acompletion
             litellm._cognee_region_wrapper_installed = True
         import cognee
-        from cognee.infrastructure.databases.relational import create_db_and_tables
-        await create_db_and_tables()
+        from cognee.modules.engine.operations.setup import setup
+        await setup()
         provider = cls(cognee, timeout=timeout,
                        tombstone_path=root / "memory-tombstones.sqlite3",
                        operation_path=root / "memory-operations.sqlite3")
@@ -1100,10 +1100,19 @@ class CogneeMemoryProvider(_ProviderBase):
         except Exception as exc:
             if type(exc).__name__ == "DatabaseNotCreatedError":
                 try:
-                    from cognee.infrastructure.databases.relational import create_db_and_tables
-                    await self._call(create_db_and_tables, deadline=10)
-                    await self._call(self._sdk.datasets.list_datasets, deadline=10)
-                    return MemoryHealthStatus(provider_name=self.provider_name, healthy=True, status="ready")
+                    from cognee.modules.engine.operations.setup import setup
+                    await self._call(setup, deadline=60)
+                    try:
+                        await self._call(self._sdk.datasets.list_datasets, deadline=10)
+                    except Exception as list_exc:
+                        if type(list_exc).__name__ != "DatabaseNotCreatedError":
+                            raise
+                    return MemoryHealthStatus(
+                        provider_name=self.provider_name,
+                        healthy=True,
+                        status="ready",
+                        details={"empty_store": True},
+                    )
                 except Exception as retry_exc:
                     exc = retry_exc
             return MemoryHealthStatus(provider_name=self.provider_name, healthy=False, status="unavailable", details={"error_type": type(exc).__name__})
