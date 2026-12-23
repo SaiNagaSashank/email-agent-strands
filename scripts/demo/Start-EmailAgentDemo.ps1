@@ -1,0 +1,180 @@
+[CmdletBinding()]
+param(
+    [string]$SeaweedExe = $env:SEAWEEDFS_WEED_EXE,
+    [int]$ApiPort = 8000,
+    [int]$FrontendPort = 5173,
+    [int]$SeaweedS3Port = 18333
+)
+
+$ErrorActionPreference = 'Stop'
+$root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+$python = Join-Path $root '.venv/Scripts/python.exe'
+$runRoot = Join-Path $root 'data/demo/run'
+$logRoot = Join-Path $root 'data/demo/logs'
+$privateRoot = Join-Path $root 'data/demo/private'
+$seaweedData = Join-Path $root 'data/demo/seaweedfs'
+$bucket = 'strands-gmail-demo'
+
+function Write-DemoStatus([string]$Message) {
+    Write-Host ("[{0}] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message)
+}
+
+function Test-Listening([int]$Port) {
+    return @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue).Count -gt 0
+}
+
+function Get-ProcessInfo([int]$Id) {
+    return Get-CimInstance Win32_Process -Filter "ProcessId=$Id" -ErrorAction SilentlyContinue
+}
+
+function Test-Tracked([string]$Name, [string]$ExpectedPathFragment) {
+    $marker = Join-Path $runRoot "$Name.pid"
+    if (-not (Test-Path -LiteralPath $marker)) { return $false }
+    $id = 0
+    if (-not [int]::TryParse((Get-Content -Raw -LiteralPath $marker), [ref]$id)) { return $false }
+    $info = Get-ProcessInfo $id
+    return $null -ne $info -and $info.CommandLine -and $info.CommandLine -like "*$ExpectedPathFragment*"
+}
+
+function Assert-PortAvailable([int]$Port, [string]$Name, [string]$ExpectedPathFragment) {
+    if (-not (Test-Listening $Port)) { return }
+    if (Test-Tracked $Name $ExpectedPathFragment) { return }
+    throw "Port $Port is occupied by an untracked process. Stop it or choose another demo port; no process was changed."
+}
+
+function Start-Tracked([string]$Name, [string]$Executable, [string[]]$Arguments, [string]$WorkingDirectory, [string]$ExpectedPathFragment) {
+    $marker = Join-Path $runRoot "$Name.pid"
+    if (Test-Tracked $Name $ExpectedPathFragment) { Write-DemoStatus "$Name is already running under this demo launcher."; return }
+    if (Test-Path -LiteralPath $marker) { Remove-Item -LiteralPath $marker -Force }
+    $outLog = Join-Path $logRoot "$Name.out.log"
+    $errLog = Join-Path $logRoot "$Name.err.log"
+    $proc = Start-Process -FilePath $Executable -ArgumentList $Arguments -WorkingDirectory $WorkingDirectory -PassThru -WindowStyle Hidden -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+    Set-Content -LiteralPath $marker -Value $proc.Id -NoNewline -Encoding ascii
+    Write-DemoStatus "Started $Name (PID $($proc.Id)); private logs: $logRoot"
+}
+
+function Wait-Http([string]$Uri, [int]$TimeoutSeconds, [string]$Name) {
+    $until = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ([DateTime]::UtcNow -lt $until) {
+        try {
+            $response = Invoke-WebRequest -UseBasicParsing -Uri $Uri -TimeoutSec 3
+            if ($response.StatusCode -ge 200 -and $response.StatusCode -lt 300) { return $response }
+        } catch { Start-Sleep -Milliseconds 500 }
+    }
+    throw "$Name did not become healthy within $TimeoutSeconds seconds. Review the private log files under $logRoot."
+}
+
+function Wait-Port([int]$Port, [int]$TimeoutSeconds, [string]$Name) {
+    $until = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ([DateTime]::UtcNow -lt $until) {
+        if (Test-Listening $Port) { return }
+        Start-Sleep -Milliseconds 500
+    }
+    throw "$Name port $Port did not become available. Review the private log files under $logRoot."
+}
+
+if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Python 3.11 environment is missing. Create .venv and install the native-live extra before starting the demo.' }
+if (-not (Get-Command npm.cmd -ErrorAction SilentlyContinue)) { throw 'npm.cmd is unavailable. Install Node.js and the frontend dependencies before starting the demo.' }
+if (-not $SeaweedExe) {
+    $candidates = @(
+        (Join-Path $root '.tools/native/seaweedfs/weed.exe'),
+        'F:/mark/strands.worktrees/feature-native-email-infrastructure.tools/native/seaweedfs/weed.exe'
+    )
+    $SeaweedExe = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+}
+if (-not $SeaweedExe -or -not (Test-Path -LiteralPath $SeaweedExe -PathType Leaf)) {
+    throw 'Native weed.exe was not found. Set SEAWEEDFS_WEED_EXE to the verified executable path; Docker is not used.'
+}
+
+New-Item -ItemType Directory -Force -Path $runRoot,$logRoot,$privateRoot,$seaweedData | Out-Null
+$env:PYTHONPATH = Join-Path $root 'src'
+$env:ALLOW_LIVE_LLM_FOR_GMAIL = 'false'
+$env:SEAWEEDFS_S3_BUCKET = $bucket
+$env:DATABASE_URL = 'sqlite:///./data/demo/app.sqlite3'
+$env:COGNEE_DATA_ROOT = './data/demo/cognee'
+$env:MEM0_QDRANT_PATH = './data/demo/mem0-qdrant'
+$env:INGESTION_LEDGER_PATH = './data/demo/ingestion-ledger.sqlite3'
+$env:MEM0_COLLECTION = 'email_memories_demo'
+
+$settingsCheck = @'
+import json
+from app.config import get_settings
+s = get_settings()
+checks = {
+    "python": __import__("sys").version_info[:2] >= (3, 11),
+    "gmail_oauth_configured": s.gmail_oauth_configured if hasattr(s, "gmail_oauth_configured") else bool(s.gmail_client_id and s.gmail_client_secret and s.gmail_client_secret.get_secret_value().strip()),
+    "app_secret_configured": bool(s.app_secret_key and s.app_secret_key.get_secret_value().strip()),
+    "agent_live": s.agent_provider_mode == "live",
+    "memory_live": s.memory_provider_mode == "live",
+    "seaweed_live": s.object_storage_mode == "live" and s.object_storage_provider == "seaweedfs",
+    "single_worker": s.uvicorn_workers == 1,
+    "gmail_ai_override_off": not s.allow_live_llm_for_gmail,
+    "s3_credentials_configured": bool(s.seaweedfs_access_key and s.seaweedfs_secret_key and s.seaweedfs_access_key.get_secret_value().strip() and s.seaweedfs_secret_key.get_secret_value().strip()),
+    "s3_endpoint": s.seaweedfs_s3_endpoint,
+}
+print(json.dumps(checks))
+'@
+$rawCheck = $settingsCheck | & $python -
+if ($LASTEXITCODE -ne 0) { throw 'Application configuration could not be loaded. No credentials were printed or changed.' }
+$cfg = $rawCheck | ConvertFrom-Json
+$required = @('python','gmail_oauth_configured','app_secret_configured','agent_live','memory_live','seaweed_live','single_worker','gmail_ai_override_off','s3_credentials_configured')
+$missing = @($required | Where-Object { -not [bool]$cfg.$_ })
+if ($missing.Count) { throw "Demo configuration is incomplete: $($missing -join ', '). Update the existing local .env manually; this script never writes credentials." }
+if ($cfg.s3_endpoint -ne "http://127.0.0.1:$SeaweedS3Port") { throw "SEAWEEDFS_S3_ENDPOINT must be http://127.0.0.1:$SeaweedS3Port for this launcher." }
+
+& $python -m pip check | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'Python dependency check failed. Repair the .venv before starting the demo.' }
+Push-Location (Join-Path $root 'frontend')
+try { & npm.cmd ls --depth=0 | Out-Null; if ($LASTEXITCODE -ne 0) { throw 'Frontend dependencies are incomplete. Run npm.cmd install in frontend.' } }
+finally { Pop-Location }
+
+foreach ($port in @(19333,18080,18888,$SeaweedS3Port)) { Assert-PortAvailable $port 'seaweedfs' 'weed.exe' }
+Assert-PortAvailable $ApiPort 'backend' 'uvicorn'
+Assert-PortAvailable $FrontendPort 'frontend' 'npm'
+
+# Build a private S3 identity file from validated local settings. The credentials
+# are never printed and the file is restricted to the current Windows account.
+$s3Writer = @'
+import json, os
+from pathlib import Path
+from app.config import get_settings
+s = get_settings()
+path = Path(os.environ["DEMO_S3_CONFIG_PATH"])
+path.parent.mkdir(parents=True, exist_ok=True)
+data = {"identities": [{"name": "local-demo", "credentials": [{"accessKey": s.seaweedfs_access_key.get_secret_value(), "secretKey": s.seaweedfs_secret_key.get_secret_value()}], "actions": ["Read", "Write", "List", "Tagging"]}]}
+path.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+'@
+$env:DEMO_S3_CONFIG_PATH = Join-Path $privateRoot 'seaweedfs-s3.json'
+$s3Writer | & $python -
+if ($LASTEXITCODE -ne 0) { throw 'Could not prepare the private SeaweedFS configuration.' }
+$currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+& icacls.exe $privateRoot /inheritance:r /grant:r "$currentIdentity`:(OI)(CI)F" /T /C | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'Could not restrict permissions on private demo configuration.' }
+
+if (-not (Test-Tracked 'seaweedfs' 'weed.exe')) {
+    $weedArgs = @('mini',('-dir="{0}"' -f $seaweedData),'-ip=127.0.0.1','-ip.bind=127.0.0.1','-master.port=19333','-volume.port=18080','-filer.port=18888','-s3',"-s3.port=$SeaweedS3Port",('-s3.config="{0}"' -f $env:DEMO_S3_CONFIG_PATH))
+    $oldDebug = $env:DEBUG
+    try {
+        Remove-Item Env:DEBUG -ErrorAction SilentlyContinue
+        Start-Tracked 'seaweedfs' $SeaweedExe $weedArgs $root 'weed.exe'
+    } finally {
+        if ($null -ne $oldDebug) { $env:DEBUG = $oldDebug }
+    }
+}
+foreach ($port in @(19333,18080,18888,$SeaweedS3Port)) { Wait-Port $port 60 'SeaweedFS' }
+
+$backendArgs = @('-m','uvicorn','app.api.main:create_app','--factory','--host','127.0.0.1','--port',"$ApiPort",'--workers','1','--no-access-log')
+Start-Tracked 'backend' $python $backendArgs $root 'uvicorn'
+Wait-Http "http://127.0.0.1:$ApiPort/health/ready" 180 'FastAPI readiness' | Out-Null
+$providerStatus = Invoke-RestMethod -Uri "http://127.0.0.1:$ApiPort/api/v1/providers/status" -TimeoutSec 10
+if (-not $providerStatus.agent.ready -or -not $providerStatus.memory.cognee.ready -or -not $providerStatus.memory.mem0.ready -or -not $providerStatus.object_storage.ready) {
+    throw 'One or more configured live providers are not ready. The launcher will not fall back to mocks; inspect sanitized health status and private logs.'
+}
+
+$npm = (Get-Command npm.cmd).Source
+$frontArgs = @('run','dev','--','--host','127.0.0.1','--port',"$FrontendPort",'--strictPort')
+Start-Tracked 'frontend' $npm $frontArgs (Join-Path $root 'frontend') 'npm'
+Wait-Http "http://127.0.0.1:$FrontendPort/" 60 'React frontend' | Out-Null
+
+Write-DemoStatus "Demo ready: http://127.0.0.1:$FrontendPort (API http://127.0.0.1:$ApiPort). Gmail AI override remains OFF; per-user consent also starts false."
+Write-DemoStatus "Persistent demo SeaweedFS data: $seaweedData. Private logs/config are under data/demo and are ignored by Git."

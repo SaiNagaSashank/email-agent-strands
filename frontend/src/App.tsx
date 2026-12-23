@@ -543,6 +543,25 @@ export function App() {
   const hasGmailAccount = accounts.some((a) => a.provider === "gmail" && a.status !== "archived");
   const latestJob = jobs[0] || null;
   const isSimulatedAccount = activeAccount?.provider !== "gmail";
+  const agentMode = providersStatus?.agent.mode || "unavailable";
+  const assistantLabel = agentMode === "live"
+    ? bedrockConsent.authorized
+      ? "AI Assistant · Live"
+      : "AI Assistant · Live provider (Gmail AI not authorized)"
+    : agentMode === "mock"
+      ? "AI Assistant · Simulated"
+      : "AI Assistant · Unavailable";
+
+  const openSourceEmail = async (source: SourceReference) => {
+    if (!accessToken || !activeAccountId) return;
+    if (source.thread_id) {
+      await handleSelectThread(source.thread_id);
+      return;
+    }
+    const hits = await api.searchMessages(accessToken, activeAccountId, source.email_id);
+    setThreadMessages(hits);
+    setSelectedThreadId(null);
+  };
 
   return (
     <div className="app-shell">
@@ -655,6 +674,11 @@ export function App() {
                       State: <strong>{workspaceStatus.workspace_state.toUpperCase()}</strong>
                       {workspaceStatus.operation_stage ? ` · Stage: ${workspaceStatus.operation_stage}` : ""}
                       {archiveBusy ? ` · ${archiveBusy}` : ""}
+                    </div>
+                  )}
+                  {workspaceStatus?.operation_error && (
+                    <div role="alert" style={{ fontSize: 11, color: "#991b1b", marginBottom: 8 }}>
+                      Recovery status: {workspaceStatus.operation_error}
                     </div>
                   )}
                   {snapshots
@@ -1207,7 +1231,7 @@ export function App() {
           {/* Column 4: Simulated AI Assistant Conversation Panel */}
           <aside className="panel panel-muted" style={{ borderRight: "none" }}>
             <div className="section">
-              <h3>AI Assistant (Simulated)</h3>
+              <h3>{assistantLabel}</h3>
               <div style={{ fontSize: 11, color: "#64748b" }}>
                 Provider: <strong>{activeAccount?.active_memory_provider || "-"}</strong> · Sessions:{" "}
                 {sessions.length}
@@ -1220,7 +1244,19 @@ export function App() {
                   {m.metadata?.sources && m.metadata.sources.length > 0 && (
                     <div style={{ marginTop: 6, fontSize: 11, color: "#475569", borderTop: "1px solid #cbd5e1", paddingTop: 4 }}>
                       Sources:{" "}
-                      {m.metadata.sources.map((s) => `${s.subject} (${s.sender})`).join(" · ")}
+                      {m.metadata.sources.map((s, index) => (
+                        <React.Fragment key={`${s.email_id}-${index}`}>
+                          {index > 0 ? " · " : ""}
+                          <button
+                            type="button"
+                            className="source-link"
+                            onClick={() => void openSourceEmail(s)}
+                            title={`Open source email from ${s.sender}`}
+                          >
+                            {s.subject || s.email_id}
+                          </button>
+                        </React.Fragment>
+                      ))}
                     </div>
                   )}
                 </div>
@@ -1235,7 +1271,20 @@ export function App() {
                   <div>{streamingText || "..."}</div>
                   {streamingSources.length > 0 && (
                     <div style={{ marginTop: 6, fontSize: 11, color: "#475569" }}>
-                      Sources: {streamingSources.map((s) => s.subject).join(" · ")}
+                      Sources:{" "}
+                      {streamingSources.map((s, index) => (
+                        <React.Fragment key={`${s.email_id}-${index}`}>
+                          {index > 0 ? " · " : ""}
+                          <button
+                            type="button"
+                            className="source-link"
+                            onClick={() => void openSourceEmail(s)}
+                            title={`Open source email from ${s.sender}`}
+                          >
+                            {s.subject || s.email_id}
+                          </button>
+                        </React.Fragment>
+                      ))}
                     </div>
                   )}
                 </div>
