@@ -2,11 +2,32 @@
 
 from __future__ import annotations
 
+import subprocess
+from pathlib import Path
+
 from fastapi import APIRouter, Depends, Response, status
 
 from app.api.deps import AppContainer, get_container
 
 router = APIRouter(tags=["health"])
+
+
+def _resolve_backend_sha() -> str:
+    try:
+        repo_root = Path(__file__).resolve().parents[4]
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short=12", "HEAD"],
+            cwd=str(repo_root),
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2.0,
+        )
+        return out.strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
+_BACKEND_SHA = _resolve_backend_sha()
 
 
 @router.get("/health")
@@ -17,6 +38,7 @@ async def liveness(container: AppContainer = Depends(get_container)) -> dict[str
         "status": "ok",
         "service": settings.app_name,
         "version": settings.app_version,
+        "commit_sha": _BACKEND_SHA,
         "environment": settings.app_env.value,
     }
 
@@ -47,6 +69,8 @@ async def readiness(
 
     return {
         "status": "ready" if ready else "degraded",
+        "version": container.settings.app_version,
+        "commit_sha": _BACKEND_SHA,
         "database": {"healthy": db_ok, "error": db_error},
         "object_storage": storage_health,
         "memory_providers": {

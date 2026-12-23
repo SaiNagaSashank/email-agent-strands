@@ -3,6 +3,10 @@ param([int]$ApiPort = 8000, [int]$FrontendPort = 5173, [int]$SeaweedS3Port = 183
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+$canonicalWorktree = 'F:\mark\strands\.worktrees\integration-latest'
+if ($root.TrimEnd('\') -ne $canonicalWorktree) {
+    throw "Stop-EmailAgentDemo.ps1 must run from the canonical integration/latest worktree ($canonicalWorktree), not $root."
+}
 $repoRootCandidate = Split-Path (Split-Path $root -Parent) -Parent
 $python = @(
     (Join-Path $root '.venv/Scripts/python.exe'),

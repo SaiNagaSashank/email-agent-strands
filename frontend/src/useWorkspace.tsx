@@ -1,0 +1,1163 @@
+import React, { useRef, useCallback, useEffect, useState } from "react";
+import { api } from "./api";
+import type {
+  AgentSession,
+  BackgroundJob,
+  ConnectedAccount,
+  EmailMessage,
+  EmailSyncCheckpoint,
+  EmailThread,
+  IngestionCoverageItem,
+  ProviderCapability,
+  ProvidersStatusReport,
+  SessionMessage,
+  SourceReference,
+  SyncStatusItem,
+  User,
+  WorkspaceSnapshot,
+  WorkspaceStatus,
+} from "./types";
+
+export function useWorkspace() {
+  const [user, setUser] = useState<User | null>(null);
+  const [accessToken, setAccessToken] = useState<string>("");
+  const [accounts, setAccounts] = useState<ConnectedAccount[]>([]);
+  const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
+
+  const [gmailConfigured, setGmailConfigured] = useState(false);
+  const [gmailAuthStatus, setGmailAuthStatus] = useState<string>("unknown");
+  const [syncInProgress, setSyncInProgress] = useState(false);
+
+  const [threads, setThreads] = useState<EmailThread[]>([]);
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [threadMessages, setThreadMessages] = useState<EmailMessage[]>([]);
+
+  const [checkpoint, setCheckpoint] = useState<EmailSyncCheckpoint | null>(
+    null,
+  );
+  const [jobs, setJobs] = useState<BackgroundJob[]>([]);
+  const [providers, setProviders] = useState<ProviderCapability[]>([]);
+  const [providersStatus, setProvidersStatus] =
+    useState<ProvidersStatusReport | null>(null);
+  const [memorySync, setMemorySync] = useState<SyncStatusItem[]>([]);
+  const [ingestionCoverage, setIngestionCoverage] = useState<
+    IngestionCoverageItem[]
+  >([]);
+  const [sessions, setSessions] = useState<AgentSession[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [chatMessages, setChatMessages] = useState<SessionMessage[]>([]);
+  const [streamingText, setStreamingText] = useState<string | null>(null);
+  const [streamingStage, setStreamingStage] = useState<string | null>(null);
+  const [streamingSources, setStreamingSources] = useState<SourceReference[]>(
+    [],
+  );
+  const [streamAbort, setStreamAbort] = useState<AbortController | null>(null);
+  const [bedrockConsent, setBedrockConsent] = useState<{
+    authorized: boolean;
+    notice: string;
+  }>({
+    authorized: false,
+    notice:
+      "Relevant email content will be processed by AWS Bedrock when the live AI assistant is enabled.",
+  });
+  const [chatInput, setChatInput] = useState("");
+
+  const [newLabel, setNewLabel] = useState("");
+  const [newEmail, setNewEmail] = useState("");
+  const [accountModal, setAccountModal] = useState<{
+    mode: "reconnect" | "remove";
+    account: ConnectedAccount;
+  } | null>(null);
+  const [pendingGmailSwitch, setPendingGmailSwitch] = useState<{
+    pendingSwitchId: string;
+    previousAccount: ConnectedAccount;
+    newEmail: string;
+    targetSnapshot: WorkspaceSnapshot | null;
+  } | null>(null);
+  const [currentSwitchAction, setCurrentSwitchAction] = useState<
+    "archive" | "clear"
+  >("archive");
+  const [targetSwitchAction, setTargetSwitchAction] = useState<
+    "restore" | "fresh"
+  >("restore");
+  const [confirmFresh, setConfirmFresh] = useState(false);
+  const [retentionAction, setRetentionAction] = useState<"retain" | "clear">(
+    "retain",
+  );
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [snapshots, setSnapshots] = useState<WorkspaceSnapshot[]>([]);
+  const [workspaceStatus, setWorkspaceStatus] =
+    useState<WorkspaceStatus | null>(null);
+  const [archiveBusy, setArchiveBusy] = useState<string | null>(null);
+  const [deleteSnapshotModal, setDeleteSnapshotModal] =
+    useState<WorkspaceSnapshot | null>(null);
+  const [confirmDeleteSnapshot, setConfirmDeleteSnapshot] = useState(false);
+
+  const [healthInfo, setHealthInfo] = useState<Record<string, unknown> | null>(
+    null,
+  );
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const activeAccount =
+    accounts.find(
+      (a) => a.account_id === activeAccountId && a.status === "active",
+    ) || null;
+
+  const selection = useRef(0);
+  const epoch = useRef(0);
+  const [loading, setLoading] = useState(true);
+  const [reading, setReading] = useState(false);
+  const [retry, setRetry] = useState("");
+  const loadAccountScope = useCallback(
+    async (token: string, account: ConnectedAccount) => {
+      const rev = ++epoch.current;
+      const initial = ++selection.current;
+      setRetry("");
+      setChatInput("");
+      setStreamingText(null);
+      setStreamingSources([]);
+      setStreamAbort(null);
+      setStreamingStage(null);
+      setReading(false);
+      setIngestionCoverage([]);
+      const accountId = account.account_id;
+
+      setThreads([]);
+      setSelectedThreadId(null);
+      setThreadMessages([]);
+
+      setSessions([]);
+      setActiveSessionId(null);
+      setChatMessages([]);
+      setCheckpoint(null);
+      setJobs([]);
+      setMemorySync([]);
+
+      const [thrList, syncRes, jobList, sessList, memSyncList, covList] =
+        await Promise.all([
+          api.listThreads(token, accountId),
+          api.getSyncStatus(token, accountId),
+          api.listJobs(token, accountId),
+          api.listSessions(token, accountId),
+          api.listMemorySyncStatus(token, accountId),
+          api.getMemoryCoverage(token, accountId),
+        ]);
+      if (epoch.current !== rev) return;
+      setThreads(thrList);
+      setCheckpoint(syncRes.checkpoint);
+      setJobs(jobList);
+      setSessions(sessList);
+      setMemorySync(memSyncList);
+      setIngestionCoverage(covList);
+
+      if (account.provider === "gmail") {
+        const gStatus = await api.getGmailStatus(token, accountId);
+        if (epoch.current !== rev) return;
+        setGmailAuthStatus(gStatus.authorization_status);
+      } else {
+        setGmailAuthStatus("simulated");
+      }
+
+      if (thrList.length > 0 && initial === selection.current) {
+        setSelectedThreadId(thrList[0].thread_id);
+        const detail = await api.getThreadDetail(
+          token,
+          accountId,
+          thrList[0].thread_id,
+        );
+        if (epoch.current !== rev) return;
+        if (initial === selection.current) setThreadMessages(detail.messages);
+      }
+      if (sessList.length > 0) {
+        setActiveSessionId(sessList[0].session_id);
+        const rows = await api.listSessionMessages(
+          token,
+          accountId,
+          sessList[0].session_id,
+        );
+        if (epoch.current === rev) setChatMessages(rows);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    async function bootstrap() {
+      try {
+        const [provList, ready, connInfo, pStatus] = await Promise.all([
+          api.listProviders(),
+          api.healthReady().catch(() => null),
+          api.listConnectors(),
+          api.getProvidersStatus(),
+        ]);
+        if (cancelled) return;
+        setProviders(provList);
+        setHealthInfo(ready);
+        setGmailConfigured(connInfo.gmail_oauth_configured);
+        setProvidersStatus(pStatus);
+
+        let activeUser: User | null = null;
+        let token = "";
+        let allAccounts: ConnectedAccount[] = [];
+
+        const savedRaw = window.sessionStorage.getItem("strands_auth_session");
+        if (savedRaw) {
+          try {
+            const saved = JSON.parse(savedRaw) as {
+              user: User;
+              accessToken: string;
+            };
+            if (saved.accessToken && saved.user) {
+              allAccounts = await api.listAccounts(saved.accessToken);
+              activeUser = saved.user;
+              token = saved.accessToken;
+            }
+          } catch {
+            throw new Error(
+              "Could not resume your session. Check the server and reload.",
+            );
+          }
+        }
+
+        if (!activeUser || !token) {
+          const createdUser = await api.createUser(
+            "Enterprise Demo User",
+            "demo@enterprise.local",
+          );
+          token = createdUser.access_token || "";
+          activeUser = createdUser;
+          window.sessionStorage.setItem(
+            "strands_auth_session",
+            JSON.stringify({ user: activeUser, accessToken: token }),
+          );
+          if (
+            pStatus.agent.mode === "mock" &&
+            !connInfo.gmail_oauth_configured
+          ) {
+            const acctA = await api.connectAccount(token, {
+              display_label: "Work Gmail (Simulated)",
+              email: "work@enterprise.example",
+              provider: "mock_gmail",
+              memory_provider: "mock_cognee",
+            });
+            await api.syncEmails(token, acctA.account_id);
+            await api.createSession(token, acctA.account_id, "Inbox Assistant");
+            allAccounts = await api.listAccounts(token);
+          }
+        }
+
+        if (cancelled) return;
+        setUser(activeUser);
+        setAccessToken(token);
+        setAccounts(allAccounts);
+        api
+          .getBedrockConsent(token)
+          .then((c) => {
+            if (!cancelled)
+              setBedrockConsent({
+                authorized: c.bedrock_gmail_authorized,
+                notice: c.notice,
+              });
+          })
+          .catch(() => {});
+        Promise.all([api.listSnapshots(token), api.getWorkspaceStatus(token)])
+          .then(([snaps, ws]) => {
+            if (!cancelled) {
+              setSnapshots(snaps);
+              setWorkspaceStatus(ws);
+            }
+          })
+          .catch(() => {});
+
+        // Handle OAuth callback params if returning from Google OAuth consent
+        const params = new URLSearchParams(window.location.search);
+        const oauthCode = params.get("code");
+        const oauthState = params.get("state");
+        if (oauthCode && oauthState && token) {
+          const cb = await api.completeGmailCallback(
+            token,
+            oauthCode,
+            oauthState,
+          );
+          window.history.replaceState({}, "", window.location.pathname);
+          if (
+            cb.status === "confirmation_required" &&
+            cb.pending_switch_id &&
+            cb.previous_account
+          ) {
+            setPendingGmailSwitch({
+              pendingSwitchId: cb.pending_switch_id,
+              previousAccount: cb.previous_account,
+              newEmail: cb.verified_email,
+              targetSnapshot: cb.target_snapshot ?? null,
+            });
+            setCurrentSwitchAction("archive");
+            setTargetSwitchAction(cb.target_snapshot ? "restore" : "fresh");
+            setConfirmClear(false);
+            setConfirmFresh(false);
+          } else if (cb.account) {
+            const existingSessions = await api.listSessions(
+              token,
+              cb.account.account_id,
+            );
+            if (existingSessions.length === 0) {
+              await api.createSession(
+                token,
+                cb.account.account_id,
+                "Gmail Assistant",
+              );
+            }
+            const refreshed = await api.listAccounts(token);
+            setAccounts(refreshed);
+            await refreshWorkspaceLists(token);
+            setActiveAccountId(cb.account.account_id);
+            await loadAccountScope(token, cb.account);
+            return;
+          }
+        }
+
+        const firstActive = allAccounts.find((a) => a.status === "active");
+        if (firstActive) {
+          setActiveAccountId(firstActive.account_id);
+          await loadAccountScope(token, firstActive);
+        }
+      } catch (err) {
+        if (!cancelled)
+          setErrorMsg(err instanceof Error ? err.message : "Bootstrap failed");
+      }
+    }
+    void bootstrap().finally(() => {
+      if (!cancelled) setLoading(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [loadAccountScope]);
+
+  const handleSelectAccount = async (acct: ConnectedAccount) => {
+    if (!accessToken || acct.status !== "active") return;
+    setErrorMsg(null);
+    await api.switchAccount(accessToken, acct.account_id);
+    setActiveAccountId(acct.account_id);
+    await loadAccountScope(accessToken, acct);
+  };
+
+  const handleConnectMockAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!accessToken || !newLabel.trim()) return;
+    setErrorMsg(null);
+    const created = await api.connectAccount(accessToken, {
+      display_label: newLabel.trim(),
+      email: newEmail.trim() || undefined,
+      provider: "mock_gmail",
+      memory_provider: "mock_cognee",
+    });
+    await api.syncEmails(accessToken, created.account_id);
+    await api.createSession(accessToken, created.account_id, "Inbox Assistant");
+    setNewLabel("");
+    setNewEmail("");
+    setAccounts(await api.listAccounts(accessToken));
+    setActiveAccountId(created.account_id);
+    await loadAccountScope(accessToken, created);
+  };
+
+  const handleConnectGmail = async () => {
+    if (!accessToken) return;
+    setErrorMsg(null);
+    try {
+      const auth = await api.authorizeGmail(accessToken);
+      window.location.href = auth.authorization_url;
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Gmail OAuth initiation failed",
+      );
+    }
+  };
+
+  const handleSyncNow = async () => {
+    if (!accessToken || !activeAccount) return;
+    setErrorMsg(null);
+    const rev = epoch.current;
+    setSyncInProgress(true);
+    try {
+      await api.syncEmails(accessToken, activeAccount.account_id);
+      if (rev === epoch.current) await refreshInbox();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Email sync failed");
+    } finally {
+      setSyncInProgress(false);
+    }
+  };
+
+  const refreshInbox = async () => {
+    if (!activeAccountId) return;
+    const rev = epoch.current;
+    const [list, status, cov, j] = await Promise.all([
+      api.listThreads(accessToken, activeAccountId),
+      api.getSyncStatus(accessToken, activeAccountId),
+      api.getMemoryCoverage(accessToken, activeAccountId),
+      api.listJobs(accessToken, activeAccountId),
+    ]);
+    if (rev !== epoch.current) return;
+    setThreads(list);
+    setCheckpoint(status.checkpoint);
+    setIngestionCoverage(cov);
+    setJobs(j);
+  };
+  const handleSelectThread = async (threadId: string) => {
+    if (!activeAccountId) return;
+    const rev = ++selection.current;
+    setSelectedThreadId(threadId);
+    setReading(true);
+    setThreadMessages([]);
+    try {
+      const detail = await api.getThreadDetail(
+        accessToken,
+        activeAccountId,
+        threadId,
+      );
+      if (rev === selection.current) setThreadMessages(detail.messages);
+    } catch (e) {
+      if (rev === selection.current) setErrorMsg(String(e));
+    } finally {
+      if (rev === selection.current) setReading(false);
+    }
+  };
+  const handleSwitchProvider = async (providerName: string) => {
+    if (!accessToken || !activeAccountId) return;
+    setErrorMsg(null);
+    const rev = epoch.current;
+    try {
+      await api.switchProvider(
+        accessToken,
+        activeAccountId,
+        providerName,
+        activeSessionId || undefined,
+      );
+      const accounts = await api.listAccounts(accessToken);
+      if (rev !== epoch.current) return;
+      setAccounts(accounts);
+      setMemorySync(
+        await api.listMemorySyncStatus(accessToken, activeAccountId),
+      );
+      const coverage = await api.getMemoryCoverage(
+        accessToken,
+        activeAccountId,
+      );
+      if (rev === epoch.current) setIngestionCoverage(coverage);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Failed to switch memory provider",
+      );
+    }
+  };
+
+  const handleBackfillProvider = async () => {
+    if (!accessToken || !activeAccountId) return;
+    setErrorMsg(null);
+    const rev = epoch.current;
+    try {
+      await api.backfillMemory(
+        accessToken,
+        activeAccountId,
+        activeAccount?.active_memory_provider,
+      );
+      const coverage = await api.getMemoryCoverage(
+        accessToken,
+        activeAccountId,
+      );
+      if (rev === epoch.current) setIngestionCoverage(coverage);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Backfill failed");
+    }
+  };
+
+  const handleSendChat = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (
+      !accessToken ||
+      !activeAccountId ||
+      !activeSessionId ||
+      !chatInput.trim()
+    )
+      return;
+    const rev = epoch.current;
+    let finished = false;
+    if (streamAbort) return;
+    setRetry("");
+    const text = chatInput.trim();
+    setChatInput("");
+    setErrorMsg(null);
+    const tempUserMsg: SessionMessage = {
+      message_id: `temp_${Date.now()}`,
+      role: "user",
+      content: text,
+      memory_provider: activeAccount?.active_memory_provider || null,
+      created_at: new Date().toISOString(),
+    };
+    setChatMessages((prev) => [...prev, tempUserMsg]);
+    setStreamingText("");
+    setStreamingStage(null);
+    setStreamingSources([]);
+    const controller = new AbortController();
+    setStreamAbort(controller);
+    try {
+      await api.streamTurn(
+        accessToken,
+        activeAccountId,
+        activeSessionId,
+        text,
+        {
+          onAccepted: () =>
+            rev === epoch.current && setStreamingStage("accepted"),
+          onStatus: (stage) =>
+            rev === epoch.current && setStreamingStage(stage),
+          onToolExecution: (toolName) =>
+            rev === epoch.current &&
+            setStreamingStage(`tool_execution:${toolName}`),
+          onDelta: (chunk) => {
+            if (rev !== epoch.current) return;
+            setStreamingStage("streaming_response");
+            setStreamingText((prev) => (prev ?? "") + chunk);
+          },
+          onSources: (sources) =>
+            rev === epoch.current && setStreamingSources(sources),
+          onRecoverableError: (detail) => setErrorMsg(detail),
+          onDone: (payload) => {
+            finished = true;
+            if (rev !== epoch.current) return;
+            setStreamingText(null);
+            setStreamingStage(null);
+            setStreamingSources([]);
+            setStreamAbort(null);
+            setChatMessages((prev) => [
+              ...prev.filter((m) => m.message_id !== tempUserMsg.message_id),
+              payload.user_message,
+              payload.assistant_message,
+            ]);
+          },
+        },
+        controller.signal,
+      );
+      if (!finished)
+        throw Error(
+          "The stream ended before completion. Check history before retrying.",
+        );
+    } catch (err) {
+      if (rev !== epoch.current) return;
+      setRetry(text);
+      setChatMessages((prev) => prev.filter((m) => m !== tempUserMsg));
+      const wasAborted =
+        err instanceof DOMException && err.name === "AbortError";
+      setStreamingStage(null);
+      setStreamAbort(null);
+      if (wasAborted) {
+        setStreamingText((prev) =>
+          prev ? `${prev}\n\n[Generation stopped before completion]` : null,
+        );
+        setErrorMsg(
+          "Generation stopped by user; incomplete response was not saved as completed.",
+        );
+      } else {
+        setStreamingText(null);
+        setErrorMsg(
+          err instanceof Error ? err.message : "Assistant turn failed",
+        );
+      }
+    }
+  };
+
+  const refreshWorkspaceLists = useCallback(async (token: string) => {
+    const [updatedAccounts, updatedSnaps, updatedWs, consent] =
+      await Promise.all([
+        api.listAccounts(token),
+        api.listSnapshots(token),
+        api.getWorkspaceStatus(token),
+        api.getBedrockConsent(token),
+      ]);
+    setAccounts(updatedAccounts);
+    setSnapshots(updatedSnaps);
+    setWorkspaceStatus(updatedWs);
+    setBedrockConsent({
+      authorized: consent.bedrock_gmail_authorized,
+      notice: consent.notice,
+    });
+    return updatedAccounts;
+  }, []);
+
+  const handleArchiveAccount = async (acct: ConnectedAccount) => {
+    if (!accessToken) return;
+    setErrorMsg(null);
+    setArchiveBusy(`Archiving ${acct.display_label}...`);
+    try {
+      await api.archiveWorkspace(accessToken, acct.account_id);
+      const updated = await refreshWorkspaceLists(accessToken);
+      if (activeAccountId === acct.account_id) {
+        const next = updated.find((a) => a.status === "active") || null;
+        setActiveAccountId(next ? next.account_id : null);
+        if (next) {
+          await loadAccountScope(accessToken, next);
+        } else {
+          setThreads([]);
+          setThreadMessages([]);
+          setSessions([]);
+          setChatMessages([]);
+          setCheckpoint(null);
+        }
+      }
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Workspace archive failed",
+      );
+      await refreshWorkspaceLists(accessToken).catch(() => {});
+    } finally {
+      setArchiveBusy(null);
+    }
+  };
+
+  const handleRestoreSnapshot = async (snap: WorkspaceSnapshot) => {
+    if (!accessToken) return;
+    setErrorMsg(null);
+    setArchiveBusy(`Restoring ${snap.display_label}...`);
+    try {
+      const res = await api.restoreSnapshot(accessToken, snap.snapshot_id);
+      await refreshWorkspaceLists(accessToken);
+      setActiveAccountId(res.account.account_id);
+      await loadAccountScope(accessToken, res.account);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Workspace restore failed",
+      );
+      await refreshWorkspaceLists(accessToken).catch(() => {});
+    } finally {
+      setArchiveBusy(null);
+    }
+  };
+
+  const handleDisconnect = async (acct: ConnectedAccount) => {
+    if (!accessToken) return;
+    await api.disconnectAccount(accessToken, acct.account_id);
+    const updated = await api.listAccounts(accessToken);
+    setAccounts(updated);
+    if (activeAccountId === acct.account_id) {
+      const next = updated.find((a) => a.status === "active") || null;
+      setActiveAccountId(next ? next.account_id : null);
+      if (next) await loadAccountScope(accessToken, next);
+    }
+  };
+
+  const handleConfirmAccountModal = async () => {
+    if (!accessToken || !accountModal) return;
+    setErrorMsg(null);
+    try {
+      const target = accountModal.account;
+      if (accountModal.mode === "reconnect") {
+        const res = await api.reconnectAccount(
+          accessToken,
+          target.account_id,
+          retentionAction,
+          retentionAction === "clear" ? confirmClear : false,
+        );
+        const updated = await api.listAccounts(accessToken);
+        setAccounts(updated);
+        setActiveAccountId(res.account.account_id);
+        await loadAccountScope(accessToken, res.account);
+      } else {
+        await api.removeAccount(
+          accessToken,
+          target.account_id,
+          retentionAction,
+          retentionAction === "clear" ? confirmClear : false,
+        );
+        const updated = await api.listAccounts(accessToken);
+        setAccounts(updated);
+        if (activeAccountId === target.account_id) {
+          const next = updated.find((a) => a.status === "active") || null;
+          setActiveAccountId(next ? next.account_id : null);
+          if (next) {
+            await loadAccountScope(accessToken, next);
+          } else {
+            setThreads([]);
+            setThreadMessages([]);
+            setSessions([]);
+            setChatMessages([]);
+            setCheckpoint(null);
+          }
+        }
+      }
+      setAccountModal(null);
+      setConfirmClear(false);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Account action failed");
+    }
+  };
+
+  useEffect(() => {
+    if (!accessToken || !archiveBusy) return;
+    let alive = true;
+    const timer = setInterval(
+      () =>
+        api
+          .getWorkspaceStatus(accessToken)
+          .then((x) => {
+            if (alive) setWorkspaceStatus(x);
+          })
+          .catch(() => {}),
+      1500,
+    );
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [archiveBusy, accessToken]);
+  const modalOpen = !!(
+    pendingGmailSwitch ||
+    accountModal ||
+    deleteSnapshotModal
+  );
+  const dialogs = (
+    <>
+      {" "}
+      {pendingGmailSwitch && (
+        <div className="modal-backdrop">
+          <div
+            className="modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Account action"
+          >
+            <h3 style={{ marginTop: 0 }}>Switch Active Gmail Account</h3>
+            <p style={{ fontSize: 13, color: "#475569" }}>
+              Verified target account:{" "}
+              <strong>{pendingGmailSwitch.newEmail}</strong>. Original Gmail
+              emails are never modified or deleted.
+            </p>
+            <div
+              style={{
+                marginBottom: 12,
+                padding: 10,
+                background: "#f8fafc",
+                borderRadius: 6,
+              }}
+            >
+              <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 6 }}>
+                1. Current Account (
+                {pendingGmailSwitch.previousAccount.display_label})
+              </div>
+              <label
+                style={{ display: "block", marginBottom: 6, fontSize: 13 }}
+              >
+                <input
+                  type="radio"
+                  checked={currentSwitchAction === "archive"}
+                  onChange={() => {
+                    setCurrentSwitchAction("archive");
+                    setConfirmClear(false);
+                  }}
+                />{" "}
+                Keep and archive application data (SeaweedFS snapshot)
+              </label>
+              <label
+                style={{ display: "block", marginBottom: 6, fontSize: 13 }}
+              >
+                <input
+                  type="radio"
+                  checked={currentSwitchAction === "clear"}
+                  onChange={() => setCurrentSwitchAction("clear")}
+                />{" "}
+                Permanently clear application data
+              </label>
+              {currentSwitchAction === "clear" && (
+                <label
+                  style={{
+                    display: "block",
+                    marginTop: 4,
+                    fontSize: 12,
+                    color: "#b91c1c",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={confirmClear}
+                    onChange={(e) => setConfirmClear(e.target.checked)}
+                  />{" "}
+                  I confirm permanently clearing{" "}
+                  {pendingGmailSwitch.previousAccount.display_label}.
+                </label>
+              )}
+            </div>
+
+            {pendingGmailSwitch.targetSnapshot && (
+              <div
+                style={{
+                  marginBottom: 12,
+                  padding: 10,
+                  background: "#f8fafc",
+                  borderRadius: 6,
+                }}
+              >
+                <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 6 }}>
+                  2. Target Account ({pendingGmailSwitch.newEmail}) — Archived
+                  Snapshot Found
+                </div>
+                <div
+                  style={{ fontSize: 11, color: "#64748b", marginBottom: 6 }}
+                >
+                  Created{" "}
+                  {new Date(
+                    pendingGmailSwitch.targetSnapshot.created_at,
+                  ).toLocaleString()}{" "}
+                  ·{" "}
+                  {(
+                    pendingGmailSwitch.targetSnapshot.size_bytes / 1024
+                  ).toFixed(1)}{" "}
+                  KB
+                </div>
+                <label
+                  style={{ display: "block", marginBottom: 6, fontSize: 13 }}
+                >
+                  <input
+                    type="radio"
+                    checked={targetSwitchAction === "restore"}
+                    onChange={() => {
+                      setTargetSwitchAction("restore");
+                      setConfirmFresh(false);
+                    }}
+                  />{" "}
+                  Restore its existing workspace
+                </label>
+                <label
+                  style={{ display: "block", marginBottom: 6, fontSize: 13 }}
+                >
+                  <input
+                    type="radio"
+                    checked={targetSwitchAction === "fresh"}
+                    onChange={() => setTargetSwitchAction("fresh")}
+                  />{" "}
+                  Start fresh and delete the archived snapshot
+                </label>
+                {targetSwitchAction === "fresh" && (
+                  <label
+                    style={{
+                      display: "block",
+                      marginTop: 4,
+                      fontSize: 12,
+                      color: "#b91c1c",
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={confirmFresh}
+                      onChange={(e) => setConfirmFresh(e.target.checked)}
+                    />{" "}
+                    I confirm permanently deleting the archived snapshot and
+                    starting fresh.
+                  </label>
+                )}
+              </div>
+            )}
+
+            <div
+              style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}
+            >
+              <button
+                autoFocus
+                className="btn"
+                onClick={() => setPendingGmailSwitch(null)}
+              >
+                Cancel
+              </button>
+              <button
+                className="btn btn-primary"
+                disabled={
+                  (currentSwitchAction === "clear" && !confirmClear) ||
+                  (Boolean(pendingGmailSwitch.targetSnapshot) &&
+                    targetSwitchAction === "fresh" &&
+                    !confirmFresh)
+                }
+                onClick={async () => {
+                  if (!accessToken) return;
+                  setErrorMsg(null);
+                  try {
+                    setArchiveBusy("Switching workspaces");
+                    const res = await api.confirmGmailSwitch(
+                      accessToken,
+                      pendingGmailSwitch.pendingSwitchId,
+                      {
+                        confirmClear,
+                        currentAccountAction: currentSwitchAction,
+                        targetAccountAction: pendingGmailSwitch.targetSnapshot
+                          ? targetSwitchAction
+                          : undefined,
+                        confirmFresh,
+                      },
+                    );
+                    const existingSessions = await api.listSessions(
+                      accessToken,
+                      res.account.account_id,
+                    );
+                    if (existingSessions.length === 0) {
+                      await api.createSession(
+                        accessToken,
+                        res.account.account_id,
+                        "Gmail Assistant",
+                      );
+                    }
+                    setPendingGmailSwitch(null);
+                    setConfirmClear(false);
+                    setConfirmFresh(false);
+                    await refreshWorkspaceLists(accessToken);
+                    setActiveAccountId(res.account.account_id);
+                    await loadAccountScope(accessToken, res.account);
+                  } catch (err) {
+                    setErrorMsg(
+                      err instanceof Error
+                        ? err.message
+                        : "Account switch failed",
+                    );
+                  } finally {
+                    setArchiveBusy(null);
+                  }
+                }}
+              >
+                Confirm Switch
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {deleteSnapshotModal && (
+        <div className="modal-backdrop">
+          <div
+            className="modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Account action"
+          >
+            <h3 style={{ marginTop: 0 }}>
+              Permanently Delete Archived Snapshot
+            </h3>
+            <p style={{ fontSize: 13, color: "#475569" }}>
+              This will permanently delete the archived workspace snapshot for{" "}
+              <strong>{deleteSnapshotModal.display_label}</strong> (
+              {deleteSnapshotModal.email || deleteSnapshotModal.account_id})
+              from object storage. Original Gmail emails are never affected.
+            </p>
+            <label
+              style={{
+                display: "block",
+                marginBottom: 12,
+                fontSize: 12,
+                color: "#b91c1c",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={confirmDeleteSnapshot}
+                onChange={(e) => setConfirmDeleteSnapshot(e.target.checked)}
+              />{" "}
+              I confirm permanently deleting this workspace snapshot.
+            </label>
+            <div
+              style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}
+            >
+              <button
+                autoFocus
+                className="btn"
+                onClick={() => setDeleteSnapshotModal(null)}
+              >
+                Cancel
+              </button>
+              <button
+                className="btn btn-danger"
+                disabled={!confirmDeleteSnapshot}
+                onClick={async () => {
+                  if (!accessToken) return;
+                  setErrorMsg(null);
+                  try {
+                    await api.deleteSnapshot(
+                      accessToken,
+                      deleteSnapshotModal.snapshot_id,
+                      confirmDeleteSnapshot,
+                    );
+                    setDeleteSnapshotModal(null);
+                    setConfirmDeleteSnapshot(false);
+                    await refreshWorkspaceLists(accessToken);
+                  } catch (err) {
+                    setErrorMsg(
+                      err instanceof Error
+                        ? err.message
+                        : "Snapshot deletion failed",
+                    );
+                  }
+                }}
+              >
+                Delete Permanently
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {accountModal && (
+        <div className="modal-backdrop">
+          <div
+            className="modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Account action"
+          >
+            <h3 style={{ marginTop: 0 }}>
+              {accountModal.mode === "reconnect" ? "Reconnect" : "Remove"}{" "}
+              {accountModal.account.display_label}
+            </h3>
+            <p style={{ fontSize: 13, color: "#475569" }}>
+              Choose whether to keep or clear local cached emails,
+              conversations, memory namespaces, and checkpoints. Original emails
+              on Gmail are never modified or deleted.
+            </p>
+            <label style={{ display: "block", marginBottom: 8, fontSize: 13 }}>
+              <input
+                type="radio"
+                checked={retentionAction === "retain"}
+                onChange={() => {
+                  setRetentionAction("retain");
+                  setConfirmClear(false);
+                }}
+              />{" "}
+              Keep existing application data
+            </label>
+            <label style={{ display: "block", marginBottom: 10, fontSize: 13 }}>
+              <input
+                type="radio"
+                checked={retentionAction === "clear"}
+                onChange={() => setRetentionAction("clear")}
+              />{" "}
+              Clear existing application data and start fresh
+            </label>
+            {retentionAction === "clear" && (
+              <label
+                style={{
+                  display: "block",
+                  marginBottom: 12,
+                  fontSize: 12,
+                  color: "#b91c1c",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={confirmClear}
+                  onChange={(e) => setConfirmClear(e.target.checked)}
+                />{" "}
+                I confirm I want to permanently clear local application data for
+                this account.
+              </label>
+            )}
+            <div
+              style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}
+            >
+              <button
+                autoFocus
+                className="btn"
+                onClick={() => setAccountModal(null)}
+              >
+                Cancel
+              </button>
+              <button
+                className={
+                  retentionAction === "clear"
+                    ? "btn btn-danger"
+                    : "btn btn-primary"
+                }
+                disabled={retentionAction === "clear" && !confirmClear}
+                onClick={() => void handleConfirmAccountModal()}
+              >
+                {accountModal.mode === "reconnect"
+                  ? "Confirm Reconnect"
+                  : "Confirm Remove"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+  return {
+    modalOpen,
+    epoch,
+    dialogs,
+    accessToken,
+    loading,
+    reading,
+    user,
+    accounts,
+    activeAccount,
+    activeAccountId,
+    providers,
+    providersStatus,
+    checkpoint,
+    jobs,
+    threads,
+    threadMessages,
+    selectedThreadId,
+    handleSelectThread,
+    handleSyncNow,
+    syncInProgress,
+    refreshInbox,
+    ingestionCoverage,
+    handleBackfillProvider,
+    handleSwitchProvider,
+    handleSendChat,
+    streamAbort,
+    streamingSources,
+    streamingText,
+    streamingStage,
+    chatMessages,
+    chatInput,
+    setChatInput,
+    retry,
+    sessions,
+    setSessions,
+    activeSessionId,
+    setActiveSessionId,
+    setChatMessages,
+    bedrockConsent,
+    setBedrockConsent,
+    workspaceStatus,
+    archiveBusy,
+    snapshots,
+    handleRestoreSnapshot,
+    handleArchiveAccount,
+    handleDisconnect,
+    handleConnectGmail,
+    gmailConfigured,
+    gmailAuthStatus,
+    newEmail,
+    setNewEmail,
+    newLabel,
+    setNewLabel,
+    handleConnectMockAccount,
+    handleSelectAccount,
+    errorMsg,
+    setErrorMsg,
+    healthInfo,
+    manage: (account: ConnectedAccount, mode: "remove" | "reconnect") => {
+      setRetentionAction("retain");
+      setConfirmClear(false);
+      setAccountModal({ account, mode });
+    },
+    deleteArchive: (snap: WorkspaceSnapshot) => {
+      setConfirmDeleteSnapshot(false);
+      setDeleteSnapshotModal(snap);
+    },
+    run: async (fn: () => Promise<unknown>) => {
+      try {
+        setErrorMsg(null);
+        await fn();
+      } catch (e) {
+        setErrorMsg(e instanceof Error ? e.message : "Action failed");
+      }
+    },
+  };
+}
+export type Workspace = ReturnType<typeof useWorkspace>;

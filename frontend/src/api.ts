@@ -261,10 +261,10 @@ export const api = {
     request<SyncStatusItem[]>("/api/v1/memory/sync-status", {}, { accessToken, accountId }),
   getMemoryCoverage: (accessToken: string, accountId: string) =>
     request<IngestionCoverageItem[]>("/api/v1/memory/coverage", {}, { accessToken, accountId }),
-  listMemoryItems: (accessToken: string, accountId: string, providerName?: string) =>
+  listMemoryItems: (accessToken: string, accountId: string, providerName?: string, signal?:AbortSignal) =>
     request<import("./types").MemoryItem[]>(
       `/api/v1/memory/items${providerName ? `?provider_name=${encodeURIComponent(providerName)}` : ""}`,
-      {},
+      {signal},
       { accessToken, accountId },
     ),
   searchMemoryItems: (accessToken: string, accountId: string, query: string, providerName?: string) =>

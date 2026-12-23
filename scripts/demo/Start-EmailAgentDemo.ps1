@@ -8,6 +8,14 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+$canonicalWorktree = 'F:\mark\strands\.worktrees\integration-latest'
+if ($root.TrimEnd('\') -ne $canonicalWorktree) {
+    throw "Start-EmailAgentDemo.ps1 must run from the canonical integration/latest worktree ($canonicalWorktree), not $root."
+}
+$currentBranch = (& git -C $root rev-parse --abbrev-ref HEAD 2>$null).Trim()
+if ($currentBranch -ne 'integration/latest') {
+    throw "Canonical launcher requires branch 'integration/latest' (found '$currentBranch')."
+}
 $repoRootCandidate = Split-Path (Split-Path $root -Parent) -Parent
 $python = @(
     (Join-Path $root '.venv/Scripts/python.exe'),
@@ -38,7 +46,10 @@ function Test-Tracked([string]$Name, [string]$ExpectedPathFragment) {
     $id = 0
     if (-not [int]::TryParse((Get-Content -Raw -LiteralPath $marker), [ref]$id)) { return $false }
     $info = Get-ProcessInfo $id
-    return $null -ne $info -and $info.CommandLine -and $info.CommandLine -like "*$ExpectedPathFragment*"
+    if ($null -eq $info -or -not $info.CommandLine) { return $false }
+    if ($info.CommandLine -notlike "*$ExpectedPathFragment*") { return $false }
+    if ($Name -eq 'frontend' -and $info.CommandLine -notlike "*$canonicalWorktree*") { return $false }
+    return $true
 }
 
 function Assert-PortAvailable([int]$Port, [string]$Name, [string]$ExpectedPathFragment) {
@@ -202,9 +213,9 @@ if (-not $providerStatus.agent.ready -or -not $providerStatus.memory.cognee.read
 }
 
 $node = (Get-Command node.exe).Source
-$viteBin = Join-Path $root 'frontend/node_modules/vite/bin/vite.js'
-$frontArgs = @($viteBin,'--host','127.0.0.1','--port',"$FrontendPort",'--strictPort')
-Start-Tracked 'frontend' $node $frontArgs (Join-Path $root 'frontend') 'vite.js'
+    $viteBin = Join-Path $root 'frontend/node_modules/vite/bin/vite.js'
+    $frontArgs = @($viteBin,'--host','127.0.0.1','--port',"$FrontendPort",'--strictPort')
+    Start-Tracked 'frontend' $node $frontArgs (Join-Path $root 'frontend') 'vite.js'
 Wait-Http "http://127.0.0.1:$FrontendPort/" 60 'React frontend' | Out-Null
 
 Write-DemoStatus "Demo ready: http://127.0.0.1:$FrontendPort (API http://127.0.0.1:$ApiPort). Gmail AI override remains OFF; per-user consent also starts false."
