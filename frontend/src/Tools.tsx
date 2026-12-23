@@ -208,6 +208,8 @@ export function Tools({
     cov = w.ingestionCoverage.find((x) => x.provider_name === p);
   const [busy, set] = useState(false);
   const locked = busy || w.syncInProgress || !!w.streamAbort || !!w.archiveBusy;
+  const authBlocked = a?.provider === "gmail" && w.gmailAuthStatus !== "active";
+  const syncState = authBlocked ? "Authorization required" : w.schedulerStatus?.paused ? "Paused" : (w.schedulerStatus?.consecutive_failures || 0) > 0 ? "Retrying" : w.syncInProgress || ["fetching", "processing", "indexing"].includes(c?.stage || "") ? "Processing" : c?.status === "failed" || (c?.failed_count || 0) > 0 ? "Failed" : c?.status === "completed" ? "Completed" : "Automatic sync enabled";
   return (
     <main className="tools scroll">
       <h1>{page}</h1>
@@ -222,9 +224,9 @@ export function Tools({
                   <div className="grow">
                     <b>{x.display_label}</b>
                     <small>
-                      {x.email} Â·{" "}
+                      {x.email} ·{" "}
                       Read-only Gmail{" "}
-                      Â· {x.status}
+                      · {x.status}
                     </small>
                   </div>
                   {x.status === "active" ? (
@@ -264,20 +266,27 @@ export function Tools({
                   </button>
                 </div>
               ))}
+            <p>
+              <strong>Onboarding:</strong> Connecting Gmail grants (1) read-only Gmail access via Google, (2) automatic background sync (enabled by default, pause anytime), and (3) optional AWS Bedrock AI consent for indexing &amp; task extraction (off by default below).
+            </p>
             <button
               className="primary"
               disabled={!w.gmailConfigured || locked}
               onClick={w.handleConnectGmail}
             >
-              Connect Gmail
+              {w.gmailAuthStatus === "reauth_required"
+                ? "Reconnect Gmail"
+                : w.accounts.some((x) => x.provider === "gmail")
+                  ? "Connect another Gmail account"
+                  : "Connect Gmail"}
             </button>
             {!w.gmailConfigured && <p>Gmail OAuth is not configured.</p>}
           </section>
           <section>
             <h3>Service status</h3>
-            <p>Frontend SHA Â· {__BUILD_ID__}</p>
-            <p>Backend SHA Â· {String(w.healthInfo?.commit_sha || "unknown")}</p>
-            <p>Application version Â· {String(w.healthInfo?.version || "unknown")}</p>
+            <p>Frontend SHA · {__BUILD_ID__}</p>
+            <p>Backend SHA · {String(w.healthInfo?.commit_sha || "unknown")}</p>
+            <p>Application version · {String(w.healthInfo?.version || "unknown")}</p>
             <p>
               Assistant ? {w.providersStatus?.agent.mode} ?{" "}
               {w.providersStatus?.agent.status}
@@ -334,10 +343,10 @@ export function Tools({
             .map((s) => (
               <section key={s.snapshot_id}>
                 <h3>{s.display_label}</h3>
-                {s.email} Â· {new Date(s.created_at).toLocaleString()} Â·{" "}
+                {s.email} · {new Date(s.created_at).toLocaleString()} ·{" "}
                 {Math.ceil(s.size_bytes / 1024)} KB
                 <p>
-                  {s.status} Â· {s.progress_stage?.replaceAll("_", " ")}{" "}
+                  {s.status} · {s.progress_stage?.replaceAll("_", " ")}{" "}
                   {s.error_message}
                 </p>
                 <button
@@ -379,7 +388,7 @@ export function Tools({
                   ? cov.processed +
                     " of " +
                     cov.available +
-                    " indexed Â· " +
+                    " indexed · " +
                     cov.pending +
                     " pending"
                   : "Coverage unavailable"}
@@ -395,7 +404,7 @@ export function Tools({
                   }
                 }}
               >
-                {busy ? "Indexingâ€¦" : "Index missing emails"}
+                {busy ? "Indexing…" : "Index missing emails"}
               </button>
             </div>
           </section>
@@ -405,26 +414,20 @@ export function Tools({
             <>
               <section>
                 <h3>Inbox availability</h3>
-                <p>
-                  {c?.coverage_label || "No checkpoint"} Â·{" "}
-                  {c?.stage?.replaceAll("_", " ") || "Idle"} Â·{" "}
-                  {w.gmailAuthStatus}
-                </p>
-                <p>
-                  {c?.emails_synced ?? "â€”"} fetched Â· {cov?.available ?? "â€”"}{" "}
-                  available for local search Â· {c?.failed_count ?? "â€”"} sync
-                  failures
-                </p>
-                <button disabled={locked || !["cognee", "mem0"].includes(p || "")} onClick={w.handleSyncNow}>
-                  <RefreshCw />
-                  {w.syncInProgress ? "Syncingâ€¦" : "Sync next batch"}
-                </button>
+                <p>{syncState}{w.schedulerStatus?.last_error ? ` · ${w.schedulerStatus.last_error}` : ""}</p>
+                <p>{c?.emails_synced ?? "—"} emails fetched · {c?.progress_percent ?? 0}% current fetch progress</p>
+                <progress aria-label="Email fetching progress" value={c?.progress_percent ?? 0} max={100} />
+                {authBlocked ? <button onClick={() => a && w.manage(a, "reconnect")}>Reconnect Gmail</button> : <>
+                  {w.schedulerStatus?.paused ? <button disabled={locked} onClick={() => w.run(() => w.runSyncAction("resume"))}>Resume</button> : <button disabled={locked} onClick={() => w.run(() => w.runSyncAction("pause"))}>Pause</button>}
+                  <button disabled={locked} onClick={w.handleSyncNow}>Sync now</button>
+                  {(w.schedulerStatus?.consecutive_failures || c?.failed_count || 0) > 0 && <button disabled={locked} onClick={() => w.run(() => w.runSyncAction("retry"))}>Retry failures</button>}
+                </>}
                 <button onClick={() => w.run(w.refreshInbox)}>Refresh</button>
               </section>
               {w.ingestionCoverage.filter((x) => ["cognee", "mem0"].includes(x.provider_name)).map((x) => (
                 <section key={x.provider_name}>
                   <h3>
-                    {x.provider_name} Â·{" "}
+                    {x.provider_name} ·{" "}
                     {w.providersStatus?.memory[x.provider_name]?.status}
                   </h3>
                   {x.available > 0 && (
@@ -435,10 +438,10 @@ export function Tools({
                     />
                   )}
                   <p>
-                    {x.processed} indexed Â· {x.pending} pending Â·{" "}
-                    {x.failed_count ?? "â€”"} failed batches Â·{" "}
-                    {x.retried_count ?? "â€”"} retries Â·{" "}
-                    {x.artifacts_stored ?? "â€”"} artifacts
+                    {x.processed} indexed · {x.pending} pending ·{" "}
+                    {x.failed_count ?? "—"} failed batches ·{" "}
+                    {x.retried_count ?? "—"} retries ·{" "}
+                    {x.artifacts_stored ?? "—"} artifacts
                   </p>
                 </section>
               ))}

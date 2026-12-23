@@ -172,11 +172,17 @@ export function App() {
             title="Synchronization status"
             onClick={() => visit("Synchronization")}
           >
-            <RefreshCw className={w.syncInProgress ? "spin" : ""} />
+            <RefreshCw className={w.syncInProgress && w.gmailAuthStatus === "active" ? "spin" : ""} />
             <span>
-              {w.syncInProgress
-                ? "Syncing…"
-                : w.checkpoint?.coverage_label || "Sync inbox"}
+              {a.provider === "gmail" && w.gmailAuthStatus !== "active"
+                ? "Authorization required"
+                : w.schedulerStatus?.paused
+                  ? "Sync paused"
+                  : (w.schedulerStatus?.consecutive_failures || 0) > 0
+                    ? "Retrying sync"
+                    : w.syncInProgress
+                      ? "Processing email sync"
+                      : w.checkpoint?.coverage_label || "Automatic sync"}
               <small>{w.checkpoint?.emails_synced ?? 0} emails fetched</small>
             </span>
           </button>

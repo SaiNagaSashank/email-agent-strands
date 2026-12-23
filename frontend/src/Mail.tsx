@@ -302,13 +302,13 @@ export function Mail({
           <h1>Inbox</h1>
           <span className="count">{threads.length}</span>
           <i />
-          <button
-            title="Sync next batch"
-            disabled={w.syncInProgress}
-            onClick={w.handleSyncNow}
-          >
-            <RefreshCw className={w.syncInProgress ? "spin" : ""} />
-          </button>
+          {w.activeAccount?.provider === "gmail" && w.gmailAuthStatus !== "active" ? (
+            <button onClick={() => w.manage(w.activeAccount!, "reconnect")}>Reconnect Gmail</button>
+          ) : (
+            <button title="Sync now" disabled={w.syncInProgress} onClick={w.handleSyncNow}>
+              <RefreshCw className={w.syncInProgress ? "spin" : ""} />
+            </button>
+          )}
         </header>
         <div className="search">
           <Search />

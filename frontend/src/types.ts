@@ -116,6 +116,18 @@ export interface EmailSyncCheckpoint {
   status: string;
   emails_synced: number;
   last_synced_at: string | null;
+  paused?: boolean;
+  consecutive_failures?: number;
+  next_retry_at?: string | null;
+  error_summary?: string | null;
+}
+
+export interface SyncSchedulerStatus {
+  scheduler_running: boolean;
+  paused: boolean;
+  consecutive_failures: number;
+  next_retry_at: string | null;
+  last_error: string | null;
 }
 
 export interface BackgroundJob {

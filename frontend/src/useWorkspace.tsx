@@ -13,6 +13,7 @@ import type {
   SessionMessage,
   SourceReference,
   SyncStatusItem,
+  SyncSchedulerStatus,
   User,
   WorkspaceSnapshot,
   WorkspaceStatus,
@@ -35,6 +36,7 @@ export function useWorkspace() {
   const [checkpoint, setCheckpoint] = useState<EmailSyncCheckpoint | null>(
     null,
   );
+  const [schedulerStatus, setSchedulerStatus] = useState<SyncSchedulerStatus | null>(null);
   const [jobs, setJobs] = useState<BackgroundJob[]>([]);
   const [providers, setProviders] = useState<ProviderCapability[]>([]);
   const [providersStatus, setProvidersStatus] =
@@ -143,6 +145,7 @@ export function useWorkspace() {
       if (epoch.current !== rev) return;
       setThreads(thrList);
       setCheckpoint(syncRes.checkpoint);
+      setSchedulerStatus(syncRes.scheduler || null);
       setJobs(jobList);
       setSessions(sessList);
       setMemorySync(memSyncList);
@@ -313,6 +316,13 @@ export function useWorkspace() {
     if (!accessToken) return;
     setErrorMsg(null);
     try {
+      if (!bedrockConsent.authorized) {
+        const allow = window.confirm("Allow AWS Bedrock to process Gmail email content for AI answers and memory indexing? Choose Cancel to connect Gmail while keeping AI processing disabled.");
+        if (allow) {
+          const updated = await api.setBedrockConsent(accessToken, true);
+          setBedrockConsent({ authorized: updated.bedrock_gmail_authorized, notice: updated.notice });
+        }
+      }
       const auth = await api.authorizeGmail(accessToken);
       window.location.href = auth.authorization_url;
     } catch (err) {
@@ -323,17 +333,30 @@ export function useWorkspace() {
   };
 
   const handleSyncNow = async () => {
-    if (!accessToken || !activeAccount) return;
+    if (!accessToken || !activeAccount || activeAccount.provider !== "gmail" || gmailAuthStatus !== "active") return;
     setErrorMsg(null);
     const rev = epoch.current;
     setSyncInProgress(true);
     try {
-      await api.syncEmails(accessToken, activeAccount.account_id);
+      const result = await api.syncEmails(accessToken, activeAccount.account_id, true);
+      if (rev === epoch.current && result.scheduler) setSchedulerStatus(result.scheduler);
       if (rev === epoch.current) await refreshInbox();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Email sync failed");
     } finally {
       setSyncInProgress(false);
+    }
+  };
+
+  const runSyncAction = async (action: "pause" | "resume" | "retry") => {
+    if (!accessToken || !activeAccountId || gmailAuthStatus !== "active") return;
+    setErrorMsg(null);
+    try {
+      const result = action === "pause" ? await api.pauseSync(accessToken, activeAccountId) : action === "resume" ? await api.resumeSync(accessToken, activeAccountId) : await api.retrySync(accessToken, activeAccountId);
+      setSchedulerStatus(result.scheduler);
+      setCheckpoint(result.checkpoint);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : `Could not ${action} synchronization`);
     }
   };
 
@@ -349,6 +372,7 @@ export function useWorkspace() {
     if (rev !== epoch.current) return;
     setThreads(list);
     setCheckpoint(status.checkpoint);
+    setSchedulerStatus(status.scheduler || null);
     setIngestionCoverage(cov);
     setJobs(j);
   };
@@ -1055,6 +1079,8 @@ export function useWorkspace() {
     selectedThreadId,
     handleSelectThread,
     handleSyncNow,
+    runSyncAction,
+    schedulerStatus,
     syncInProgress,
     refreshInbox,
     ingestionCoverage,

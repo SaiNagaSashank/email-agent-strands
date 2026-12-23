@@ -12,6 +12,7 @@ import type {
   SessionMessage,
   SourceReference,
   SyncStatusItem,
+  SyncSchedulerStatus,
   User,
   WorkspaceSnapshot,
   WorkspaceStatus,
@@ -202,7 +203,7 @@ export const api = {
       { accessToken, accountId },
     ),
   syncEmails: (accessToken: string, accountId: string, background = false) =>
-    request<{ job: BackgroundJob; background_job?: BackgroundJob | null; checkpoint: EmailSyncCheckpoint | null }>(
+    request<{ job: BackgroundJob; background_job?: BackgroundJob | null; scheduler?: SyncSchedulerStatus; checkpoint: EmailSyncCheckpoint | null }>(
       `/api/v1/email/sync${background ? "?background=true" : ""}`,
       { method: "POST" },
       { accessToken, accountId },
@@ -214,11 +215,14 @@ export const api = {
       { accessToken, accountId },
     ),
   getSyncStatus: (accessToken: string, accountId: string) =>
-    request<{ account_id: string; checkpoint: EmailSyncCheckpoint | null }>(
+    request<{ account_id: string; checkpoint: EmailSyncCheckpoint | null; scheduler?: SyncSchedulerStatus }>(
       "/api/v1/email/sync-status",
       {},
       { accessToken, accountId },
     ),
+  pauseSync: (accessToken: string, accountId: string) => request<{ checkpoint: EmailSyncCheckpoint | null; scheduler: SyncSchedulerStatus }>("/api/v1/email/sync/pause", { method: "POST" }, { accessToken, accountId }),
+  resumeSync: (accessToken: string, accountId: string) => request<{ checkpoint: EmailSyncCheckpoint | null; scheduler: SyncSchedulerStatus }>("/api/v1/email/sync/resume", { method: "POST" }, { accessToken, accountId }),
+  retrySync: (accessToken: string, accountId: string) => request<{ checkpoint: EmailSyncCheckpoint | null; scheduler: SyncSchedulerStatus }>("/api/v1/email/sync/retry", { method: "POST" }, { accessToken, accountId }),
   listThreads: (accessToken: string, accountId: string) =>
     request<EmailThread[]>("/api/v1/email/threads", {}, { accessToken, accountId }),
   getThreadDetail: (accessToken: string, accountId: string, threadId: string) =>
