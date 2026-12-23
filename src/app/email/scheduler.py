@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import select
@@ -12,7 +12,7 @@ from app.db.base import DatabaseManager
 from app.db.orm import ConnectedAccountORM, EmailSyncCheckpointORM
 from app.db.repositories import AccountRepository, EmailRepository
 from app.email.sync import EmailSyncService
-from app.errors import ScopeIsolationError
+from app.errors import AuthenticationError, ScopeIsolationError
 from app.integrations.live.ingestion import EmailBatch, EmailInput, EmailAttachmentInput, EmailMemoryIngestor
 from app.logging import get_logger
 from app.memory.registry import MemoryProviderRegistry
@@ -21,6 +21,12 @@ from app.models.email import EmailSyncCheckpoint
 from app.models.memory import MemoryScope
 
 logger = get_logger(__name__)
+
+
+def _as_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def _is_rate_limit_error(exc: Exception) -> bool:
@@ -222,10 +228,13 @@ class SyncScheduler:
                     chk = self._repo.get_checkpoint_scoped(db, user_id=user_id, account_id=account_id, provider=acct.provider)
                     if chk is not None and chk.paused:
                         break
-                    if chk is not None and chk.next_retry_at is not None and chk.next_retry_at > utc_now():
-                        delay = min(self._poll_interval, max(0.1, (chk.next_retry_at - utc_now()).total_seconds()))
-                        await asyncio.sleep(delay)
-                        continue
+                    if chk is not None and chk.next_retry_at is not None:
+                        retry_at = _as_utc(chk.next_retry_at)
+                        now = utc_now()
+                        if retry_at > now:
+                            delay = min(self._poll_interval, max(0.1, (retry_at - now).total_seconds()))
+                            await asyncio.sleep(delay)
+                            continue
 
                 try:
                     # Step 1: Raw email synchronization only (keeps raw search fast and unblocked).
@@ -260,6 +269,25 @@ class SyncScheduler:
                         wake_event.set()
                 except asyncio.CancelledError:
                     raise
+                except AuthenticationError as exc:
+                    # Genuine auth/reconnection failure: pause account sync instead of retrying forever.
+                    with self._db.session() as db:
+                        acct = self._accounts.get_scoped(db, user_id=user_id, account_id=account_id)
+                        if acct is not None:
+                            chk = self._repo.get_checkpoint_scoped(db, user_id=user_id, account_id=account_id, provider=acct.provider)
+                            if chk is not None:
+                                chk.paused = True
+                                chk.consecutive_failures += 1
+                                chk.next_retry_at = None
+                                chk.error_summary = f"{type(exc).__name__}: {str(exc)[:200]}"
+                                chk.status = "reauth_required"
+                                self._repo.upsert_checkpoint(db, chk)
+                    logger.warning(
+                        "sync_scheduler_paused_reauth_required",
+                        account_id=account_id,
+                        error=f"{type(exc).__name__}: {exc}"[:200],
+                    )
+                    break
                 except Exception as exc:
                     with self._db.session() as db:
                         acct = self._accounts.get_scoped(db, user_id=user_id, account_id=account_id)
@@ -328,10 +356,10 @@ class SyncScheduler:
         email_inputs = tuple(
             EmailInput(
                 message_id=m.external_message_id,
-                thread_id=m.external_thread_id,
+                thread_id=m.thread_id,
                 subject=m.subject,
                 sender=m.sender,
-                sent_at=m.sent_at.isoformat() if hasattr(m.sent_at, "isoformat") else str(m.sent_at),
+                sent_at=_as_utc(m.sent_at).isoformat() if isinstance(m.sent_at, datetime) else str(m.sent_at),
                 body=m.body_text,
                 attachments=(),
             )

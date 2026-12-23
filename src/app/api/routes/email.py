@@ -164,6 +164,19 @@ async def gmail_callback(
         scope=str(oauth_result["scope"]),
         expires_at=oauth_result.get("expires_at"),
     )
+    existing_chk = container.email_sync.get_sync_checkpoint(
+        user_id=user_id, account_id=account.account_id
+    )
+    if existing_chk is not None and (
+        existing_chk.status == "reauth_required" or existing_chk.paused
+    ):
+        with container.db.session() as db:
+            existing_chk.paused = False
+            existing_chk.status = "resumed"
+            existing_chk.consecutive_failures = 0
+            existing_chk.next_retry_at = None
+            existing_chk.error_summary = None
+            container.email_sync._repo.upsert_checkpoint(db, existing_chk)
     container.sync_scheduler.ensure_started(user_id=user_id, account_id=account.account_id)
     return {
         "status": "connected",

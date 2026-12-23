@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import asyncio
 import time
+
+from sqlalchemy import func, select
 
 from app.auth.workspace import WorkspaceCoordinator
 from app.db.base import DatabaseManager
+from app.db.orm import EmailMessageORM
 from app.db.repositories import AccountRepository, BackgroundJobRepository, EmailRepository
 from app.email.base import EmailConnector
 from app.email.gmail import GmailOAuthConnector
@@ -69,6 +73,15 @@ class EmailSyncService:
         self._accounts = AccountRepository()
         self._repo = EmailRepository()
         self._jobs = BackgroundJobRepository()
+        self._sync_locks: dict[tuple[str, str], asyncio.Lock] = {}
+
+    def _get_sync_lock(self, *, user_id: str, account_id: str) -> asyncio.Lock:
+        key = (user_id, account_id)
+        lock = self._sync_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._sync_locks[key] = lock
+        return lock
 
     def get_connector(self, provider: str) -> EmailConnector:
         return self._connectors.get(provider, self._default_connector)
@@ -98,6 +111,24 @@ class EmailSyncService:
         Guards against stale background writes by re-checking account active
         status and job cancellation before persisting fetched data.
         """
+        async with self._get_sync_lock(user_id=user_id, account_id=account_id):
+            return await self._sync_account_locked(
+                user_id=user_id,
+                account_id=account_id,
+                batch_size=batch_size,
+                job_id=job_id,
+                ingest_memories=ingest_memories,
+            )
+
+    async def _sync_account_locked(
+        self,
+        *,
+        user_id: str,
+        account_id: str,
+        batch_size: int | None = None,
+        job_id: str | None = None,
+        ingest_memories: bool = True,
+    ) -> EmailSyncCheckpoint:
         with self._db.session() as db:
             provider = self._require_active_account(db, user_id=user_id, account_id=account_id)
             account = self._accounts.get_scoped(db, user_id=user_id, account_id=account_id)
@@ -219,7 +250,15 @@ class EmailSyncService:
                                 ),
                             )
 
-                total_synced = prev_emails_synced + batch_emails
+                total_synced = int(
+                    db.execute(
+                        select(func.count(EmailMessageORM.email_id)).where(
+                            EmailMessageORM.user_id == user_id,
+                            EmailMessageORM.account_id == account_id,
+                        )
+                    ).scalar_one()
+                    or 0
+                )
                 return self._repo.upsert_checkpoint(
                     db,
                     EmailSyncCheckpoint(

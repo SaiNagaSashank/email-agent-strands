@@ -50,6 +50,72 @@ def _as_utc(dt: datetime) -> datetime:
     return dt
 
 
+_RATE_LIMIT_REASONS = {
+    "ratelimitexceeded",
+    "userratelimitexceeded",
+    "quotaexceeded",
+    "dailylimitexceeded",
+    "toomanyrequests",
+    "backenderror",
+    "internalerror",
+}
+
+
+def _classify_gmail_error_response(resp: httpx.Response) -> tuple[bool, bool, float | None, str]:
+    """Return ``(is_rate_limit_or_transient, is_auth_revoked, retry_after, reason)``."""
+    retry_after: float | None = None
+    ra_hdr = resp.headers.get("Retry-After")
+    if ra_hdr:
+        try:
+            retry_after = max(0.5, float(ra_hdr))
+        except ValueError:
+            retry_after = None
+
+    reasons: list[str] = []
+    message = ""
+    try:
+        body = resp.json()
+        err = body.get("error") if isinstance(body, dict) else None
+        if isinstance(err, dict):
+            message = str(err.get("message") or "")
+            for item in err.get("errors") or []:
+                if isinstance(item, dict) and item.get("reason"):
+                    reasons.append(str(item["reason"]).lower())
+            if err.get("status"):
+                reasons.append(str(err["status"]).lower())
+        elif isinstance(err, str):
+            message = err
+            reasons.append(err.lower())
+    except Exception:
+        message = (resp.text or "")[:200]
+
+    reason_text = ", ".join(reasons) if reasons else message[:120]
+    msg_lower = message.lower()
+
+    if resp.status_code == 429:
+        return True, False, retry_after, reason_text or "rateLimitExceeded"
+
+    if resp.status_code == 403:
+        if (
+            any(r in _RATE_LIMIT_REASONS for r in reasons)
+            or "resource_exhausted" in reasons
+            or "rate limit" in msg_lower
+            or "quota" in msg_lower
+            or "too many" in msg_lower
+            or "concurrent" in msg_lower
+        ):
+            return True, False, retry_after, reason_text or "rateLimitExceeded"
+        return False, True, None, reason_text or "forbidden"
+
+    if resp.status_code == 401:
+        return False, True, None, reason_text or "unauthorized"
+
+    if resp.status_code >= 500:
+        return True, False, retry_after, reason_text or f"http_{resp.status_code}"
+
+    return False, False, None, reason_text
+
+
 def _b64url_decode(data: str) -> bytes:
     padded = data + "=" * (-len(data) % 4)
     return base64.urlsafe_b64decode(padded.encode("ascii"))
@@ -197,6 +263,7 @@ class GmailOAuthConnector(EmailConnector):
         self._redirect_uri = redirect_uri
         self._http_client = http_client
         self._owned_client: httpx.AsyncClient | None = None
+        self._refresh_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._capabilities = EmailConnectorCapabilities(
             provider="gmail",
             is_mock=False,
@@ -336,16 +403,57 @@ class GmailOAuthConnector(EmailConnector):
 
         resp = await _do_get(headers)
         if resp.status_code == 401:
-            access_token = await self._refresh_access_token(user_id=user_id, account_id=account_id)
+            access_token = await self._refresh_access_token(
+                user_id=user_id,
+                account_id=account_id,
+                rejected_access_token=access_token,
+            )
             resp = await _do_get({"Authorization": f"Bearer {access_token}"})
 
-        if resp.status_code in {401, 403}:
-            self._mark_token_reauth_required(user_id=user_id, account_id=account_id)
-            raise AuthenticationError("Gmail access unauthorized or revoked; reconnect required")
+        # Retry transient 429 / 403 rate-limit responses with bounded backoff.
+        is_transient, is_auth_revoked, retry_after, reason = _classify_gmail_error_response(resp)
+        for backoff_attempt in range(2):
+            if not is_transient or resp.status_code < 400 or resp.status_code == 404:
+                break
+            wait_s = min(5.0, retry_after if retry_after is not None else 0.75 * (2 ** backoff_attempt))
+            await asyncio.sleep(wait_s)
+            resp = await _do_get({"Authorization": f"Bearer {access_token}"})
+            if resp.status_code == 401:
+                access_token = await self._refresh_access_token(
+                    user_id=user_id,
+                    account_id=account_id,
+                    rejected_access_token=access_token,
+                )
+                resp = await _do_get({"Authorization": f"Bearer {access_token}"})
+            is_transient, is_auth_revoked, retry_after, reason = _classify_gmail_error_response(resp)
+
         if resp.status_code == 404:
             return 404, {}
+        if is_transient and resp.status_code >= 400:
+            err = ProviderUnavailableError(
+                f"Gmail API temporarily unavailable ({resp.status_code}: {reason}); will retry automatically."
+            )
+            err.retry_after = retry_after or 30.0  # type: ignore[attr-defined]
+            logger.warning(
+                "gmail_api_rate_limited",
+                user_id=user_id,
+                account_id=account_id,
+                status_code=resp.status_code,
+                reason=reason[:120],
+            )
+            raise err
+        if is_auth_revoked:
+            self._mark_token_reauth_required(user_id=user_id, account_id=account_id)
+            logger.warning(
+                "gmail_api_reauth_required",
+                user_id=user_id,
+                account_id=account_id,
+                status_code=resp.status_code,
+                reason=reason[:120],
+            )
+            raise AuthenticationError("Gmail access unauthorized or revoked; reconnect required")
         if resp.status_code >= 400:
-            raise ProviderUnavailableError(f"Gmail API error ({resp.status_code})")
+            raise ProviderUnavailableError(f"Gmail API error ({resp.status_code}: {reason})")
         return resp.status_code, dict(resp.json())
 
     async def complete_oauth_callback(
@@ -509,58 +617,93 @@ class GmailOAuthConnector(EmailConnector):
             enc_access = row.encrypted_access_token
 
         if needs_refresh:
-            return await self._refresh_access_token(user_id=user_id, account_id=account_id)
+            return await self._refresh_access_token(
+                user_id=user_id,
+                account_id=account_id,
+                only_if_expired=True,
+            )
         return self._cipher.decrypt(enc_access)
 
-    async def _refresh_access_token(self, *, user_id: str, account_id: str) -> str:
+    def _get_refresh_lock(self, *, user_id: str, account_id: str) -> asyncio.Lock:
+        key = (user_id, account_id)
+        lock = self._refresh_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._refresh_locks[key] = lock
+        return lock
+
+    async def _refresh_access_token(
+        self,
+        *,
+        user_id: str,
+        account_id: str,
+        only_if_expired: bool = False,
+        rejected_access_token: str | None = None,
+    ) -> str:
         client_id, client_secret, _ = self._require_oauth_config()
-        with self._db.session() as db:
-            row = db.execute(
-                select(OAuthTokenORM).where(
-                    OAuthTokenORM.user_id == user_id,
-                    OAuthTokenORM.account_id == account_id,
-                    OAuthTokenORM.provider == self.provider_name,
+        lock = self._get_refresh_lock(user_id=user_id, account_id=account_id)
+        async with lock:
+            with self._db.session() as db:
+                row = db.execute(
+                    select(OAuthTokenORM).where(
+                        OAuthTokenORM.user_id == user_id,
+                        OAuthTokenORM.account_id == account_id,
+                        OAuthTokenORM.provider == self.provider_name,
+                    )
+                ).scalar_one_or_none()
+                if row is None or not row.encrypted_refresh_token:
+                    if row is not None:
+                        row.status = "reauth_required"
+                    raise AuthenticationError("Gmail refresh token missing; reconnect required")
+                # If another concurrent caller already refreshed while we waited on the lock, reuse it.
+                current_access = self._cipher.decrypt(row.encrypted_access_token)
+                is_still_valid = (
+                    row.status == "active"
+                    and row.expires_at is not None
+                    and _as_utc(row.expires_at) > (utc_now() + timedelta(seconds=60))
                 )
-            ).scalar_one_or_none()
-            if row is None or not row.encrypted_refresh_token:
-                if row is not None:
-                    row.status = "reauth_required"
-                raise AuthenticationError("Gmail refresh token missing; reconnect required")
-            refresh_token = self._cipher.decrypt(row.encrypted_refresh_token)
+                if only_if_expired and is_still_valid:
+                    return current_access
+                if rejected_access_token is not None and is_still_valid and current_access != rejected_access_token:
+                    return current_access
+                refresh_token = self._cipher.decrypt(row.encrypted_refresh_token)
 
-        try:
-            payload = await self._post_token_endpoint(
-                {
-                    "client_id": client_id,
-                    "client_secret": client_secret,
-                    "refresh_token": refresh_token,
-                    "grant_type": "refresh_token",
-                }
-            )
-        except AuthenticationError:
-            self._mark_token_reauth_required(user_id=user_id, account_id=account_id)
-            raise
-
-        new_access = str(payload.get("access_token") or "")
-        if not new_access:
-            self._mark_token_reauth_required(user_id=user_id, account_id=account_id)
-            raise AuthenticationError("Gmail token refresh failed; reconnect required")
-
-        expires_in = int(payload.get("expires_in") or 3600)
-        with self._db.session() as db:
-            row = db.execute(
-                select(OAuthTokenORM).where(
-                    OAuthTokenORM.user_id == user_id,
-                    OAuthTokenORM.account_id == account_id,
-                    OAuthTokenORM.provider == self.provider_name,
+            try:
+                payload = await self._post_token_endpoint(
+                    {
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                        "refresh_token": refresh_token,
+                        "grant_type": "refresh_token",
+                    }
                 )
-            ).scalar_one()
-            row.encrypted_access_token = self._cipher.encrypt(new_access)
-            row.expires_at = utc_now() + timedelta(seconds=expires_in)
-            row.status = "active"
-            row.updated_at = utc_now()
-        logger.info("gmail_token_refreshed", user_id=user_id, account_id=account_id)
-        return new_access
+            except AuthenticationError:
+                self._mark_token_reauth_required(user_id=user_id, account_id=account_id)
+                raise
+
+            new_access = str(payload.get("access_token") or "")
+            if not new_access:
+                self._mark_token_reauth_required(user_id=user_id, account_id=account_id)
+                raise AuthenticationError("Gmail token refresh failed; reconnect required")
+
+            rotated_refresh = payload.get("refresh_token")
+            expires_in = int(payload.get("expires_in") or 3600)
+            with self._db.session() as db:
+                row = db.execute(
+                    select(OAuthTokenORM).where(
+                        OAuthTokenORM.user_id == user_id,
+                        OAuthTokenORM.account_id == account_id,
+                        OAuthTokenORM.provider == self.provider_name,
+                    )
+                ).scalar_one()
+                row.encrypted_access_token = self._cipher.encrypt(new_access)
+                if rotated_refresh:
+                    row.encrypted_refresh_token = self._cipher.encrypt(str(rotated_refresh))
+                row.expires_at = utc_now() + timedelta(seconds=expires_in)
+                row.status = "active"
+                row.updated_at = utc_now()
+            logger.info("gmail_token_refreshed", user_id=user_id, account_id=account_id)
+            return new_access
 
     async def authorize_account(
         self,
@@ -815,6 +958,8 @@ class GmailOAuthConnector(EmailConnector):
                         user_id=user_id, account_id=account_id, external_thread_id=tid
                     )
                 )
+            except (AuthenticationError, ProviderUnavailableError):
+                raise
             except Exception:
                 failed_count += 1
 
