@@ -1,4 +1,5 @@
-﻿import { useState, useEffect } from "react";
+import { lazy, Suspense } from "react";
+import { useState, useEffect } from "react";
 import {
   Inbox,
   Sparkles,
@@ -18,11 +19,12 @@ import { useWorkspace } from "./useWorkspace";
 import { Mail, Avatar } from "./Mail";
 import { Assistant } from "./Assistant";
 import { Tools } from "./Tools";
+const Visualizer = lazy(() => import("./Visualizer"));
 const nav = [
   ["Inbox", Inbox],
   ["AI Assistant", Sparkles],
   ["Memory Explorer", Brain],
-  ["Knowledge Graph", Network],
+  ["Memory Visualizer", Network],
   ["Archived Workspaces", Archive],
   ["Synchronization", RefreshCw],
   ["Settings", Settings],
@@ -63,7 +65,7 @@ export function App() {
       dock("expanded");
       return;
     }
-    dock(mode === "dock" ? "dock" : "off");
+    dock(p === "Memory Visualizer" ? "off" : mode === "dock" ? "dock" : "off");
     go(p === "AI Assistant" ? "Settings" : p);
   };
   useEffect(() => {
@@ -205,7 +207,20 @@ export function App() {
           <div className="skeleton" />
         ) : (
           <div className="panes" key={a?.account_id || "empty"}>
-            {current === "Inbox" && a ? (
+            {current === "Memory Visualizer" && a ? (
+              <Suspense fallback={<div className="skeleton" />}>
+                <Visualizer
+                  key={JSON.stringify([
+                    a.user_id,
+                    a.account_id,
+                    a.active_memory_provider,
+                    ws?.generation,
+                  ])}
+                  w={w}
+                  open={open}
+                />
+              </Suspense>
+            ) : current === "Inbox" && a ? (
               <Mail
                 w={w}
                 focus={focus}

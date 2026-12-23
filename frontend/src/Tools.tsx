@@ -2,7 +2,7 @@ import { useState, useEffect } from "react";
 import type { Workspace } from "./useWorkspace";
 import { api } from "./api";
 import type { MemoryItem } from "./types";
-import { Network, RefreshCw, Search, Mail } from "lucide-react";
+import { RefreshCw, Search, Mail } from "lucide-react";
 export function Provider({ w }: { w: Workspace }) {
   return (
     <select
@@ -204,13 +204,7 @@ export function Tools({
   return (
     <main className="tools scroll">
       <h1>{page}</h1>
-      {page === "Knowledge Graph" ? (
-        <div className="empty">
-          <Network />
-          Graph browsing is unavailable. The API does not expose nodes or
-          relationships.
-        </div>
-      ) : page === "Settings" ? (
+      {page === "Settings" ? (
         <>
           <section>
             <h3>Accounts</h3>

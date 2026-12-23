@@ -10,7 +10,7 @@ const browser = await chromium.launch({ channel: "msedge" });
 try {
   const ctx = await browser.newContext();
   const page = await ctx.newPage();
-  page.setDefaultTimeout(5000);
+  page.setDefaultTimeout(20000);
   const messages = [
     [
       "Maya Chen",
@@ -82,9 +82,11 @@ try {
     '<h1>Product news</h1><table><tr><td>Release</td></tr></table><img src="https://tracker.invalid/pixel"><form><input></form><script>parent.bad=true</script><a href="javascript:alert(1)">bad</a><img width="4000" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">';
   messages[2].body_text +=
     "\nhttps://example.test/" + "a".repeat(500) + "\n> Old message";
-  let empty = false,
+  let memories = [],
+    empty = false,
     tracked = 0;
   const account = {
+    user_id: "demo",
     account_id: "a",
     display_label: "Alex Morgan",
     provider: "mock_gmail",
@@ -129,6 +131,7 @@ try {
     if (!u.pathname.startsWith("/api/") && !u.pathname.startsWith("/health"))
       return route.continue();
     const path = u.pathname.slice(8);
+    if (path === "memory/items") return route.fulfill({ json: memories });
     if (path === "email/sync" && empty)
       return route.fulfill({
         status: 503,
@@ -271,6 +274,67 @@ try {
   await page.getByTitle("Toggle full screen").click();
   await click("Memory Explorer");
   await page.getByText(/No memories/).waitFor();
+  memories = messages.map((m, i) => ({
+    user_id: "demo",
+    account_id: "a",
+    provider_name: "mock_cognee",
+    memory_id: "r" + i,
+    content: m.snippet,
+    updated_at: m.sent_at,
+    tags: [
+      [
+        "Creative direction",
+        "Product",
+        "Partnerships",
+        "Design systems",
+        "Team events",
+        "Finance",
+      ][i % 6],
+    ],
+    metadata: {
+      thread_id: m.thread_id,
+      email_id: m.email_id,
+      subject: m.subject,
+      sender: m.sender,
+    },
+  }));
+  await click("Memory Visualizer");
+  await page.locator(".node").first().waitFor();
+  await page.getByTitle("Next nodes").click();
+  assert.equal(await page.locator(".node").count(), 3);
+  await page.getByLabel("Group by").selectOption("tag");
+  const node = page.locator(".node").first();
+  const initial = await node.boundingBox();
+  await page.mouse.move(initial.x + 30, initial.y + 25);
+  await page.mouse.down();
+  await page.mouse.move(initial.x + 65, initial.y + 35, { steps: 5 });
+  await page.mouse.up();
+  assert((await node.boundingBox()).x > initial.x + 25);
+  await page.getByTitle("Fit and reset layout").click();
+  await page.waitForTimeout(450);
+  await page.screenshot({
+    animations: "disabled",
+    path: "review/map-dark.png",
+  });
+  await page.getByTitle("Change theme").click();
+  await page.waitForTimeout(300);
+  await page.screenshot({ animations: "disabled", path: "review/map.png" });
+  await axe();
+  await click("Creative direction");
+  await page.locator(".node").first().click();
+  await click("Open source email & attachments");
+  await page.locator(".file").waitFor();
+  await click("Memory Visualizer");
+  await click("Vector Space");
+  await page.getByText("Vector Space is unavailable").waitFor();
+  await click("Memory Map");
+  await page.getByTitle("Collapse groups").click();
+  assert.equal(await page.locator(".node").count(), 0);
+  await page.getByTitle("Show groups").click();
+  await page.getByTitle("Zoom in").click();
+  await page.getByTitle("Fit and reset layout").click();
+  await page.getByTitle("Explore full screen").click();
+  await page.getByTitle("Exit full screen").click();
   await click("Synchronization");
   await click("Settings");
   await click("Remove");
