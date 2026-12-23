@@ -118,6 +118,54 @@ def _reconstruct_error(err: dict[str, Any]) -> Exception:
     return RetryableMemoryProviderError(f"{etype}: {msg}")
 
 
+class _PriorityRpcGate:
+    """Async RPC lock that prioritizes interactive queries (priority=0) over ingestion (priority=1)."""
+
+    def __init__(self) -> None:
+        self._cond = asyncio.Condition()
+        self._locked = False
+        self._waiters: dict[int, int] = {0: 0, 1: 0}
+
+    def prioritized(self, priority: int = 1) -> "_PriorityRpcCtx":
+        return _PriorityRpcCtx(self, priority)
+
+    async def __aenter__(self) -> "_PriorityRpcGate":
+        await self.acquire(1)
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.release()
+
+    async def acquire(self, priority: int = 1) -> None:
+        prio = 0 if priority <= 0 else 1
+        async with self._cond:
+            self._waiters[prio] += 1
+            try:
+                while self._locked or (prio > 0 and self._waiters[0] > 0):
+                    await self._cond.wait()
+                self._locked = True
+            finally:
+                self._waiters[prio] -= 1
+
+    async def release(self) -> None:
+        async with self._cond:
+            self._locked = False
+            self._cond.notify_all()
+
+
+class _PriorityRpcCtx:
+    def __init__(self, gate: _PriorityRpcGate, priority: int) -> None:
+        self._gate = gate
+        self._priority = priority
+
+    async def __aenter__(self) -> "_PriorityRpcCtx":
+        await self._gate.acquire(self._priority)
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self._gate.release()
+
+
 class CogneeSubprocessProvider(MemoryProvider):
     """Manages a dedicated Cognee worker subprocess with deterministic handle release."""
 
@@ -134,7 +182,7 @@ class CogneeSubprocessProvider(MemoryProvider):
         self._epoch = 0
         self._process: asyncio.subprocess.Process | None = None
         self._worker_pid: int | None = None
-        self._rpc_lock = asyncio.Lock()
+        self._rpc_lock = _PriorityRpcGate()
         self._lifecycle_lock = asyncio.Lock()
         self._inflight = 0
         self._drain_event = asyncio.Event()
@@ -360,6 +408,7 @@ class CogneeSubprocessProvider(MemoryProvider):
         *,
         scope: MemoryScope | None = None,
         timeout: float | None = None,
+        priority: int = 1,
     ) -> Any:
         if self._quiesced or self._state in (
             ManagedProviderState.DRAINING,
@@ -381,7 +430,7 @@ class CogneeSubprocessProvider(MemoryProvider):
                 epoch_before = self._epoch
 
             call_timeout = timeout if timeout is not None else self._config.timeout
-            async with self._rpc_lock:
+            async with self._rpc_lock.prioritized(priority):
                 if self._quiesced or self._epoch != epoch_before:
                     raise RetryableMemoryProviderError("Cognee worker epoch changed during request")
                 proc = self._process
@@ -458,6 +507,7 @@ class CogneeSubprocessProvider(MemoryProvider):
             "search_memories",
             {"scope": scope.model_dump(mode="json"), "query": query, "top_k": top_k},
             scope=scope,
+            priority=0,
         )
         return [MemorySearchResult.model_validate(item) for item in raw]
 
@@ -515,7 +565,7 @@ class CogneeSubprocessProvider(MemoryProvider):
                 details={"worker_pid": self._worker_pid, "quiesced": self._quiesced},
             )
         try:
-            raw = await self._call_worker("health_check", {}, timeout=30.0)
+            raw = await self._call_worker("health_check", {}, timeout=30.0, priority=0)
             status = MemoryHealthStatus.model_validate(raw)
             status.details["worker_pid"] = self._worker_pid
             status.details["worker_epoch"] = self._epoch

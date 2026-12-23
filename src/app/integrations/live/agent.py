@@ -94,8 +94,34 @@ class StrandsAgentService:
                 ready=False, status="unavailable", reason=type(exc).__name__)
 
     def _email_hits(self, user_id: str, account_id: str, query: str) -> list[Any]:
-        if self._email_sync is None: return []
-        return self._email_sync.list_messages(user_id=user_id, account_id=account_id, query=query)[:5]
+        if self._email_sync is None:
+            return []
+        from app.email.search import parse_email_lookup, search_local_emails_fast
+
+        parsed = parse_email_lookup(query)
+        all_local = self._email_sync.list_messages(user_id=user_id, account_id=account_id, query=None)
+        _s, _c, combined = search_local_emails_fast(all_local, parsed, limit=5)
+        return combined
+
+    async def _fast_lookup(
+        self, user_id: str, account_id: str, query: str
+    ) -> tuple[bool, list[Any], list[Any], list[Any], bool]:
+        if self._email_sync is None:
+            return False, [], [], [], False
+        from app.email.search import parse_email_lookup, search_local_emails_fast
+
+        parsed = parse_email_lookup(query)
+        if not parsed.is_deterministic_lookup:
+            return False, [], [], [], False
+        search_fast = getattr(self._email_sync, "search_emails_fast", None)
+        if callable(search_fast):
+            s_hits, c_hits, combined, gmail_checked = await search_fast(
+                user_id=user_id, account_id=account_id, query=query, limit=5
+            )
+            return True, s_hits, c_hits, combined, gmail_checked
+        all_local = self._email_sync.list_messages(user_id=user_id, account_id=account_id, query=None)
+        s_hits, c_hits, combined = search_local_emails_fast(all_local, parsed, limit=5)
+        return True, s_hits, c_hits, combined, False
 
     def _agent(
         self,
@@ -178,11 +204,10 @@ class StrandsAgentService:
         remember_input: bool = True,
         cancel_signal: threading.Event | None = None,
         stream_timeout: float = 180.0,
+        memory_timeout: float = 8.0,
     ) -> AsyncIterator[AgentEvent]:
         t_start = time.perf_counter()
         account = self._sessions.get_session(user_id=user_id, account_id=account_id, session_id=session_id)
-        if getattr(account, "metadata", {}).get("provider") == "gmail" and not self._allow_gmail:
-            raise PermissionError("Live Bedrock use with Gmail content requires explicit consent")
 
         yield AgentEvent(
             event="accepted",
@@ -190,32 +215,104 @@ class StrandsAgentService:
         )
 
         scope = self._memory.resolve_scope(user_id=user_id, account_id=account_id, session_id=session_id)
+
+        # Priority 1: Fast deterministic local (and optional read-only Gmail API) email lookup
+        # without waiting on Cognee/Mem0 ingestion or invoking Bedrock LLM.
+        from app.email.search import format_deterministic_lookup_answer, parse_email_lookup
+
+        parsed_lookup = parse_email_lookup(user_input)
+        if parsed_lookup.is_deterministic_lookup and self._email_sync is not None:
+            yield AgentEvent(
+                event="status",
+                data={"stage": "local_email_search_started", "agent_provider": self.provider_name, "stream_mode": "local_lookup"},
+            )
+            _is_lookup, sender_hits, content_hits, hits, gmail_checked = await self._fast_lookup(
+                user_id, account_id, user_input
+            )
+            sources = [
+                AgentSource(
+                    email_id=m.email_id,
+                    thread_id=m.thread_id,
+                    subject=m.subject,
+                    sender=m.sender,
+                    sent_at=m.sent_at if isinstance(m.sent_at, datetime) else datetime.now(timezone.utc),
+                )
+                for m in hits
+            ]
+            if sources:
+                yield AgentEvent(event="sources", data={"sources": [s.model_dump(mode="json") for s in sources]})
+            answer = format_deterministic_lookup_answer(
+                parsed_lookup, sender_hits, content_hits, gmail_api_checked=gmail_checked
+            )
+            user_msg = self._sessions.add_message(
+                user_id=user_id, account_id=account_id, session_id=session_id,
+                role=MessageRole.USER, content=user_input,
+            )
+            yield AgentEvent(event="delta", data={"text": answer})
+            assistant = self._sessions.add_message(
+                user_id=user_id, account_id=account_id, session_id=session_id,
+                role=MessageRole.ASSISTANT, content=answer,
+                metadata={"sources": [s.model_dump(mode="json") for s in sources], "lookup_mode": "deterministic_local"},
+            )
+            elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+            yield AgentEvent(event="done", data={
+                "user_message": user_msg.model_dump(mode="json"),
+                "assistant_message": assistant.model_dump(mode="json"),
+                "sources": [s.model_dump(mode="json") for s in sources],
+                "memory_provider": scope.provider_name,
+                "namespace_key": scope.namespace_key,
+                "agent_provider": self.provider_name,
+                "agent_mode": "local_lookup",
+                "delta_count": 1,
+                "ttft_ms": elapsed_ms,
+                "total_ms": elapsed_ms,
+            })
+            return
+
+        if getattr(account, "metadata", {}).get("provider") == "gmail" and not self._allow_gmail:
+            raise PermissionError("Live Bedrock use with Gmail content requires explicit consent")
+
+        yield AgentEvent(
+            event="status",
+            data={"stage": "local_email_search_started", "agent_provider": self.provider_name, "stream_mode": "upstream_bedrock"},
+        )
+        hits = self._email_hits(user_id, account_id, user_input)
+
         yield AgentEvent(
             event="status",
             data={"stage": "memory_retrieval_started", "agent_provider": self.provider_name, "stream_mode": "upstream_bedrock"},
         )
-        recalled = await self._memory.search_memories(
-            user_id=user_id, account_id=account_id, session_id=session_id,
-            provider_name=scope.provider_name, query=user_input, top_k=top_k,
-        )
+        recalled: list[Any] = []
+        try:
+            recalled = await asyncio.wait_for(
+                self._memory.search_memories(
+                    user_id=user_id, account_id=account_id, session_id=session_id,
+                    provider_name=scope.provider_name, query=user_input, top_k=top_k,
+                ),
+                timeout=memory_timeout,
+            )
+        except asyncio.TimeoutError:
+            yield AgentEvent(
+                event="status",
+                data={"stage": "memory_retrieval_skipped_busy", "agent_provider": self.provider_name, "stream_mode": "upstream_bedrock"},
+            )
 
         yield AgentEvent(
             event="status",
-            data={"stage": "email_search_started", "agent_provider": self.provider_name, "stream_mode": "upstream_bedrock"},
+            data={"stage": "llm_inference_started", "agent_provider": self.provider_name, "stream_mode": "upstream_bedrock"},
         )
-        hits = self._email_hits(user_id, account_id, user_input)
         prompt = "Relevant account memories:\n" + "\n".join(x.record.content for x in recalled)
+        if hits:
+            prompt += "\n\nMatching local emails:\n" + "\n".join(
+                f"id={m.email_id} subject={m.subject} from={m.sender} date={m.sent_at}\n{m.body_text[:1500]}"
+                for m in hits
+            )
         prompt += "\n\nUser request:\n" + user_input
 
         user_msg = self._sessions.add_message(
             user_id=user_id, account_id=account_id, session_id=session_id,
             role=MessageRole.USER, content=user_input,
         )
-        if remember_input:
-            await self._memory.add_memory(
-                user_id=user_id, account_id=account_id, session_id=session_id,
-                provider_name=scope.provider_name, request=MemoryCreateRequest(content=user_input),
-            )
 
         tool_hits: list[Any] = []
         agent = self._agent(user_id, account_id, collected_hits=tool_hits, suppress_stdout=True)

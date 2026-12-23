@@ -173,21 +173,18 @@ async def stream_agent_turn(
                     cancel_signal=cancel_signal,
                 )
 
-            lease = container.workspace.get_lease(user_id=user_id)
-            if lease is not None and lease.account_id != account_id:
-                raise ScopeIsolationError("Active workspace lease does not match account")
-            if lease is not None:
-                stream = container.workspace.stream_fenced_write(lease, source)
-            else:
-                async def no_lease_stream():
-                    async with container.workspace._gate:
-                        account = container.accounts.get_account(user_id=user_id, account_id=account_id)
-                        if account.status.value != "active":
-                            raise ScopeIsolationError("Account workspace stopped being active before the stream")
-                        async for event in source():
-                            yield event
-                stream = no_lease_stream()
-            async for evt in stream:
+            async with container.workspace._gate:
+                lease = container.workspace.get_lease(user_id=user_id)
+                if lease is not None:
+                    if lease.account_id != account_id:
+                        raise ScopeIsolationError("Active workspace lease does not match account")
+                    container.workspace._assert_lease_active(lease)
+                else:
+                    account = container.accounts.get_account(user_id=user_id, account_id=account_id)
+                    if account.status.value != "active":
+                        raise ScopeIsolationError("Account workspace stopped being active before the stream")
+
+            async for evt in source():
                 if await request.is_disconnected():
                     cancel_signal.set()
                     break

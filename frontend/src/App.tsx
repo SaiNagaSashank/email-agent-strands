@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import type {
   AgentSession,
@@ -57,6 +57,7 @@ export function App() {
   const [streamingStage, setStreamingStage] = useState<string | null>(null);
   const [streamingSources, setStreamingSources] = useState<SourceReference[]>([]);
   const [streamAbort, setStreamAbort] = useState<AbortController | null>(null);
+  const chatSubmittingRef = useRef(false);
   const [bedrockConsent, setBedrockConsent] = useState<{
     authorized: boolean;
     notice: string;
@@ -361,7 +362,9 @@ export function App() {
 
   const handleSendChat = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (chatSubmittingRef.current || streamAbort !== null) return;
     if (!accessToken || !activeAccountId || !activeSessionId || !chatInput.trim()) return;
+    chatSubmittingRef.current = true;
     const text = chatInput.trim();
     setChatInput("");
     setErrorMsg(null);
@@ -395,6 +398,7 @@ export function App() {
           onSources: (sources) => setStreamingSources(sources),
           onRecoverableError: (detail) => setErrorMsg(detail),
           onDone: (payload) => {
+            chatSubmittingRef.current = false;
             setStreamingText(null);
             setStreamingStage(null);
             setStreamingSources([]);
@@ -410,6 +414,7 @@ export function App() {
       );
     } catch (err) {
       const wasAborted = err instanceof DOMException && err.name === "AbortError";
+      chatSubmittingRef.current = false;
       setStreamingStage(null);
       setStreamAbort(null);
       if (wasAborted) {
@@ -419,6 +424,8 @@ export function App() {
         setStreamingText(null);
         setErrorMsg(err instanceof Error ? err.message : "Assistant turn failed");
       }
+    } finally {
+      chatSubmittingRef.current = false;
     }
   };
 
@@ -1265,7 +1272,19 @@ export function App() {
                 <div className="bubble assistant">
                   {streamingStage && (
                     <div style={{ fontSize: 10, color: "#64748b", marginBottom: 4 }}>
-                      [{streamingStage}]
+                      [
+                      {streamingStage === "local_email_search_started"
+                        ? "Local email search..."
+                        : streamingStage === "memory_retrieval_started"
+                          ? "Memory retrieval..."
+                          : streamingStage === "memory_retrieval_skipped_busy"
+                            ? "Memory busy with ingestion; continuing with local search..."
+                            : streamingStage === "llm_inference_started"
+                              ? "Bedrock LLM inference..."
+                              : streamingStage === "streaming_response"
+                                ? "Streaming response..."
+                                : streamingStage}
+                      ]
                     </div>
                   )}
                   <div>{streamingText || "..."}</div>

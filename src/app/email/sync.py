@@ -294,16 +294,10 @@ class EmailSyncService:
                             provider_name=active_memory_provider,
                         )
                         if self._workspace is not None and lease is not None:
-                            await self._workspace.run_fenced_write(
-                                lease,
-                                lambda: self._ingestor.ingest(  # type: ignore[union-attr]
-                                    user_id=user_id, scope=ingest_scope, batch=ingest_batch
-                                ),
-                            )
-                        else:
-                            await self._ingestor.ingest(
-                                user_id=user_id, scope=ingest_scope, batch=ingest_batch
-                            )
+                            self._workspace._assert_lease_active(lease)
+                        await self._ingestor.ingest(
+                            user_id=user_id, scope=ingest_scope, batch=ingest_batch
+                        )
 
         logger.info(
             "email_sync_completed",
@@ -346,6 +340,73 @@ class EmailSyncService:
             return self._repo.list_messages_scoped(
                 db, user_id=user_id, account_id=account_id, query=query
             )
+
+    async def search_emails_fast(
+        self,
+        *,
+        user_id: str,
+        account_id: str,
+        query: str,
+        allow_gmail_api: bool = True,
+        limit: int = 10,
+        gmail_timeout: float = 5.0,
+    ) -> tuple[list[EmailMessage], list[EmailMessage], list[EmailMessage], bool]:
+        """Search account-scoped local SQLite first, with bounded read-only Gmail API fallback."""
+        from app.email.search import parse_email_lookup, search_local_emails_fast
+
+        parsed = parse_email_lookup(query)
+        all_local = self.list_messages(user_id=user_id, account_id=account_id, query=None)
+        sender_hits, content_hits, combined = search_local_emails_fast(all_local, parsed, limit=limit)
+        if combined or not allow_gmail_api:
+            return sender_hits, content_hits, combined, False
+
+        with self._db.session() as db:
+            account = self._accounts.get_scoped(db, user_id=user_id, account_id=account_id)
+        if account is None or account.provider != "gmail" or not self._connectors.get("gmail"):
+            return sender_hits, content_hits, combined, False
+
+        connector = self._connectors["gmail"]
+        token_status_fn = getattr(connector, "get_token_status", None)
+        if callable(token_status_fn) and token_status_fn(user_id=user_id, account_id=account_id) != "active":
+            return sender_hits, content_hits, combined, False
+
+        gmail_query = (
+            f"from:{parsed.sender_terms[0]}"
+            if parsed.sender_terms and not parsed.keyword_terms
+            else parsed.search_query
+        )
+        try:
+            payloads = await asyncio.wait_for(
+                connector.search_emails(
+                    user_id=user_id, account_id=account_id, query=gmail_query, limit=limit
+                ),
+                timeout=gmail_timeout,
+            )
+        except Exception:
+            return sender_hits, content_hits, combined, True
+
+        remote_msgs = [
+            EmailMessage(
+                email_id=p.external_message_id,
+                user_id=user_id,
+                account_id=account_id,
+                thread_id=p.external_thread_id,
+                provider="gmail",
+                external_message_id=p.external_message_id,
+                external_thread_id=p.external_thread_id,
+                sender=p.sender,
+                recipients=list(p.recipients),
+                subject=p.subject,
+                snippet=p.snippet,
+                body_text=p.body_text,
+                sent_at=p.sent_at,
+                labels=list(p.labels),
+                is_unread=p.is_unread,
+            )
+            for p in payloads
+        ]
+        s_hits, c_hits, r_combined = search_local_emails_fast(remote_msgs, parsed, limit=limit)
+        return s_hits, c_hits, r_combined, True
 
     def get_message_detail(
         self, *, user_id: str, account_id: str, email_id: str
