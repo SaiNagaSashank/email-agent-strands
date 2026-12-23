@@ -22,6 +22,8 @@ def test_settings(tmp_path: Path) -> Settings:
         ingestion_ledger_path=str(tmp_path / "ingestion_ledger.sqlite3"),
         default_memory_provider="mock_cognee",
         enable_live_memory_providers=False,
+        agent_provider_mode="mock",
+        memory_provider_mode="mock",
         object_storage_provider="mock",
         log_level="WARNING",
         log_format="json",

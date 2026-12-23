@@ -67,11 +67,11 @@ class Settings(BaseSettings):
     # Relational metadata storage (SQLite local default, PostgreSQL migration target)
     database_url: str = Field(default="sqlite:///./data/app.sqlite3", min_length=1)
 
-    # Memory provider selection (Step 1 defaults to mock providers)
+    # User-facing startup selects live providers and reports readiness failures.
     default_memory_provider: str = Field(default="cognee", min_length=1)
-    enable_live_memory_providers: bool = Field(default=False)
-    agent_provider_mode: Literal["mock", "live", "unavailable"] = Field(default="mock")
-    memory_provider_mode: Literal["mock", "live", "unavailable"] = Field(default="mock")
+    enable_live_memory_providers: bool = Field(default=True)
+    agent_provider_mode: Literal["mock", "live", "unavailable"] = Field(default="live")
+    memory_provider_mode: Literal["mock", "live", "unavailable"] = Field(default="live")
     object_storage_mode: Literal["mock", "live", "unavailable"] = Field(default="mock")
     allow_live_llm_for_gmail: bool = Field(default=False)
     uvicorn_workers: int = Field(default=1, ge=1)
