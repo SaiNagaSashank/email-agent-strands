@@ -268,6 +268,7 @@ export function Tools({
           </section>
           <section>
             <h3>Service status</h3>
+            <p>Frontend build · {__BUILD_ID__}</p>
             <p>
               Assistant ? {w.providersStatus?.agent.mode} ?{" "}
               {w.providersStatus?.agent.status}
