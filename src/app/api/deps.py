@@ -6,6 +6,7 @@ import os
 from dataclasses import dataclass
 
 from fastapi import Depends, Header, Request
+from sqlalchemy import select
 
 from app.agents.base import AgentService, ProviderMode
 from app.agents.mock import MockAgentService
@@ -18,6 +19,7 @@ from app.auth.snapshots import WorkspaceSnapshotService
 from app.auth.workspace import WorkspaceCoordinator
 from app.config import Settings
 from app.db.base import DatabaseManager
+from app.db.orm import WorkspaceLeaseORM
 from app.email.base import EmailConnector
 from app.email.gmail import GmailOAuthConnector
 from app.email.mock import MockEmailConnector
@@ -30,6 +32,7 @@ from app.memory.adapters.mem0 import Mem0MemoryAdapter
 from app.memory.lifecycle import MemoryLifecycleService
 from app.memory.mock import MockMemoryProvider
 from app.memory.registry import MemoryProviderRegistry
+from app.models.memory import MemoryHealthStatus
 from app.memory.sync import ProviderSyncService
 from app.sessions.service import SessionService
 from app.storage.base import ObjectStorageProvider
@@ -60,9 +63,43 @@ class AppContainer:
     jobs: BackgroundJobService
     orchestrator: AgentOrchestrator
 
+    async def memory_health_checks(self) -> dict[str, MemoryHealthStatus]:
+        """Serialize provider probes behind workspace replacement and fail closed.
+
+        Provider health checks can open local databases. They therefore share
+        the workspace barrier and are suppressed while a restore/shutdown
+        recovery state is unresolved.
+        """
+        blocked_stages = {
+            "provider_shutdown_failed", "rollback_pending",
+            "provider_readiness_failed", "restore_recovery_required", "recovery_completed",
+        }
+        async with self.workspace._gate:
+            with self.db.session() as db:
+                pending = db.execute(
+                    select(WorkspaceLeaseORM.user_id).where(
+                        (WorkspaceLeaseORM.workspace_state == "restoring")
+                        | WorkspaceLeaseORM.operation_stage.in_(blocked_stages)
+                    )
+                ).first()
+            if pending is not None:
+                return {
+                    name: MemoryHealthStatus(
+                        provider_name=name,
+                        healthy=False,
+                        status="unavailable",
+                        is_mock=provider.capabilities.is_mock,
+                        details={"error_type": "WorkspaceRecoveryPending"},
+                    )
+                    for name in self.memory_registry.list_names()
+                    for provider in (self.memory_registry.get(name),)
+                }
+            return await self.memory_registry.health_checks()
+
     async def initialize_live_providers(self) -> None:
         """Initialize live Cognee and Mem0 providers when MEMORY_PROVIDER_MODE=live."""
         if self.settings.memory_provider_mode != "live":
+            self.snapshots.mark_provider_recovery_ready()
             return
         os.environ.update({
             "BEDROCK_MODEL_ID": self.settings.bedrock_llm_model_id,
@@ -95,6 +132,7 @@ class AppContainer:
         self.ingestor._providers["cognee"] = cognee
         self.ingestor._providers["mem0"] = mem0
         self.snapshots._reinit_providers_fn = self.initialize_live_providers
+        self.snapshots.mark_provider_recovery_ready()
 
     async def aclose(self) -> None:
         """Cleanly close live provider, storage, HTTP, and DB handles."""

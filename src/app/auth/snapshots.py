@@ -222,13 +222,19 @@ def _install_provider_trees(
                 raise RuntimeError(f"Installed provider tree verification failed for {transaction.provider}")
             _write_provider_transaction_journal(transaction, phase="installed")
         return transactions
-    except Exception:
+    except Exception as install_error:
         try:
             _rollback_provider_trees(transactions)
         except Exception as rollback_error:
-            raise RuntimeError(
-                "Provider installation failed and rollback is incomplete; "
-                "durable restore journals and backups were preserved for recovery."
+            failure_status = (
+                "file_lock_detected"
+                if _is_windows_file_lock_error(install_error) or _is_windows_file_lock_error(rollback_error)
+                else "installation_failed"
+            )
+            raise ProviderTreeRecoveryPending(
+                transactions,
+                failure_status=failure_status,
+                failure_type=type(install_error).__name__,
             ) from rollback_error
         raise
 
@@ -246,6 +252,28 @@ class ProviderTreeTransaction:
     original_inventory: dict[str, dict[str, object]]
     new_inventory: dict[str, dict[str, object]]
     phase: str
+
+
+class ProviderTreeRecoveryPending(RuntimeError):
+    """Provider install failed and rollback remains blocked by filesystem state."""
+
+    def __init__(
+        self,
+        transactions: list[ProviderTreeTransaction],
+        *,
+        failure_status: str,
+        failure_type: str,
+    ) -> None:
+        super().__init__("Provider tree recovery is pending; verified backup and journal were preserved")
+        self.transactions = tuple(transactions)
+        self.failure_status = failure_status
+        self.failure_type = failure_type
+
+
+def _is_windows_file_lock_error(exc: BaseException) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    return isinstance(exc, OSError) and getattr(exc, "winerror", None) in {5, 32, 33}
 
 
 def _provider_tree_inventory(root: Path) -> dict[str, dict[str, object]]:
@@ -840,8 +868,35 @@ class WorkspaceSnapshotService:
                             journal, expected_destination=destination, committed=committed
                         )
                         result[outcome] += 1
+                        if outcome == "rolled_back":
+                            with self._db.session() as db:
+                                snapshot = db.get(WorkspaceSnapshotORM, transaction.operation_id)
+                                if snapshot is not None:
+                                    lease = self._workspace._get_or_create_row(db, snapshot.user_id)
+                                    account = db.get(ConnectedAccountORM, snapshot.account_id)
+                                    lease.active_account_id = None
+                                    lease.workspace_state = "failed"
+                                    lease.operation_stage = "recovery_completed"
+                                    lease.operation_error = None
+                                    lease.generation += 1
+                                    lease.updated_at = utc_now()
+                                    if account is not None and account.status == AccountStatus.RESTORING.value:
+                                        account.status = AccountStatus.ARCHIVED.value
+                                        account.updated_at = utc_now()
+                                    snapshot.progress_stage = "restore_failed"
+                                    snapshot.error_message = None
+                                    snapshot.updated_at = utc_now()
                     except Exception as exc:
-                        failures.append(f"{journal.name}: {type(exc).__name__}")
+                        failure_status = (
+                            "file_lock_detected" if _is_windows_file_lock_error(exc)
+                            else "rollback_pending"
+                        )
+                        failures.append(f"{journal.name}: {failure_status}")
+                        logger.error(
+                            "provider_restore_recovery_pending",
+                            recovery_status=failure_status,
+                            error_type=type(exc).__name__,
+                        )
                         try:
                             transaction = _read_provider_transaction_journal(
                                 journal, expected_destination=destination
@@ -853,16 +908,13 @@ class WorkspaceSnapshotService:
                                     lease = self._workspace._get_or_create_row(db, user_id)
                                     lease.active_account_id = None
                                     lease.workspace_state = "failed"
-                                    lease.operation_stage = "restore_recovery_required"
-                                    lease.operation_error = (
-                                        "Provider files need manual or repeated restore recovery; "
-                                        "verified backups and journal were preserved."
-                                    )
+                                    lease.operation_stage = "rollback_pending"
+                                    lease.operation_error = failure_status
                                     lease.generation += 1
                                     lease.updated_at = utc_now()
                                     if snapshot is not None:
-                                        snapshot.progress_stage = "restore_recovery_required"
-                                        snapshot.error_message = lease.operation_error
+                                        snapshot.progress_stage = "rollback_pending"
+                                        snapshot.error_message = failure_status
                                         snapshot.updated_at = utc_now()
                         except Exception:
                             pass
@@ -873,6 +925,24 @@ class WorkspaceSnapshotService:
                 + "; ".join(failures)
             )
         return result
+
+    def mark_provider_recovery_ready(self) -> int:
+        """Allow provider probes after startup reopened a recovered tree."""
+        changed = 0
+        with self._db.session() as db:
+            leases = db.execute(select(WorkspaceLeaseORM).where(
+                WorkspaceLeaseORM.operation_stage.in_(
+                    ("recovery_completed", "provider_shutdown_failed", "provider_readiness_failed")
+                )
+            )).scalars().all()
+            for lease in leases:
+                # The account remains inactive. This only records that the
+                # provider lifecycle reopened the verified old tree.
+                lease.operation_stage = "restore_failed"
+                lease.operation_error = None
+                lease.updated_at = utc_now()
+                changed += 1
+        return changed
 
     async def recover_interrupted_operations(self) -> dict[str, int]:
         """Reconcile incomplete archive/delete/restore records and keep workspaces fenced."""
@@ -1956,6 +2026,12 @@ class WorkspaceSnapshotService:
                         "Archive or clear the active workspace before restoring another workspace."
                     )
                 target_account_id = snap_row.account_id
+                # Invalidate every previously issued lease before restoration
+                # can mutate provider roots. The coordinator gate is held for
+                # the full restore, so already-running fenced writes have
+                # drained and queued stale writes will fail this generation.
+                lease_row.active_account_id = None
+                lease_row.generation += 1
                 manifest_key = snap_row.manifest_key
                 object_key = snap_row.object_key
                 expected_manifest_sha = snap_row.manifest_sha256
@@ -1973,6 +2049,9 @@ class WorkspaceSnapshotService:
 
             installed_provider_trees: list[ProviderTreeTransaction] = []
             providers_closed = False
+            provider_reopen_attempted = False
+            provider_reopen_failed = False
+            restore_phase = "snapshot_preflight"
             try:
                 # Step 2: Validate snapshot compatibility and integrity
                 manifest_bytes = await self._storage.get_snapshot_object(snapshot_key=manifest_key)
@@ -2065,10 +2144,23 @@ class WorkspaceSnapshotService:
                         if root_str and staged_tree.exists():
                             restored_live_tree = True
                     if restored_live_tree:
+                        restore_phase = "provider_preflight"
+                        live_names = [
+                            name for name in self._registry.list_names()
+                            if not self._registry.get(name).capabilities.is_mock
+                        ]
+                        if live_names and self._reinit_providers_fn is None:
+                            raise RuntimeError("Live provider restart hook is unavailable")
+                        if any(
+                            not callable(getattr(self._registry.get(name), "close", None))
+                            for name in live_names
+                        ):
+                            raise RuntimeError("Live provider shutdown hook is unavailable")
                         # Mark the provider lifecycle as interrupted before the
                         # first close call: a later close can fail after earlier
                         # handles have already been shut down.
                         providers_closed = True
+                        restore_phase = "provider_shutdown"
                         for provider_name in self._registry.list_names():
                             prov = self._registry.get(provider_name)
                             close_fn = getattr(prov, "close", None)
@@ -2081,11 +2173,23 @@ class WorkspaceSnapshotService:
                             if root_str and staged_tree.exists():
                                 source_roots[label] = staged_tree
                                 destinations[label] = Path(root_str)
+                        restore_phase = "provider_installation"
                         installed_provider_trees = _install_provider_trees(
                             source_roots, destinations, operation_id=snapshot_id
                         )
                         if self._reinit_providers_fn is not None:
+                            restore_phase = "provider_reopen"
+                            provider_reopen_attempted = True
                             await self._reinit_providers_fn()
+                            for name in ("cognee", "mem0"):
+                                if not self._registry.has(name):
+                                    continue
+                                provider = self._registry.get(name)
+                                if provider.capabilities.is_mock:
+                                    continue
+                                health = await provider.health_check()
+                                if not health.healthy:
+                                    raise RuntimeError(f"Provider readiness failed: {name}")
                         providers_closed = False
 
                     # Restore provider memories while enforcing authoritative deletion markers
@@ -2160,6 +2264,7 @@ class WorkspaceSnapshotService:
                                 )
                             )
                     # Restore scoped SQLite tables (never OAuth tokens or AI consent)
+                    restore_phase = "sqlite_restoration"
                     self._restore_account_sql(
                         user_id=user_id, account_id=target_account_id, data=sql_data
                     )
@@ -2177,6 +2282,7 @@ class WorkspaceSnapshotService:
                     workspace_state="restoring",
                     operation_stage="activating",
                 )
+                restore_phase = "final_activation"
                 with self._db.session() as db:
                     acct = db.get(ConnectedAccountORM, target_account_id)
                     if acct is None:
@@ -2222,20 +2328,37 @@ class WorkspaceSnapshotService:
                 return self.get_snapshot(user_id=user_id, snapshot_id=snapshot_id)
 
             except BaseException as exc:
+                if isinstance(exc, ProviderTreeRecoveryPending):
+                    installed_provider_trees = list(exc.transactions)
                 logger.error(
                     "workspace_restore_failed",
                     user_id=user_id,
                     snapshot_id=snapshot_id,
-                    error=str(exc),
+                    phase=restore_phase,
+                    recovery_status=(
+                        exc.failure_status if isinstance(exc, ProviderTreeRecoveryPending)
+                        else "installation_failed" if restore_phase == "provider_installation"
+                        else "provider_readiness_failed" if restore_phase == "provider_reopen"
+                        else "provider_shutdown_failed" if restore_phase in {"provider_preflight", "provider_shutdown"}
+                        else "restore_failed"
+                    ),
+                    error_type=type(exc).__name__,
                 )
-                rollback_ok = not installed_provider_trees
+                rollback_ok = not installed_provider_trees and restore_phase not in {
+                    "provider_preflight", "provider_shutdown"
+                }
                 rollback_error: Exception | None = None
+                if isinstance(exc, ProviderTreeRecoveryPending):
+                    rollback_ok = False
                 if installed_provider_trees:
                     try:
-                        for provider_name in self._registry.list_names():
-                            close_fn = getattr(self._registry.get(provider_name), "close", None)
-                            if close_fn is not None and not self._registry.get(provider_name).capabilities.is_mock:
-                                await close_fn()
+                        if provider_reopen_attempted or not providers_closed:
+                            for provider_name in self._registry.list_names():
+                                close_fn = getattr(self._registry.get(provider_name), "close", None)
+                                if close_fn is None and not self._registry.get(provider_name).capabilities.is_mock:
+                                    raise RuntimeError("Live provider has no shutdown hook")
+                                if close_fn is not None and not self._registry.get(provider_name).capabilities.is_mock:
+                                    await close_fn()
                         _rollback_provider_trees(installed_provider_trees)
                         rollback_ok = True
                     except Exception as rollback_exc:
@@ -2244,14 +2367,25 @@ class WorkspaceSnapshotService:
                             "workspace_restore_rollback_failed",
                             user_id=user_id,
                             snapshot_id=snapshot_id,
-                            error=str(rollback_exc),
+                            recovery_status=(
+                                "file_lock_detected" if _is_windows_file_lock_error(rollback_exc)
+                                else "rollback_pending"
+                            ),
+                            error_type=type(rollback_exc).__name__,
                         )
-                if providers_closed and rollback_ok and self._reinit_providers_fn is not None:
+                if (
+                    providers_closed
+                    and rollback_ok
+                    and restore_phase not in {"provider_preflight", "provider_shutdown"}
+                    and self._reinit_providers_fn is not None
+                ):
                     try:
+                        provider_reopen_attempted = True
                         await self._reinit_providers_fn()
                     except Exception as reopen_exc:
                         rollback_ok = False
                         rollback_error = reopen_exc
+                        provider_reopen_failed = True
                 with self._db.session() as db:
                     acct = db.get(ConnectedAccountORM, target_account_id)
                     if acct is not None and acct.status == AccountStatus.RESTORING.value:
@@ -2261,15 +2395,40 @@ class WorkspaceSnapshotService:
                     if lease_row.active_account_id == target_account_id:
                         lease_row.active_account_id = None
                     lease_row.workspace_state = "failed"
-                    lease_row.operation_stage = "failed" if rollback_ok else "restore_recovery_required"
-                    lease_row.operation_error = (
-                        str(exc) if rollback_ok else
-                        f"Restore failed and rollback/reopen needs recovery: {type(rollback_error).__name__}"
-                    )
+                    if provider_reopen_failed:
+                        lease_row.operation_stage = "provider_readiness_failed"
+                        lease_row.operation_error = "Provider restart/readiness failed after rollback"
+                    elif isinstance(exc, ProviderTreeRecoveryPending) and not rollback_ok:
+                        lease_row.operation_stage = "rollback_pending"
+                        lease_row.operation_error = exc.failure_status
+                    elif isinstance(exc, ProviderTreeRecoveryPending):
+                        lease_row.operation_stage = exc.failure_status
+                        lease_row.operation_error = "Provider installation failed; original workspace was restored"
+                    elif restore_phase in {"provider_preflight", "provider_shutdown"}:
+                        lease_row.operation_stage = "provider_shutdown_failed"
+                        lease_row.operation_error = "Provider shutdown was not confirmed; provider files were untouched"
+                    elif restore_phase == "provider_reopen":
+                        lease_row.operation_stage = "provider_readiness_failed"
+                        lease_row.operation_error = (
+                            "Provider restart or rollback is pending" if not rollback_ok
+                            else "Provider readiness failed; original workspace was restored"
+                        )
+                    elif restore_phase == "provider_installation" and rollback_ok:
+                        lease_row.operation_stage = (
+                            "file_lock_detected" if isinstance(exc, PermissionError)
+                            else "installation_failed"
+                        )
+                        lease_row.operation_error = "Provider installation failed; original workspace was restored"
+                    elif not rollback_ok:
+                        lease_row.operation_stage = "rollback_pending"
+                        lease_row.operation_error = "Provider rollback is pending; verified backup and journal were retained"
+                    else:
+                        lease_row.operation_stage = "restore_failed"
+                        lease_row.operation_error = f"Restore failed during {restore_phase} ({type(exc).__name__})"
                     lease_row.updated_at = utc_now()
                     snap_row = db.get(WorkspaceSnapshotORM, snapshot_id)
                     if snap_row is not None and snap_row.status == "archived":
-                        snap_row.progress_stage = "restore_failed" if rollback_ok else "restore_recovery_required"
+                        snap_row.progress_stage = lease_row.operation_stage
                         snap_row.error_message = lease_row.operation_error
                         snap_row.updated_at = utc_now()
                 if not isinstance(exc, Exception):

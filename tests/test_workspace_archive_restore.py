@@ -540,7 +540,7 @@ async def test_restore_cancellation_leaves_workspace_unavailable_and_recoverable
     workspace = container.workspace.get_workspace_status(user_id=user_id)
     assert workspace["active_account_id"] is None
     assert workspace["workspace_state"] == "failed"
-    assert workspace["operation_stage"] == "failed"
+    assert workspace["operation_stage"] == "restore_failed"
     assert container.accounts.get_account(user_id=user_id, account_id=account.account_id).status == AccountStatus.ARCHIVED
 
     recovered = await container.snapshots.recover_interrupted_operations()
