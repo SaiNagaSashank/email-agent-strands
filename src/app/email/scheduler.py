@@ -283,9 +283,11 @@ class SyncScheduler:
                     # never block raw Gmail sync or interactive email search.
                     self._schedule_indexing_task(user_id=user_id, account_id=account_id)
 
-                    # If progressive sync still has pending historical batches, continue immediately (yield 0.05s).
+                    # If progressive sync still has pending historical batches, yield generously
+                    # so interactive requests (inbox, search, health, reconnect) stay responsive
+                    # and Gmail rate limits are respected.
                     if checkpoint.stage != "completed" and not checkpoint.paused:
-                        await asyncio.sleep(0.05)
+                        await asyncio.sleep(1.5)
                         wake_event.set()
                 except asyncio.CancelledError:
                     raise

@@ -185,6 +185,7 @@ async def reconnect_account(
     user_id: str = Depends(require_user_id),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
+    await container.sync_scheduler.pause(user_id=user_id, account_id=account_id)
     account, summary = await container.accounts.reconnect_account(
         user_id=user_id,
         account_id=account_id,
