@@ -381,24 +381,47 @@ class SyncScheduler:
             except ScopeIsolationError:
                 return
 
-        messages = self._email_sync.list_messages(user_id=user_id, account_id=account_id)
-        if not messages:
-            return
-        scope = MemoryScope.create(user_id=user_id, account_id=account_id, provider_name=provider_name)
-        # Filter to messages not yet recorded in the provider's ingestion ledger
-        missing = []
-        for msg in messages:
-            if not self._ingestor.is_message_ingested(
-                user_id=user_id,
-                account_id=account_id,
-                provider_name=provider_name,
-                message_id=msg.external_message_id,
-            ):
-                missing.append(msg)
-                if len(missing) >= self._memory_batch_size:
-                    break
+        # Load only lightweight message IDs (never deserialize 100+ MB of body_html on the event loop).
+        from app.db.orm import EmailMessageORM
+
+        def _pick_missing_messages() -> list[EmailMessageORM]:
+            with self._db.session() as db:
+                id_rows = db.execute(
+                    select(EmailMessageORM.email_id, EmailMessageORM.external_message_id)
+                    .where(
+                        EmailMessageORM.user_id == user_id,
+                        EmailMessageORM.account_id == account_id,
+                    )
+                    .order_by(EmailMessageORM.sent_at.desc())
+                    .limit(200)
+                ).all()
+                chosen_ids: list[str] = []
+                for email_id, ext_id in id_rows:
+                    if not self._ingestor.is_message_ingested(
+                        user_id=user_id,
+                        account_id=account_id,
+                        provider_name=provider_name,
+                        message_id=ext_id,
+                    ):
+                        chosen_ids.append(email_id)
+                        if len(chosen_ids) >= self._memory_batch_size:
+                            break
+                if not chosen_ids:
+                    return []
+                return list(
+                    db.execute(
+                        select(EmailMessageORM).where(
+                            EmailMessageORM.user_id == user_id,
+                            EmailMessageORM.account_id == account_id,
+                            EmailMessageORM.email_id.in_(chosen_ids),
+                        )
+                    ).scalars().all()
+                )
+
+        missing = await asyncio.to_thread(_pick_missing_messages)
         if not missing:
             return
+        scope = MemoryScope.create(user_id=user_id, account_id=account_id, provider_name=provider_name)
 
         email_inputs = tuple(
             EmailInput(
