@@ -329,7 +329,7 @@ export function Tools({
                 </div>
               ))}
             <p>
-              <strong>Onboarding:</strong> Connecting Gmail grants (1) read-only Gmail access via Google, (2) automatic background sync (enabled by default, pause anytime), and (3) optional AWS Bedrock AI consent for indexing &amp; task extraction (off by default below).
+              <strong>Onboarding:</strong> Connecting Gmail grants (1) read-only Gmail access via Google, (2) automatic background sync (enabled by default, pause anytime), and (3) full AWS Bedrock AI authorization by default (changeable below in Privacy).
             </p>
             <button
               className="primary"
@@ -346,30 +346,45 @@ export function Tools({
           </section>
           <section>
             <h3>Service status</h3>
-            <p>Frontend SHA · {__BUILD_ID__}</p>
-            <p>Backend SHA · {String(w.healthInfo?.commit_sha || "unknown")}</p>
+            <p>Frontend · {__BUILD_ID__} · {__BUILD_BRANCH__}</p>
+            <p>
+              Backend · {String(w.healthInfo?.commit_sha || "unknown")} ·{" "}
+              {String(w.healthInfo?.branch || "unknown")}
+            </p>
             <p>Application version · {String(w.healthInfo?.version || "unknown")}</p>
             <p>
-              Assistant ? {w.providersStatus?.agent.mode} ?{" "}
-              {w.providersStatus?.agent.status}
+              Workspace ·{" "}
+              {a && a.provider === "gmail" && a.status === "active"
+                ? `Active (${a.email || a.display_label})`
+                : "No active Gmail account connected"}
             </p>
             <p>
-              Storage ?{" "}
-              {w.providersStatus?.object_storage?.provider || "Unavailable"} ?{" "}
-              {w.providersStatus?.object_storage?.status}
+              Assistant · {w.providersStatus?.agent.mode || "unknown"} ·{" "}
+              {w.providersStatus?.agent.status || "unavailable"}
             </p>
-            {Object.entries(w.providersStatus?.memory || {}).filter(([name]) => ["cognee", "mem0"].includes(name)).map(
-              ([name, s]) => (
+            <p>
+              Storage ·{" "}
+              {w.providersStatus?.object_storage?.provider || "Unavailable"} ·{" "}
+              {w.providersStatus?.object_storage?.status || "unavailable"}
+            </p>
+            {Object.entries(w.providersStatus?.memory || {})
+              .filter(([name]) => ["cognee", "mem0"].includes(name))
+              .map(([name, s]) => (
                 <p key={name}>
-                  {name} ? {s.mode} ? {s.ready ? "Ready" : "Unavailable"}
-                  {!s.ready && typeof s.details?.reason === "string" ? ` — ${s.details.reason}` : ""}
+                  {name} · {s.mode} · {s.ready ? "Ready" : "Unavailable"}
+                  {!s.ready && typeof s.details?.reason === "string"
+                    ? ` — ${s.details.reason}`
+                    : ""}
                 </p>
-              ),
-            )}
+              ))}
           </section>
           <section>
             <h3>Privacy</h3>
             <p>{w.bedrockConsent.notice}</p>
+            <p>
+              Persisted consent status ·{" "}
+              <strong>{w.bedrockConsent.authorized ? "Enabled" : "Disabled"}</strong>
+            </p>
             <label>
               <input
                 type="checkbox"
@@ -391,6 +406,13 @@ export function Tools({
               />{" "}
               Allow AWS Bedrock to process Gmail content
             </label>
+            {(locked || a?.provider !== "gmail") && (
+              <p>
+                {locked
+                  ? "Consent cannot be changed while a workspace operation or stream is in progress."
+                  : "Connect and select an active Gmail account to change AWS Bedrock consent."}
+              </p>
+            )}
           </section>
         </>
       ) : page === "Archived Workspaces" ? (

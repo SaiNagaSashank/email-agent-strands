@@ -17,11 +17,11 @@ _READY_CACHE_TTL_S = 10.0
 _ready_cache: dict[tuple[str, str, str], dict[str, object]] = {}
 
 
-def _resolve_backend_sha() -> str:
+def _resolve_git_value(args: list[str]) -> str:
     try:
         repo_root = Path(__file__).resolve().parents[4]
         out = subprocess.check_output(
-            ["git", "rev-parse", "--short=12", "HEAD"],
+            ["git", *args],
             cwd=str(repo_root),
             stderr=subprocess.DEVNULL,
             text=True,
@@ -32,7 +32,8 @@ def _resolve_backend_sha() -> str:
         return "unknown"
 
 
-_BACKEND_SHA = _resolve_backend_sha()
+_BACKEND_SHA = _resolve_git_value(["rev-parse", "--short=12", "HEAD"])
+_BACKEND_BRANCH = _resolve_git_value(["rev-parse", "--abbrev-ref", "HEAD"])
 
 
 @router.get("/health")
@@ -44,6 +45,7 @@ async def liveness(container: AppContainer = Depends(get_container)) -> dict[str
         "service": settings.app_name,
         "version": settings.app_version,
         "commit_sha": _BACKEND_SHA,
+        "branch": _BACKEND_BRANCH,
         "environment": settings.app_env.value,
     }
 
@@ -121,6 +123,7 @@ async def readiness(
         "status": "ready" if ready else "degraded",
         "version": container.settings.app_version,
         "commit_sha": _BACKEND_SHA,
+        "branch": _BACKEND_BRANCH,
         "database": {"healthy": db_ok, "error": db_error},
         "object_storage": storage_health,
         "memory_providers": {
