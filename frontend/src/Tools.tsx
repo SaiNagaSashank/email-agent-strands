@@ -3,6 +3,9 @@ import type { Workspace } from "./useWorkspace";
 import { api } from "./api";
 import type { MemoryItem } from "./types";
 import { RefreshCw, Search, Mail } from "lucide-react";
+const safeProviderMessage = (value: string) => value
+  .replace(/Bearer\s+\S+/gi, "Bearer [redacted]")
+  .replace(/((?:token|secret|password|api[_-]?key)\s*[:=]\s*)[^\s,;]+/gi, "$1[redacted]");
 export function Provider({ w }: { w: Workspace }) {
   const names = ["cognee", "mem0"];
   return (
@@ -271,6 +274,12 @@ export function Tools({
   const [busy, set] = useState(false);
   const locked = busy || !!w.streamAbort || !!w.archiveBusy;
   const authBlocked = a?.provider === "gmail" && w.gmailAuthStatus !== "active";
+  const providerHealth = p ? w.providersStatus?.memory[p] : undefined;
+  const providerJobs = w.jobs
+    .filter((job) => job.job_type === `memory_backfill:${p || "active"}`)
+    .sort((left, right) => right.created_at.localeCompare(left.created_at));
+  const activeIndexJob = providerJobs.find((job) => ["queued", "running"].includes(job.status));
+  const failedIndexJob = providerJobs.find((job) => job.status === "failed");
   const syncState = authBlocked ? "Authorization required" : w.schedulerStatus?.paused ? "Paused" : (w.schedulerStatus?.consecutive_failures || 0) > 0 ? "Retrying" : w.syncInProgress || ["fetching", "processing", "indexing"].includes(c?.stage || "") ? "Processing" : c?.status === "failed" || (c?.failed_count || 0) > 0 ? "Failed" : c?.status === "completed" ? "Completed" : "Automatic sync enabled";
   return (
     <main className="tools scroll">
@@ -475,7 +484,7 @@ export function Tools({
                   : "Coverage unavailable"}
               </span>
               <button
-                disabled={locked}
+                disabled={locked || !!activeIndexJob || providerHealth?.ready === false}
                 onClick={async () => {
                   set(true);
                   try {
@@ -485,9 +494,24 @@ export function Tools({
                   }
                 }}
               >
-                {busy ? "Indexing…" : "Index missing emails"}
+                {busy ? "Queueing index…" : activeIndexJob ? `Indexing ${activeIndexJob.progress}%…` : providerHealth?.ready === false ? "Provider unavailable" : "Index missing emails"}
               </button>
             </div>
+            {providerHealth?.ready === false && (
+              <div className="warn" role="alert">
+                <strong>{p === "cognee" ? "Cognee is unavailable." : "Mem0 is unavailable."}</strong>{" "}
+                {safeProviderMessage(typeof providerHealth.details?.error === "string" ? providerHealth.details.error : typeof providerHealth.details?.reason === "string" ? providerHealth.details.reason : `Provider readiness returned ${providerHealth.status}.`)}
+                <button type="button" disabled={busy} onClick={() => void w.refreshProviderStatus()}>Check provider again</button>
+              </div>
+            )}
+            {!providerHealth && (
+              <div className="warn" role="alert">
+                Provider readiness has not returned yet. Indexing remains available only if the backend accepts it.
+                <button type="button" disabled={busy} onClick={() => void w.refreshProviderStatus()}>Check provider status</button>
+              </div>
+            )}
+            {activeIndexJob && <p role="status">{activeIndexJob.status === "queued" ? "Indexing is queued" : "Indexing is running"} · {activeIndexJob.progress}% reported by the backend. You can continue using the app.</p>}
+            {!activeIndexJob && failedIndexJob && <p className="warn" role="alert">Last {p} indexing job failed: {safeProviderMessage(failedIndexJob.error_summary || "The provider did not complete the job.")} You can retry after checking provider readiness.</p>}
           </section>
           {page === "Memory Explorer" ? (
             <Memory key={p} w={w} open={open} />

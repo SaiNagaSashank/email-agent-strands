@@ -136,6 +136,7 @@ export interface BackgroundJob {
   job_type: string;
   status: string;
   progress: number;
+  error_summary?: string | null;
   created_at: string;
   updated_at?: string;
 }

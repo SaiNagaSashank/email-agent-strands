@@ -500,20 +500,29 @@ export function useWorkspace() {
   const handleBackfillProvider = async () => {
     if (!accessToken || !activeAccountId) return;
     setErrorMsg(null);
-    const rev = epoch.current;
     try {
-      await api.backfillMemory(
+      const response = await api.backfillMemory(
         accessToken,
         activeAccountId,
         activeAccount?.active_memory_provider,
+        true,
       );
-      const coverage = await api.getMemoryCoverage(
-        accessToken,
-        activeAccountId,
-      );
-      if (rev === epoch.current) setIngestionCoverage(coverage);
+      if (response.job) {
+        setJobs((current) => [response.job!, ...current.filter((job) => job.job_id !== response.job!.job_id)]);
+      } else {
+        throw new Error("The backend did not return an indexing job. No emails were indexed.");
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Backfill failed");
+    }
+  };
+
+  const refreshProviderStatus = async () => {
+    setErrorMsg(null);
+    try {
+      setProvidersStatus(await api.getProvidersStatus());
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? `Provider status check failed: ${err.message}` : "Provider status check failed. Try again.");
     }
   };
 
@@ -785,6 +794,47 @@ export function useWorkspace() {
       clearInterval(timer);
     };
   }, [archiveBusy, accessToken]);
+
+  useEffect(() => {
+    if (!accessToken || !activeAccountId) return;
+    const hasActiveBackfill = jobs.some(
+      (job) => job.job_type.startsWith("memory_backfill:") && ["queued", "running"].includes(job.status),
+    );
+    if (!hasActiveBackfill) return;
+    const requestAccountId = activeAccountId;
+    const requestEpoch = epoch.current;
+    let alive = true;
+    let polling = false;
+    const timer = window.setInterval(async () => {
+      if (!alive || polling || epoch.current !== requestEpoch) return;
+      polling = true;
+      try {
+        const [updatedJobs, coverage] = await Promise.all([
+          api.listJobs(accessToken, requestAccountId),
+          api.getMemoryCoverage(accessToken, requestAccountId),
+        ]);
+        if (!alive || epoch.current !== requestEpoch) return;
+        setJobs(updatedJobs);
+        setIngestionCoverage(coverage);
+        const failed = updatedJobs.find(
+          (job) => job.job_type.startsWith("memory_backfill:") && job.status === "failed",
+        );
+        if (failed) {
+          setErrorMsg(`Memory indexing failed: ${failed.error_summary || "The provider did not complete this job. Check provider status and retry."}`);
+        }
+      } catch (err) {
+        if (alive && epoch.current === requestEpoch) {
+          setErrorMsg(err instanceof Error ? `Indexing status could not be refreshed: ${err.message}` : "Indexing status could not be refreshed. Retry the status check.");
+        }
+      } finally {
+        polling = false;
+      }
+    }, 2000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [accessToken, activeAccountId, jobs]);
   const modalOpen = !!(
     pendingGmailSwitch ||
     accountModal ||
@@ -1176,6 +1226,7 @@ export function useWorkspace() {
     refreshInbox,
     ingestionCoverage,
     handleBackfillProvider,
+    refreshProviderStatus,
     handleSwitchProvider,
     handleSendChat,
     streamAbort,
