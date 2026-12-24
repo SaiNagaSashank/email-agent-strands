@@ -333,6 +333,8 @@ class AccountService:
             return ("cleared_and_deleted", summary)
 
         with self._db.session() as db:
+            from app.db.orm import WorkspaceLeaseORM
+
             self._accounts.update_state(
                 db,
                 user_id=user_id,
@@ -346,6 +348,12 @@ class AccountService:
                     OAuthTokenORM.account_id == account_id,
                 )
             )
+            lease_row = db.get(WorkspaceLeaseORM, user_id)
+            if lease_row is not None and lease_row.active_account_id == account_id:
+                lease_row.active_account_id = None
+                lease_row.bedrock_gmail_authorized = False
+                lease_row.generation += 1
+                lease_row.updated_at = utc_now()
         logger.info("account_removed_retained_data", user_id=user_id, account_id=account_id)
         return ("archived_data_retained", None)
 

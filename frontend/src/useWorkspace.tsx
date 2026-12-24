@@ -68,6 +68,7 @@ export function useWorkspace() {
     mode: "reconnect" | "remove";
     account: ConnectedAccount;
   } | null>(null);
+  const [accountActionBusy, setAccountActionBusy] = useState(false);
   const [pendingGmailSwitch, setPendingGmailSwitch] = useState<{
     pendingSwitchId: string;
     previousAccount: ConnectedAccount;
@@ -681,8 +682,9 @@ export function useWorkspace() {
   };
 
   const handleConfirmAccountModal = async () => {
-    if (!accessToken || !accountModal) return;
+    if (!accessToken || !accountModal || accountActionBusy) return;
     setErrorMsg(null);
+    setAccountActionBusy(true);
     try {
       const target = accountModal.account;
       if (accountModal.mode === "reconnect") {
@@ -706,16 +708,26 @@ export function useWorkspace() {
         const updated = await api.listAccounts(accessToken);
         setAccounts(updated);
         if (activeAccountId === target.account_id) {
-          const next = updated.find((a) => a.status === "active") || null;
+          // Never auto-select a mock/simulated account after removing a Gmail account.
+          const next = updated.find((a) => a.status === "active" && a.provider === "gmail") || null;
           setActiveAccountId(next ? next.account_id : null);
           if (next) {
-            await loadAccountScope(accessToken, next);
+            void loadAccountScope(accessToken, next);
           } else {
+            epoch.current += 1;
             setThreads([]);
+            setSelectedThreadId(null);
             setThreadMessages([]);
             setSessions([]);
+            setActiveSessionId(null);
             setChatMessages([]);
             setCheckpoint(null);
+            setSchedulerStatus(null);
+            setJobs([]);
+            setMemorySync([]);
+            setIngestionCoverage([]);
+            setGmailAuthStatus("unknown");
+            setBedrockConsent((prev) => ({ ...prev, authorized: false }));
           }
         }
       }
@@ -723,6 +735,8 @@ export function useWorkspace() {
       setConfirmClear(false);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Account action failed");
+    } finally {
+      setAccountActionBusy(false);
     }
   };
 
@@ -1081,6 +1095,7 @@ export function useWorkspace() {
               <button
                 autoFocus
                 className="btn"
+                disabled={accountActionBusy}
                 onClick={() => setAccountModal(null)}
               >
                 Cancel
@@ -1091,12 +1106,16 @@ export function useWorkspace() {
                     ? "btn btn-danger"
                     : "btn btn-primary"
                 }
-                disabled={retentionAction === "clear" && !confirmClear}
+                disabled={accountActionBusy || (retentionAction === "clear" && !confirmClear)}
                 onClick={() => void handleConfirmAccountModal()}
               >
-                {accountModal.mode === "reconnect"
-                  ? "Confirm Reconnect"
-                  : "Confirm Remove"}
+                {accountActionBusy
+                  ? accountModal.mode === "reconnect"
+                    ? "Reconnecting…"
+                    : "Removing…"
+                  : accountModal.mode === "reconnect"
+                    ? "Confirm Reconnect"
+                    : "Confirm Remove"}
               </button>
             </div>
           </div>
