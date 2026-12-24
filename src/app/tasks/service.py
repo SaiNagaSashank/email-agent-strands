@@ -274,6 +274,15 @@ class TaskExtractionService:
 
     async def extract_incremental(self, *, user_id: str, account_id: str) -> TaskExtractionStatus:
         """Incrementally extract tasks from newly synced emails without re-processing old messages."""
+        import asyncio
+
+        return await asyncio.to_thread(
+            self._extract_incremental_sync, user_id=user_id, account_id=account_id
+        )
+
+    def _extract_incremental_sync(self, *, user_id: str, account_id: str) -> TaskExtractionStatus:
+        from app.db.orm import EmailMessageORM
+
         self._require_account(user_id, account_id)
         with self._db.session() as db:
             ckpt = db.execute(
@@ -295,14 +304,27 @@ class TaskExtractionService:
             last_at = ckpt.last_processed_email_at
             last_id = ckpt.last_email_id
 
-            all_msgs = self._emails.list_messages_scoped(db, user_id=user_id, account_id=account_id)
-            # Process oldest-to-newest so thread updates (reschedules/cancellations) apply in order.
-            ordered = sorted(all_msgs, key=lambda m: (m.sent_at, m.email_id))
-            pending = [
-                m
-                for m in ordered
-                if last_at is None or m.sent_at > last_at or (m.sent_at == last_at and m.email_id != last_id)
-            ]
+            # Filter in SQL and bound batch size so 100+ MB mailboxes never block memory or event loop.
+            stmt = select(EmailMessageORM).where(
+                EmailMessageORM.user_id == user_id,
+                EmailMessageORM.account_id == account_id,
+            )
+            if last_at is not None:
+                stmt = stmt.where(
+                    (EmailMessageORM.sent_at > last_at)
+                    | (
+                        (EmailMessageORM.sent_at == last_at)
+                        & (EmailMessageORM.email_id != (last_id or ""))
+                    )
+                )
+            rows = (
+                db.execute(
+                    stmt.order_by(EmailMessageORM.sent_at.asc(), EmailMessageORM.email_id.asc()).limit(100)
+                )
+                .scalars()
+                .all()
+            )
+            pending = [EmailMessage.model_validate(r) for r in rows]
 
             for msg in pending:
                 self._process_message(db, user_id=user_id, account_id=account_id, msg=msg, ckpt=ckpt)
