@@ -539,7 +539,15 @@ class EmailSyncService:
         if self._ingestor is None or self._memory_registry is None:
             return []
         with self._db.session() as db:
-            available = len(self._repo.list_messages_scoped(db, user_id=user_id, account_id=account_id))
+            available = int(
+                db.execute(
+                    select(func.count(EmailMessageORM.email_id)).where(
+                        EmailMessageORM.user_id == user_id,
+                        EmailMessageORM.account_id == account_id,
+                    )
+                ).scalar_one()
+                or 0
+            )
         out: list[dict[str, object]] = []
         for name in self._memory_registry.list_names():
             prov = self._memory_registry.get(name)
