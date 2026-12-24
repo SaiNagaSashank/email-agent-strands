@@ -441,13 +441,26 @@ class CogneeSubprocessProvider(MemoryProvider):
                 wire = json.dumps({"id": req_id, "op": op, **payload}) + "\n"
                 proc.stdin.write(wire.encode("utf-8"))
                 await proc.stdin.drain()
-                raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=call_timeout)
-                if not raw_line:
-                    self._state = ManagedProviderState.FAILED
-                    raise RetryableMemoryProviderError(
-                        f"Cognee worker closed pipe unexpectedly (code={proc.returncode})"
+                deadline = asyncio.get_running_loop().time() + call_timeout
+                while True:
+                    remaining = deadline - asyncio.get_running_loop().time()
+                    if remaining <= 0:
+                        raise asyncio.TimeoutError()
+                    raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=remaining)
+                    if not raw_line:
+                        self._state = ManagedProviderState.FAILED
+                        raise RetryableMemoryProviderError(
+                            f"Cognee worker closed pipe unexpectedly (code={proc.returncode})"
+                        )
+                    resp = json.loads(raw_line.decode("utf-8"))
+                    if resp.get("id") == req_id:
+                        break
+                    logger.warning(
+                        "cognee_worker_discarded_stale_rpc_response",
+                        expected_id=req_id,
+                        received_id=resp.get("id"),
+                        op=op,
                     )
-                resp = json.loads(raw_line.decode("utf-8"))
 
             if scope is not None and gen_before is not None:
                 gen_after = self._current_generation(scope)
