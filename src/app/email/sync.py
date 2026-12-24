@@ -374,9 +374,22 @@ class EmailSyncService:
         reset_timings(timings_token)
         return checkpoint
 
-    def list_threads(self, *, user_id: str, account_id: str) -> list[EmailThread]:
+    def list_threads(
+        self,
+        *,
+        user_id: str,
+        account_id: str,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[EmailThread]:
         with self._db.session() as db:
-            return self._repo.list_threads_scoped(db, user_id=user_id, account_id=account_id)
+            return self._repo.list_threads_scoped(
+                db,
+                user_id=user_id,
+                account_id=account_id,
+                limit=limit,
+                offset=offset,
+            )
 
     def get_thread_detail(
         self, *, user_id: str, account_id: str, thread_id: str

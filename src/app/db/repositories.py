@@ -750,7 +750,13 @@ class EmailRepository:
         return _to_email_thread(row)
 
     def list_threads_scoped(
-        self, db: Session, *, user_id: str, account_id: str
+        self,
+        db: Session,
+        *,
+        user_id: str,
+        account_id: str,
+        limit: int | None = 200,
+        offset: int = 0,
     ) -> list[EmailThread]:
         stmt = (
             select(EmailThreadORM)
@@ -760,6 +766,10 @@ class EmailRepository:
             )
             .order_by(EmailThreadORM.last_message_at.desc())
         )
+        if offset > 0:
+            stmt = stmt.offset(offset)
+        if limit is not None:
+            stmt = stmt.limit(limit)
         return [_to_email_thread(row) for row in db.execute(stmt).scalars().all()]
 
     def get_thread_scoped(

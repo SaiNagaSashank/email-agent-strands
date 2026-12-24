@@ -444,14 +444,22 @@ async def get_sync_status(
 
 @router.get("/threads")
 async def list_threads(
+    limit: int = Query(default=200, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
 ) -> list[dict[str, object]]:
+    import asyncio
+
     user_id, account_id = scope
-    return [
-        t.model_dump(mode="json")
-        for t in container.email_sync.list_threads(user_id=user_id, account_id=account_id)
-    ]
+    rows = await asyncio.to_thread(
+        container.email_sync.list_threads,
+        user_id=user_id,
+        account_id=account_id,
+        limit=limit,
+        offset=offset,
+    )
+    return [t.model_dump(mode="json") for t in rows]
 
 
 @router.get("/threads/{thread_id}")
