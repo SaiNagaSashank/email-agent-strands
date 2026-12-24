@@ -269,7 +269,7 @@ export function Tools({
     p = a?.active_memory_provider,
     cov = w.ingestionCoverage.find((x) => x.provider_name === p);
   const [busy, set] = useState(false);
-  const locked = busy || w.syncInProgress || !!w.streamAbort || !!w.archiveBusy;
+  const locked = busy || !!w.streamAbort || !!w.archiveBusy;
   const authBlocked = a?.provider === "gmail" && w.gmailAuthStatus !== "active";
   const syncState = authBlocked ? "Authorization required" : w.schedulerStatus?.paused ? "Paused" : (w.schedulerStatus?.consecutive_failures || 0) > 0 ? "Retrying" : w.syncInProgress || ["fetching", "processing", "indexing"].includes(c?.stage || "") ? "Processing" : c?.status === "failed" || (c?.failed_count || 0) > 0 ? "Failed" : c?.status === "completed" ? "Completed" : "Automatic sync enabled";
   return (
@@ -333,7 +333,7 @@ export function Tools({
             </p>
             <button
               className="primary"
-              disabled={!w.gmailConfigured || locked}
+              disabled={w.gmailConfigured === false || locked || w.accountActionBusy}
               onClick={w.handleConnectGmail}
             >
               {w.gmailAuthStatus === "reauth_required"
@@ -342,7 +342,8 @@ export function Tools({
                   ? "Connect another Gmail account"
                   : "Connect Gmail"}
             </button>
-            {!w.gmailConfigured && <p>Gmail OAuth is not configured.</p>}
+            {w.gmailConfigured === false && <p>Gmail OAuth is not configured.</p>}
+            {w.gmailConfigured === null && <p>Checking Gmail OAuth availability. Account management remains available.</p>}
           </section>
           <section>
             <h3>Service status</h3>
@@ -499,7 +500,7 @@ export function Tools({
                 <progress aria-label="Email fetching progress" value={c?.progress_percent ?? 0} max={100} />
                 {authBlocked ? <button onClick={() => a && w.manage(a, "reconnect")}>Reconnect Gmail</button> : <>
                   {w.schedulerStatus?.paused ? <button disabled={locked} onClick={() => w.run(() => w.runSyncAction("resume"))}>Resume</button> : <button disabled={locked} onClick={() => w.run(() => w.runSyncAction("pause"))}>Pause</button>}
-                  <button disabled={locked} onClick={w.handleSyncNow}>Sync now</button>
+                  <button disabled={locked || w.syncInProgress} onClick={w.handleSyncNow}>Sync now</button>
                   {(w.schedulerStatus?.consecutive_failures || c?.failed_count || 0) > 0 && <button disabled={locked} onClick={() => w.run(() => w.runSyncAction("retry"))}>Retry failures</button>}
                 </>}
                 <button onClick={() => w.run(w.refreshInbox)}>Refresh</button>

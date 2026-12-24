@@ -973,6 +973,44 @@ nav button {
 .assistant.full {
   z-index: 12;
 }
+.connect-splash {
+  display: flex;
+  min-height: min(66vh, 620px);
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 40px 24px;
+  text-align: center;
+}
+.connect-splash-icon {
+  display: grid;
+  place-items: center;
+  width: 58px;
+  height: 58px;
+  margin-bottom: 22px;
+  color: var(--accent);
+  background: var(--tint);
+  border-radius: 18px;
+}
+.connect-splash .eyebrow {
+  margin-bottom: 8px;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 750;
+  letter-spacing: .12em;
+}
+.connect-splash h1 {
+  margin-bottom: 10px;
+  font-size: clamp(26px, 4vw, 38px);
+}
+.connect-splash > p:not(.eyebrow) {
+  max-width: 520px;
+  margin-bottom: 16px;
+  color: var(--muted);
+}
+.connect-splash .row { justify-content: center; }
+.connect-config-error { color: #a5303a !important; }
+.connect-config-pending { font-size: 13px; }
 
 .assistant.expanded ~ *,
 .panes:has(.expanded) .mail,

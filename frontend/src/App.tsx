@@ -202,6 +202,11 @@ export function App() {
         {w.errorMsg && (
           <div className="alert" role="alert">
             {w.errorMsg}
+            {!w.user ? (
+              <button type="button" onClick={w.retryStartup}>Retry startup</button>
+            ) : w.activeAccount && w.errorMsg.startsWith("Account data could not be loaded:") ? (
+              <button type="button" onClick={w.retryAccountLoad}>Retry account data</button>
+            ) : null}
             <button title="Dismiss error" onClick={() => w.setErrorMsg(null)}>
               <X />
             </button>
@@ -216,7 +221,30 @@ export function App() {
           <div className="skeleton" />
         ) : (
           <div className="panes" key={a?.account_id || "empty"}>
-            {current === "AI Assistant" && a ? (
+            {!w.user ? (
+              <section className="connect-splash" aria-live="polite">
+                <div className="connect-splash-icon"><RefreshCw className={!w.errorMsg ? "spin" : ""} /></div>
+                <p className="eyebrow">LOCAL WORKSPACE</p>
+                <h1>{w.errorMsg ? "Workspace startup needs attention" : "Starting your workspace"}</h1>
+                <p>{w.errorMsg ? "The application is available, but the account session could not be restored." : "Checking for an existing account session. The rest of the app is available while this completes."}</p>
+              </section>
+            ) : current === "AI Assistant" && !a ? (
+              <section className="connect-splash">
+                <div className="connect-splash-icon"><Sparkles /></div>
+                <p className="eyebrow">YOUR EMAIL WORKSPACE</p>
+                <h1>Connect Gmail to get started</h1>
+                <p>Connect a Gmail account to sync your inbox and use the assistant, tasks, and account memories.</p>
+                {w.gmailConfigured === false && <p className="connect-config-error" role="alert">Gmail authorization is not configured on this backend. Check Settings &amp; Health.</p>}
+                {w.gmailConfigured === null && <p className="connect-config-pending">Checking Gmail authorization availability…</p>}
+                <div className="row">
+                  <button className="primary" disabled={!w.accessToken || w.gmailConfigured === false || w.accountActionBusy} onClick={w.handleConnectGmail}>
+                    {!w.accessToken ? "Preparing account…" : w.accountActionBusy ? "Starting connection…" : "Connect Gmail"}
+                  </button>
+                  <button onClick={() => visit("Settings")}>Manage accounts</button>
+                </div>
+              </section>
+            ) :
+            current === "AI Assistant" && a ? (
               <div className="home scroll">
                 <Assistant
                   w={w}

@@ -19,11 +19,20 @@ import type {
 } from "./types";
 
 const API_BASE = "";
+const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
 
 async function request<T>(
   path: string,
   options: RequestInit = {},
   scope?: { accessToken?: string; accountId?: string },
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
 ): Promise<T> {
   const headers = new Headers(options.headers || {});
   if (!headers.has("Content-Type") && options.body) {
@@ -35,7 +44,27 @@ async function request<T>(
   if (scope?.accountId) {
     headers.set("X-Account-Id", scope.accountId);
   }
-  const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  const controller = new AbortController();
+  const callerSignal = options.signal;
+  const abortFromCaller = () => controller.abort(callerSignal?.reason);
+  if (callerSignal?.aborted) abortFromCaller();
+  else callerSignal?.addEventListener("abort", abortFromCaller, { once: true });
+  const timer = window.setTimeout(
+    () => controller.abort(new DOMException(`Request timed out after ${timeoutMs} ms: ${path}`, "TimeoutError")),
+    timeoutMs,
+  );
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, { ...options, headers, signal: controller.signal });
+  } catch (error) {
+    if (controller.signal.reason instanceof DOMException && controller.signal.reason.name === "TimeoutError") {
+      throw new Error(controller.signal.reason.message);
+    }
+    throw error;
+  } finally {
+    window.clearTimeout(timer);
+    callerSignal?.removeEventListener("abort", abortFromCaller);
+  }
   if (!res.ok) {
     let detail = res.statusText || `Request failed (${res.status})`;
     try {
@@ -45,7 +74,7 @@ async function request<T>(
       const text = await res.text().catch(() => "");
       if (text) detail = text.slice(0, 300);
     }
-    throw new Error(detail);
+    throw new ApiError(detail, res.status);
   }
   return res.json() as Promise<T>;
 }

@@ -1,5 +1,5 @@
 import React, { useRef, useCallback, useEffect, useState } from "react";
-import { api } from "./api";
+import { api, ApiError } from "./api";
 import type {
   AgentSession,
   BackgroundJob,
@@ -19,13 +19,69 @@ import type {
   WorkspaceStatus,
 } from "./types";
 
+type StartupIdentity = { user: User; token: string; accounts: ConnectedAccount[] };
+let startupIdentityRequest: Promise<StartupIdentity> | null = null;
+
+function resolveStartupIdentity(): Promise<StartupIdentity> {
+  if (startupIdentityRequest) return startupIdentityRequest;
+  const request = (async () => {
+    let activeUser: User | null = null;
+    let token = "";
+    let allAccounts: ConnectedAccount[] = [];
+    const savedRaw = window.localStorage.getItem("strands_auth_session") || window.sessionStorage.getItem("strands_auth_session");
+    if (savedRaw) {
+      try {
+        const saved = JSON.parse(savedRaw) as { user: User; accessToken: string };
+        if (saved.accessToken && saved.user) {
+          allAccounts = await api.listAccounts(saved.accessToken);
+          activeUser = saved.user;
+          token = saved.accessToken;
+        }
+      } catch (sessionError) {
+        if (sessionError instanceof SyntaxError || (sessionError instanceof ApiError && [401, 403].includes(sessionError.status))) {
+          window.localStorage.removeItem("strands_auth_session");
+          window.sessionStorage.removeItem("strands_auth_session");
+        } else {
+          throw sessionError;
+        }
+      }
+    }
+    if (!activeUser || !token) {
+      try {
+        activeUser = await api.resumeDemoSession();
+      } catch (resumeError) {
+        if (!(resumeError instanceof ApiError) || resumeError.status !== 404) throw resumeError;
+        activeUser = await api.createUser("Enterprise Demo User", "demo@enterprise.local");
+      }
+      token = activeUser.access_token || "";
+      // Store the identity before dependent account requests so retry/Strict Mode
+      // cannot create a second local user after a transient list failure.
+      if (token) {
+        const saved = JSON.stringify({ user: activeUser, accessToken: token });
+        window.localStorage.setItem("strands_auth_session", saved);
+        window.sessionStorage.setItem("strands_auth_session", saved);
+      }
+      allAccounts = token ? await api.listAccounts(token) : [];
+    }
+    const saved = JSON.stringify({ user: activeUser, accessToken: token });
+    window.localStorage.setItem("strands_auth_session", saved);
+    window.sessionStorage.setItem("strands_auth_session", saved);
+    return { user: activeUser, token, accounts: allAccounts };
+  })();
+  startupIdentityRequest = request;
+  void request.catch(() => {
+    if (startupIdentityRequest === request) startupIdentityRequest = null;
+  });
+  return request;
+}
+
 export function useWorkspace() {
   const [user, setUser] = useState<User | null>(null);
   const [accessToken, setAccessToken] = useState<string>("");
   const [accounts, setAccounts] = useState<ConnectedAccount[]>([]);
   const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
 
-  const [gmailConfigured, setGmailConfigured] = useState(false);
+  const [gmailConfigured, setGmailConfigured] = useState<boolean | null>(null);
   const [gmailAuthStatus, setGmailAuthStatus] = useState<string>("unknown");
   const [syncInProgress, setSyncInProgress] = useState(false);
 
@@ -108,6 +164,7 @@ export function useWorkspace() {
   const epoch = useRef(0);
   const handledOAuthStates = useRef<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
+  const [startupAttempt, setStartupAttempt] = useState(0);
   const [reading, setReading] = useState(false);
   const [retry, setRetry] = useState("");
   const loadAccountScope = useCallback(
@@ -181,67 +238,26 @@ export function useWorkspace() {
     let cancelled = false;
     async function bootstrap() {
       try {
-        const [provList, ready, connInfo, pStatus] = await Promise.all([
-          api.listProviders(),
-          api.healthReady().catch(() => null),
-          api.listConnectors(),
-          api.getProvidersStatus(),
-        ]);
-        if (cancelled) return;
-        setProviders(provList);
-        setHealthInfo(ready);
-        setGmailConfigured(connInfo.gmail_oauth_configured);
-        setProvidersStatus(pStatus);
+        setErrorMsg(null);
+        // Keep the shell and a session-pending state visible while the essential
+        // identity request runs; readiness probes never own the global loader.
+        setLoading(false);
 
-        let activeUser: User | null = null;
-        let token = "";
-        let allAccounts: ConnectedAccount[] = [];
-
-        const savedRaw =
-          window.localStorage.getItem("strands_auth_session") ||
-          window.sessionStorage.getItem("strands_auth_session");
-        if (savedRaw) {
-          try {
-            const saved = JSON.parse(savedRaw) as {
-              user: User;
-              accessToken: string;
-            };
-            if (saved.accessToken && saved.user) {
-              allAccounts = await api.listAccounts(saved.accessToken);
-              activeUser = saved.user;
-              token = saved.accessToken;
-              window.localStorage.setItem("strands_auth_session", savedRaw);
-            }
-          } catch {
-            // Stale/expired token -> fall through to resume existing demo session.
-            window.localStorage.removeItem("strands_auth_session");
-            window.sessionStorage.removeItem("strands_auth_session");
-          }
-        }
-
-        if (!activeUser || !token) {
-          let bootstrapped: User;
-          try {
-            bootstrapped = await api.resumeDemoSession();
-          } catch {
-            bootstrapped = await api.createUser(
-              "Enterprise Demo User",
-              "demo@enterprise.local",
-            );
-          }
-          token = bootstrapped.access_token || "";
-          activeUser = bootstrapped;
-          allAccounts = token ? await api.listAccounts(token) : [];
-          window.localStorage.setItem(
-            "strands_auth_session",
-            JSON.stringify({ user: activeUser, accessToken: token }),
-          );
-        }
+        const { user: activeUser, token, accounts: allAccounts } = await resolveStartupIdentity();
 
         if (cancelled) return;
         setUser(activeUser);
         setAccessToken(token);
         setAccounts(allAccounts);
+        const firstActive = allAccounts.find((a) => a.status === "active" && a.provider === "gmail") || null;
+        setActiveAccountId(firstActive?.account_id || null);
+        // Identity hydration is enough to render the application. Provider, health,
+        // connector, consent, and workspace probes are independent background work.
+        setLoading(false);
+        void api.listProviders().then((value) => { if (!cancelled) setProviders(value); }).catch(() => {});
+        void api.healthReady().then((value) => { if (!cancelled) setHealthInfo(value); }).catch(() => {});
+        void api.listConnectors().then((value) => { if (!cancelled) setGmailConfigured(value.gmail_oauth_configured); }).catch(() => {});
+        void api.getProvidersStatus().then((value) => { if (!cancelled) setProvidersStatus(value); }).catch(() => {});
         api
           .getBedrockConsent(token)
           .then((c) => {
@@ -252,14 +268,8 @@ export function useWorkspace() {
               });
           })
           .catch(() => {});
-        Promise.all([api.listSnapshots(token), api.getWorkspaceStatus(token)])
-          .then(([snaps, ws]) => {
-            if (!cancelled) {
-              setSnapshots(snaps);
-              setWorkspaceStatus(ws);
-            }
-          })
-          .catch(() => {});
+        void api.listSnapshots(token).then((snaps) => { if (!cancelled) setSnapshots(snaps); }).catch(() => {});
+        void api.getWorkspaceStatus(token).then((ws) => { if (!cancelled) setWorkspaceStatus(ws); }).catch(() => {});
 
         // Handle OAuth callback params if returning from Google OAuth consent
         const params = new URLSearchParams(window.location.search);
@@ -330,16 +340,16 @@ export function useWorkspace() {
           }
         }
 
-        const firstActive = allAccounts.find((a) => a.status === "active" && a.provider === "gmail");
         if (firstActive) {
-          setActiveAccountId(firstActive.account_id);
-          setLoading(false);
-          void loadAccountScope(token, firstActive);
-          return;
+          void loadAccountScope(token, firstActive).catch((error) => {
+            if (!cancelled) setErrorMsg(error instanceof Error ? `Account data could not be loaded: ${error.message}` : "Account data could not be loaded. Retry from Settings.");
+          });
         }
       } catch (err) {
-        if (!cancelled)
+        if (!cancelled) {
           setErrorMsg(err instanceof Error ? err.message : "Bootstrap failed");
+          setLoading(false);
+        }
       }
     }
     void bootstrap().finally(() => {
@@ -348,7 +358,7 @@ export function useWorkspace() {
     return () => {
       cancelled = true;
     };
-  }, [loadAccountScope]);
+  }, [loadAccountScope, startupAttempt]);
 
   const handleSelectAccount = async (acct: ConnectedAccount) => {
     if (!accessToken || acct.status !== "active" || acct.provider !== "gmail") return;
@@ -361,6 +371,7 @@ export function useWorkspace() {
   const handleConnectGmail = async () => {
     if (!accessToken) return;
     setErrorMsg(null);
+    setAccountActionBusy(true);
     try {
       if (!bedrockConsent.authorized) {
         const allow = window.confirm("Allow AWS Bedrock to process Gmail email content for AI answers and memory indexing? Choose Cancel to connect Gmail while keeping AI processing disabled.");
@@ -375,7 +386,23 @@ export function useWorkspace() {
       setErrorMsg(
         err instanceof Error ? err.message : "Gmail OAuth initiation failed",
       );
+    } finally {
+      setAccountActionBusy(false);
     }
+  };
+
+  const retryStartup = () => {
+    setErrorMsg(null);
+    setLoading(true);
+    setStartupAttempt((attempt) => attempt + 1);
+  };
+
+  const retryAccountLoad = () => {
+    if (!accessToken || !activeAccount) return;
+    setErrorMsg(null);
+    void loadAccountScope(accessToken, activeAccount).catch((error) => {
+      setErrorMsg(error instanceof Error ? `Account data could not be loaded: ${error.message}` : "Account data could not be loaded. Try again.");
+    });
   };
 
   const handleSyncNow = async () => {
@@ -1173,6 +1200,9 @@ export function useWorkspace() {
     handleArchiveAccount,
     handleDisconnect,
     handleConnectGmail,
+    accountActionBusy,
+    retryStartup,
+    retryAccountLoad,
     gmailConfigured,
     gmailAuthStatus,
     handleSelectAccount,
