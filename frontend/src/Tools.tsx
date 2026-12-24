@@ -193,6 +193,68 @@ function Memory({
     </>
   );
 }
+function TasksPanel({ w, page }: { w: Workspace; page: string }) {
+  const [tasks, setTasks] = useState<
+    Array<{
+      task_id: string;
+      title: string;
+      description?: string | null;
+      due_at?: string | null;
+      status: string;
+      priority: string;
+    }>
+  >([]);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    if (!w.accessToken || !w.activeAccountId) {
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    setErr(null);
+    api
+      .listTasks(w.accessToken, w.activeAccountId)
+      .then((rows) => {
+        if (alive) setTasks(rows);
+      })
+      .catch((e) => {
+        if (alive) setErr(e instanceof Error ? e.message : "Failed to load tasks");
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [w.accessToken, w.activeAccountId]);
+
+  const shown = page === "Calendar" ? tasks.filter((t) => Boolean(t.due_at)) : tasks;
+  return (
+    <section>
+      <h2>{page}</h2>
+      {loading && <p>Loading…</p>}
+      {err && <p>{err}</p>}
+      {!loading && !err && shown.length === 0 && (
+        <p>
+          {page === "Calendar"
+            ? "No scheduled deadlines extracted for this account yet."
+            : "No tasks extracted for this account yet."}
+        </p>
+      )}
+      {shown.map((t) => (
+        <div key={t.task_id} style={{ padding: "8px 0", borderBottom: "1px solid var(--border, #2a2a35)" }}>
+          <strong>{t.title}</strong> · {t.status} · {t.priority}
+          {t.due_at && <p>Due: {new Date(t.due_at).toLocaleString()}</p>}
+          {t.description && <p>{t.description}</p>}
+        </div>
+      ))}
+    </section>
+  );
+}
+
 export function Tools({
   w,
   page,
@@ -371,11 +433,7 @@ export function Tools({
             ))}
         </>
       ) : page === "My Tasks" || page === "Calendar" ? (
-        <section>
-          <h2>{page} data is not connected yet</h2>
-          <p>The current backend does not expose an account scoped task service contract. No Gmail derived tasks or calendar events are being shown.</p>
-          <p>When the task API is available, tasks and calendar views can share completion state and source email links.</p>
-        </section>
+        <TasksPanel w={w} page={page} />
       ) : !a ? (
         <p>Select an active account in Settings.</p>
       ) : (

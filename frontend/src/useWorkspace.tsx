@@ -195,7 +195,9 @@ export function useWorkspace() {
         let token = "";
         let allAccounts: ConnectedAccount[] = [];
 
-        const savedRaw = window.sessionStorage.getItem("strands_auth_session");
+        const savedRaw =
+          window.localStorage.getItem("strands_auth_session") ||
+          window.sessionStorage.getItem("strands_auth_session");
         if (savedRaw) {
           try {
             const saved = JSON.parse(savedRaw) as {
@@ -206,22 +208,29 @@ export function useWorkspace() {
               allAccounts = await api.listAccounts(saved.accessToken);
               activeUser = saved.user;
               token = saved.accessToken;
+              window.localStorage.setItem("strands_auth_session", savedRaw);
             }
           } catch {
-            throw new Error(
-              "Could not resume your session. Check the server and reload.",
-            );
+            // Stale/expired token -> fall through to resume existing demo session.
+            window.localStorage.removeItem("strands_auth_session");
+            window.sessionStorage.removeItem("strands_auth_session");
           }
         }
 
         if (!activeUser || !token) {
-          const createdUser = await api.createUser(
-            "Enterprise Demo User",
-            "demo@enterprise.local",
-          );
-          token = createdUser.access_token || "";
-          activeUser = createdUser;
-          window.sessionStorage.setItem(
+          let bootstrapped: User;
+          try {
+            bootstrapped = await api.resumeDemoSession();
+          } catch {
+            bootstrapped = await api.createUser(
+              "Enterprise Demo User",
+              "demo@enterprise.local",
+            );
+          }
+          token = bootstrapped.access_token || "";
+          activeUser = bootstrapped;
+          allAccounts = token ? await api.listAccounts(token) : [];
+          window.localStorage.setItem(
             "strands_auth_session",
             JSON.stringify({ user: activeUser, accessToken: token }),
           );

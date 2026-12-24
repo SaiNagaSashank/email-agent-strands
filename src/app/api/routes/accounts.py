@@ -37,6 +37,54 @@ async def create_user(
     }
 
 
+@router.post("/auth/resume-demo")
+async def resume_demo_session(
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    """Resume the existing primary local demo user that owns the richest active Gmail account.
+
+    Prevents new browser tabs / cleared sessionStorage from silently creating a
+    blank duplicate user identity with 0 emails while keeping every user's data
+    strictly isolated under its original ``user_id``.
+    """
+    from sqlalchemy import func, select
+    from app.db.orm import ConnectedAccountORM, EmailMessageORM
+    from app.errors import NotFoundError
+    from app.models.account import AccountStatus
+
+    with container.db.session() as db:
+        best_row = db.execute(
+            select(
+                ConnectedAccountORM.user_id,
+                func.count(EmailMessageORM.email_id).label("msg_count"),
+            )
+            .outerjoin(
+                EmailMessageORM,
+                (EmailMessageORM.user_id == ConnectedAccountORM.user_id)
+                & (EmailMessageORM.account_id == ConnectedAccountORM.account_id),
+            )
+            .where(
+                ConnectedAccountORM.provider == "gmail",
+                ConnectedAccountORM.status == AccountStatus.ACTIVE.value,
+            )
+            .group_by(ConnectedAccountORM.user_id, ConnectedAccountORM.account_id)
+            .order_by(func.count(EmailMessageORM.email_id).desc(), ConnectedAccountORM.created_at.asc())
+            .limit(1)
+        ).first()
+        if best_row is None:
+            raise NotFoundError("No existing active Gmail demo workspace found")
+        target_user_id = str(best_row[0])
+
+    user = container.accounts.get_user(target_user_id)
+    access_token = container.auth_sessions.issue_token(user.user_id)
+    return {
+        **user.model_dump(mode="json"),
+        "access_token": access_token,
+        "token_type": "bearer",
+        "resumed": True,
+    }
+
+
 @router.get("/auth/me")
 async def auth_me(
     user_id: str = Depends(require_user_id),

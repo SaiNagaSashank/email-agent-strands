@@ -230,7 +230,7 @@ def _parse_gmail_message(raw: dict[str, Any]) -> ConnectorEmailPayload:
         external_thread_id=str(raw.get("threadId") or raw["id"]),
         sender=headers.get("from", "unknown@unknown"),
         recipients=recipients,
-        subject=headers.get("subject", "(No Subject)"),
+        subject=(headers.get("subject") or "").strip() or "(No Subject)",
         body_text=body_text or str(raw.get("snippet") or ""),
         body_html=body_html,
         snippet=str(raw.get("snippet") or "")[:900],
@@ -800,7 +800,7 @@ class GmailOAuthConnector(EmailConnector):
         last = msgs[-1] if msgs else None
         return ConnectorThreadPayload(
             external_thread_id=str(raw.get("id") or external_thread_id),
-            subject=first.subject if first else "(No Subject)",
+            subject=((first.subject or "").strip() or "(No Subject)") if first else "(No Subject)",
             snippet=last.snippet if last else "",
             participants=participants,
             last_message_at=last.sent_at if last else utc_now(),

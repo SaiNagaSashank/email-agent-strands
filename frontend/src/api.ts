@@ -57,6 +57,19 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ display_name: displayName, email }),
     }),
+  resumeDemoSession: () =>
+    request<User>("/api/v1/auth/resume-demo", { method: "POST" }),
+  listTasks: (accessToken: string, accountId: string) =>
+    request<
+      Array<{
+        task_id: string;
+        title: string;
+        description?: string | null;
+        due_at?: string | null;
+        status: string;
+        priority: string;
+      }>
+    >("/api/v1/tasks", {}, { accessToken, accountId }),
   getBedrockConsent: (accessToken: string) =>
     request<{ bedrock_gmail_authorized: boolean; notice: string }>(
       "/api/v1/auth/bedrock-consent",
