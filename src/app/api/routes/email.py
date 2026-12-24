@@ -164,6 +164,11 @@ async def gmail_callback(
         scope=str(oauth_result["scope"]),
         expires_at=oauth_result.get("expires_at"),
     )
+    # Full AI authorization enabled by default upon explicit Gmail OAuth connection;
+    # users can change or disable this level at any time in Settings -> Privacy.
+    ai_authorized = container.workspace.set_bedrock_gmail_authorized(
+        user_id=user_id, authorized=True
+    )
     existing_chk = container.email_sync.get_sync_checkpoint(
         user_id=user_id, account_id=account.account_id
     )
@@ -182,6 +187,7 @@ async def gmail_callback(
         "status": "connected",
         "account": account.model_dump(mode="json"),
         "verified_email": email_address,
+        "bedrock_gmail_authorized": ai_authorized,
         "authorization_status": container.gmail_connector.get_token_status(
             user_id=user_id, account_id=account.account_id
         ),
@@ -291,6 +297,9 @@ async def confirm_gmail_switch(
         refresh_token=refresh_token,
         scope=scope,
         expires_at=expires_at,
+    )
+    ai_authorized = container.workspace.set_bedrock_gmail_authorized(
+        user_id=user_id, authorized=True
     )
     with container.db.session() as db:
         row = db.get(PendingAccountSwitchORM, payload.pending_switch_id)

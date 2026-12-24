@@ -105,6 +105,7 @@ export function useWorkspace() {
 
   const selection = useRef(0);
   const epoch = useRef(0);
+  const handledOAuthStates = useRef<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
   const [reading, setReading] = useState(false);
   const [retry, setRetry] = useState("");
@@ -263,34 +264,67 @@ export function useWorkspace() {
         const params = new URLSearchParams(window.location.search);
         const oauthCode = params.get("code");
         const oauthState = params.get("state");
-        if (oauthCode && oauthState && token) {
-          const cb = await api.completeGmailCallback(
-            token,
-            oauthCode,
-            oauthState,
-          );
-          window.history.replaceState({}, "", window.location.pathname);
-          if (
-            cb.status === "confirmation_required" &&
-            cb.pending_switch_id &&
-            cb.previous_account
-          ) {
-            setPendingGmailSwitch({
-              pendingSwitchId: cb.pending_switch_id,
-              previousAccount: cb.previous_account,
-              newEmail: cb.verified_email,
-              targetSnapshot: cb.target_snapshot ?? null,
-            });
-            setCurrentSwitchAction("archive");
-            setTargetSwitchAction(cb.target_snapshot ? "restore" : "fresh");
-            setConfirmClear(false);
-            setConfirmFresh(false);
-          } else if (cb.account) {
-            const refreshed = await api.listAccounts(token);
-            setAccounts(refreshed);
-            await refreshWorkspaceLists(token);
-            setActiveAccountId(cb.account.account_id);
-            await loadAccountScope(token, cb.account);
+        if (oauthCode && oauthState && token && !handledOAuthStates.current.has(oauthState)) {
+          handledOAuthStates.current.add(oauthState);
+          // Immediately strip code/state and redirect away from /oauth/gmail/callback
+          // so refreshes/StrictMode never replay single-use state tokens.
+          window.history.replaceState({}, "", "/");
+          try {
+            const cb = await api.completeGmailCallback(
+              token,
+              oauthCode,
+              oauthState,
+            );
+            if (cancelled) return;
+            if (
+              cb.status === "confirmation_required" &&
+              cb.pending_switch_id &&
+              cb.previous_account
+            ) {
+              setPendingGmailSwitch({
+                pendingSwitchId: cb.pending_switch_id,
+                previousAccount: cb.previous_account,
+                newEmail: cb.verified_email,
+                targetSnapshot: cb.target_snapshot ?? null,
+              });
+              setCurrentSwitchAction("archive");
+              setTargetSwitchAction(cb.target_snapshot ? "restore" : "fresh");
+              setConfirmClear(false);
+              setConfirmFresh(false);
+              setLoading(false);
+              return;
+            } else if (cb.account) {
+              const newAcct = cb.account;
+              setAccounts((prev) => {
+                const others = prev.filter((a) => a.account_id !== newAcct.account_id);
+                return [newAcct, ...others];
+              });
+              setActiveAccountId(newAcct.account_id);
+              setBedrockConsent((prev) => ({
+                ...prev,
+                authorized: true,
+              }));
+              setLoading(false);
+              // Kick off account data & workspace refresh in background (never block OAuth callback UI).
+              void api
+                .listAccounts(token)
+                .then((refreshed) => {
+                  if (!cancelled) setAccounts(refreshed);
+                })
+                .catch(() => {});
+              void refreshWorkspaceLists(token).catch(() => {});
+              void loadAccountScope(token, newAcct);
+              return;
+            }
+          } catch (cbErr) {
+            if (!cancelled) {
+              setErrorMsg(
+                cbErr instanceof Error
+                  ? cbErr.message
+                  : "Gmail authorization callback failed. Please try reconnecting in Settings.",
+              );
+              setLoading(false);
+            }
             return;
           }
         }
@@ -298,7 +332,9 @@ export function useWorkspace() {
         const firstActive = allAccounts.find((a) => a.status === "active" && a.provider === "gmail");
         if (firstActive) {
           setActiveAccountId(firstActive.account_id);
-          await loadAccountScope(token, firstActive);
+          setLoading(false);
+          void loadAccountScope(token, firstActive);
+          return;
         }
       } catch (err) {
         if (!cancelled)
