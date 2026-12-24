@@ -76,7 +76,7 @@ class EmailAttachment(BaseModel):
     email_id: str = Field(min_length=1)
     user_id: str = Field(min_length=1)
     account_id: str = Field(min_length=1)
-    external_attachment_id: str = Field(min_length=1, max_length=255)
+    external_attachment_id: str = Field(min_length=1, max_length=2048)
     filename: str = Field(min_length=1, max_length=255)
     content_type: str = Field(default="application/octet-stream", min_length=1, max_length=128)
     size_bytes: int = Field(ge=0)

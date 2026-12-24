@@ -308,7 +308,7 @@ class EmailAttachmentORM(Base):
     account_id: Mapped[str] = mapped_column(
         String(64), ForeignKey("connected_accounts.account_id", ondelete="CASCADE"), nullable=False
     )
-    external_attachment_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    external_attachment_id: Mapped[str] = mapped_column(Text, nullable=False)
     filename: Mapped[str] = mapped_column(String(255), nullable=False)
     content_type: Mapped[str] = mapped_column(String(128), nullable=False)
     size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)

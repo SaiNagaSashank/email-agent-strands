@@ -198,58 +198,81 @@ class EmailSyncService:
                     if job is None or job.status == JobStatus.CANCELLED:
                         raise ConflictError("Sync job was cancelled; stale write aborted")
 
+                batch_failures = 0
                 for thr_payload in threads_batch:
-                    thread = self._repo.upsert_thread(
-                        db,
-                        EmailThread(
-                            user_id=user_id,
-                            account_id=account_id,
-                            provider=provider,
-                            external_thread_id=thr_payload.external_thread_id,
-                            subject=thr_payload.subject,
-                            snippet=thr_payload.snippet,
-                            participants=thr_payload.participants,
-                            message_count=len(thr_payload.messages),
-                            last_message_at=thr_payload.last_message_at,
-                        ),
-                    )
-                    for msg_payload in thr_payload.messages:
-                        msg = self._repo.upsert_message(
+                    try:
+                        safe_thr_subject = (thr_payload.subject or "").strip()[:500] or "(No Subject)"
+                        safe_thr_snippet = (thr_payload.snippet or "")[:1000]
+                        thread = self._repo.upsert_thread(
                             db,
-                            EmailMessage(
-                                thread_id=thread.thread_id,
+                            EmailThread(
                                 user_id=user_id,
                                 account_id=account_id,
                                 provider=provider,
-                                external_message_id=msg_payload.external_message_id,
-                                sender=msg_payload.sender,
-                                recipients=msg_payload.recipients,
-                                subject=msg_payload.subject,
-                                body_text=msg_payload.body_text,
-                                body_html=msg_payload.body_html,
-                                snippet=msg_payload.snippet,
-                                labels=msg_payload.labels,
-                                is_unread=msg_payload.is_unread,
-                                has_attachments=bool(msg_payload.attachments),
-                                sent_at=msg_payload.sent_at,
+                                external_thread_id=(thr_payload.external_thread_id or "")[:255],
+                                subject=safe_thr_subject,
+                                snippet=safe_thr_snippet,
+                                participants=thr_payload.participants,
+                                message_count=len(thr_payload.messages),
+                                last_message_at=thr_payload.last_message_at,
                             ),
                         )
-                        batch_emails += 1
-                        for att_payload in msg_payload.attachments:
-                            self._repo.upsert_attachment(
+                        for msg_payload in thr_payload.messages:
+                            safe_subject = (msg_payload.subject or "").strip()[:500] or "(No Subject)"
+                            safe_sender = (msg_payload.sender or "").strip()[:320] or "unknown@unknown"
+                            safe_snippet = (msg_payload.snippet or "")[:1000]
+                            msg = self._repo.upsert_message(
                                 db,
-                                EmailAttachment(
-                                    email_id=msg.email_id,
+                                EmailMessage(
+                                    thread_id=thread.thread_id,
                                     user_id=user_id,
                                     account_id=account_id,
-                                    external_attachment_id=att_payload.external_attachment_id,
-                                    filename=att_payload.filename,
-                                    content_type=att_payload.content_type,
-                                    size_bytes=att_payload.size_bytes,
-                                    metadata={"simulated": provider != "gmail"},
+                                    provider=provider,
+                                    external_message_id=(msg_payload.external_message_id or "")[:255],
+                                    sender=safe_sender,
+                                    recipients=msg_payload.recipients,
+                                    subject=safe_subject,
+                                    body_text=msg_payload.body_text,
+                                    body_html=msg_payload.body_html,
+                                    snippet=safe_snippet,
+                                    labels=msg_payload.labels,
+                                    is_unread=msg_payload.is_unread,
+                                    has_attachments=bool(msg_payload.attachments),
+                                    sent_at=msg_payload.sent_at,
                                 ),
                             )
+                            batch_emails += 1
+                            for att_payload in msg_payload.attachments:
+                                try:
+                                    self._repo.upsert_attachment(
+                                        db,
+                                        EmailAttachment(
+                                            email_id=msg.email_id,
+                                            user_id=user_id,
+                                            account_id=account_id,
+                                            external_attachment_id=str(att_payload.external_attachment_id)[:2048],
+                                            filename=(att_payload.filename or "attachment").strip()[:255] or "attachment",
+                                            content_type=(att_payload.content_type or "application/octet-stream").strip()[:128] or "application/octet-stream",
+                                            size_bytes=max(0, int(att_payload.size_bytes or 0)),
+                                            metadata={"simulated": provider != "gmail"},
+                                        ),
+                                    )
+                                except Exception as att_exc:
+                                    batch_failures += 1
+                                    logger.warning(
+                                        "email_attachment_persist_skipped",
+                                        account_id=account_id,
+                                        error=type(att_exc).__name__,
+                                    )
+                    except Exception as thr_exc:
+                        batch_failures += 1
+                        logger.warning(
+                            "email_thread_persist_skipped",
+                            account_id=account_id,
+                            error=type(thr_exc).__name__,
+                        )
 
+                failed_count_total = failed_count + batch_failures
                 total_synced = int(
                     db.execute(
                         select(func.count(EmailMessageORM.email_id)).where(
@@ -270,7 +293,7 @@ class EmailSyncService:
                         page_token=next_page_token,
                         progress_percent=progress_percent,
                         pending_emails=pending_emails,
-                        failed_count=failed_count,
+                        failed_count=failed_count_total,
                         coverage_label=coverage_label,
                         status="synced" if next_stage == "completed" else "in_progress",
                         emails_synced=total_synced,

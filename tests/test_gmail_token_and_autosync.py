@@ -344,3 +344,20 @@ async def test_scheduler_deduplicates_duplicate_active_gmail_mailboxes_on_startu
 
     assert resumed == [(u2.user_id, a2.account_id)]
     assert (u1.user_id, a1.account_id) not in resumed
+
+
+def test_email_attachment_accepts_long_gmail_attachment_id() -> None:
+    from app.models.email import EmailAttachment
+
+    long_id = "ANGjdJ-" + ("A" * 420)
+    att = EmailAttachment(
+        email_id="eml_1",
+        user_id="usr_1",
+        account_id="acct_1",
+        external_attachment_id=long_id,
+        filename="report.pdf",
+        content_type="application/pdf",
+        size_bytes=1234,
+    )
+    assert att.external_attachment_id == long_id
+    assert len(att.external_attachment_id) == 427
