@@ -115,6 +115,8 @@ export interface EmailSyncCheckpoint {
   coverage_label: string;
   status: string;
   emails_synced: number;
+  sync_window_days?: number | null;
+  synced_window_days?: number | null;
   last_synced_at: string | null;
   paused?: boolean;
   consecutive_failures?: number;

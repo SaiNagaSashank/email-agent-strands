@@ -16,6 +16,19 @@ from app.errors import AppError, ScopeIsolationError
 router = APIRouter(prefix="/api/v1/sessions", tags=["sessions"])
 
 
+async def _assert_account_active_now(container: AppContainer, user_id: str, account_id: str) -> None:
+    """Validate durable workspace/account ownership without blocking on long background indexing."""
+    lease = container.workspace.get_lease(user_id=user_id)
+    if lease is not None:
+        if lease.account_id != account_id:
+            raise ScopeIsolationError("Active workspace lease does not match account")
+        container.workspace._assert_lease_active(lease)
+    else:
+        account = container.accounts.get_account(user_id=user_id, account_id=account_id)
+        if account.status.value != "active":
+            raise ScopeIsolationError("Account workspace stopped being active before the write")
+
+
 async def _fenced_session_write(container: AppContainer, user_id: str, account_id: str, write):
     lease = container.workspace.get_lease(user_id=user_id)
     if lease is not None and lease.account_id != account_id:
@@ -39,16 +52,15 @@ async def create_session(
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
     user_id, account_id = scope
-    async def write_session():
-        return container.sessions.create_session(
-            user_id=user_id,
-            account_id=account_id,
-            title=payload.title,
-            memory_provider=payload.memory_provider,
-            metadata=payload.metadata,
-        )
-
-    session = await _fenced_session_write(container, user_id, account_id, write_session)
+    await _assert_account_active_now(container, user_id, account_id)
+    session = await asyncio.to_thread(
+        container.sessions.create_session,
+        user_id=user_id,
+        account_id=account_id,
+        title=payload.title,
+        memory_provider=payload.memory_provider,
+        metadata=payload.metadata,
+    )
     return session.model_dump(mode="json")
 
 
@@ -81,14 +93,16 @@ def get_session(
 @router.put("/{session_id}")
 async def rename_session(session_id: str, payload: RenameSessionRequest, scope: tuple[str, str] = Depends(require_account_scope), container: AppContainer = Depends(get_container)) -> dict[str, object]:
     user_id, account_id = scope
-    session = await _fenced_session_write(container, user_id, account_id, lambda: asyncio.to_thread(container.sessions.rename_session, user_id=user_id, account_id=account_id, session_id=session_id, title=payload.title))
+    await _assert_account_active_now(container, user_id, account_id)
+    session = await asyncio.to_thread(container.sessions.rename_session, user_id=user_id, account_id=account_id, session_id=session_id, title=payload.title)
     return session.model_dump(mode="json")
 
 
 @router.delete("/{session_id}")
 async def delete_session(session_id: str, scope: tuple[str, str] = Depends(require_account_scope), container: AppContainer = Depends(get_container)) -> dict[str, bool]:
     user_id, account_id = scope
-    deleted = await _fenced_session_write(container, user_id, account_id, lambda: asyncio.to_thread(container.sessions.delete_session, user_id=user_id, account_id=account_id, session_id=session_id))
+    await _assert_account_active_now(container, user_id, account_id)
+    deleted = await asyncio.to_thread(container.sessions.delete_session, user_id=user_id, account_id=account_id, session_id=session_id)
     return {"deleted": deleted}
 
 
@@ -100,17 +114,16 @@ async def add_message(
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
     user_id, account_id = scope
-    async def write_message():
-        return container.sessions.add_message(
-            user_id=user_id,
-            account_id=account_id,
-            session_id=session_id,
-            role=payload.role,
-            content=payload.content,
-            metadata=payload.metadata,
-        )
-
-    msg = await _fenced_session_write(container, user_id, account_id, write_message)
+    await _assert_account_active_now(container, user_id, account_id)
+    msg = await asyncio.to_thread(
+        container.sessions.add_message,
+        user_id=user_id,
+        account_id=account_id,
+        session_id=session_id,
+        role=payload.role,
+        content=payload.content,
+        metadata=payload.metadata,
+    )
     return msg.model_dump(mode="json")
 
 
@@ -187,16 +200,7 @@ async def stream_agent_turn(
                     cancel_signal=cancel_signal,
                 )
 
-            async with container.workspace._gate:
-                lease = container.workspace.get_lease(user_id=user_id)
-                if lease is not None:
-                    if lease.account_id != account_id:
-                        raise ScopeIsolationError("Active workspace lease does not match account")
-                    container.workspace._assert_lease_active(lease)
-                else:
-                    account = container.accounts.get_account(user_id=user_id, account_id=account_id)
-                    if account.status.value != "active":
-                        raise ScopeIsolationError("Account workspace stopped being active before the stream")
+            await _assert_account_active_now(container, user_id, account_id)
 
             async for evt in source():
                 if await request.is_disconnected():

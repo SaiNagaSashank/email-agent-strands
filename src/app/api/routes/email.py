@@ -11,6 +11,7 @@ from app.api.schemas import (
     ConfirmGmailSwitchRequest,
     GmailAuthorizeRequest,
     GmailCallbackRequest,
+    SyncWindowRequest,
 )
 from app.db.orm import PendingAccountSwitchORM
 from app.errors import ConflictError, NotFoundError, ScopeIsolationError
@@ -414,6 +415,25 @@ async def retry_account_sync(
     return {
         "account_id": account_id,
         "checkpoint": checkpoint.model_dump(mode="json") if checkpoint else None,
+        "scheduler": container.sync_scheduler.get_scheduler_status(user_id=user_id, account_id=account_id),
+    }
+
+
+@router.put("/sync/window")
+async def set_sync_window(
+    payload: SyncWindowRequest,
+    scope: tuple[str, str] = Depends(require_account_scope),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    user_id, account_id = scope
+    checkpoint = container.email_sync.set_sync_window(
+        user_id=user_id, account_id=account_id, window_days=payload.window_days
+    )
+    if checkpoint.stage != "completed" and not checkpoint.paused:
+        container.sync_scheduler.ensure_started(user_id=user_id, account_id=account_id)
+    return {
+        "account_id": account_id,
+        "checkpoint": checkpoint.model_dump(mode="json"),
         "scheduler": container.sync_scheduler.get_scheduler_status(user_id=user_id, account_id=account_id),
     }
 

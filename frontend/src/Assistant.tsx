@@ -190,6 +190,49 @@ export function Assistant({
         </div>
       ) : (
         <>
+          {w.activeAccount && (() => {
+            const chk = w.checkpoint;
+            const activeProv = w.activeAccount.active_memory_provider;
+            const cov = w.ingestionCoverage.find((x) => x.provider_name === activeProv);
+            const syncing = !!chk && chk.stage !== "completed" && chk.stage !== "idle" && !chk.paused;
+            const indexing = !!cov && cov.pending > 0 && (w.providersStatus?.memory[activeProv]?.status === "busy" || cov.processed > 0);
+            if (!syncing && !indexing) return null;
+            return (
+              <div
+                role="status"
+                style={{
+                  margin: "0 1.25rem 0.5rem",
+                  padding: "0.6rem 0.9rem",
+                  borderRadius: "10px",
+                  border: "1px solid var(--border, #e2e0f0)",
+                  background: "var(--surface, #faf9ff)",
+                  fontSize: "0.85rem",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "0.35rem",
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", gap: "0.5rem", flexWrap: "wrap" }}>
+                  <strong>
+                    {syncing
+                      ? `Background sync: ${chk.emails_synced} fetched (${chk.sync_window_days ? `last ${chk.sync_window_days} days` : "entire inbox"}) · ${chk.progress_percent}%`
+                      : "Inbox up to date"}
+                  </strong>
+                  <span>You can keep chatting with existing emails while background work runs.</span>
+                </div>
+                {syncing && <progress aria-label="Sync progress" value={chk.progress_percent} max={100} style={{ width: "100%", height: "6px" }} />}
+                {indexing && cov && (
+                  <>
+                    <div style={{ display: "flex", justifyContent: "space-between", gap: "0.5rem", flexWrap: "wrap" }}>
+                      <span>{activeProv} indexing: {cov.processed} / {cov.available} indexed ({cov.pending} pending)</span>
+                      <span>{w.providersStatus?.memory[activeProv]?.status ?? "active"}</span>
+                    </div>
+                    <progress aria-label="Indexing progress" value={cov.processed} max={Math.max(1, cov.available)} style={{ width: "100%", height: "6px" }} />
+                  </>
+                )}
+              </div>
+            );
+          })()}
           <div className="scroll">
             <div className="chat">
               {!w.chatMessages.length && (

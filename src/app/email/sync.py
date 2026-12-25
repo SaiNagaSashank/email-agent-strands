@@ -146,6 +146,8 @@ class EmailSyncService:
             page_token = existing_chk.page_token if existing_chk else None
             prev_emails_synced = existing_chk.emails_synced if existing_chk else 0
             prev_failed = existing_chk.failed_count if existing_chk else 0
+            sync_window_days = existing_chk.sync_window_days if existing_chk else None
+            synced_window_days = existing_chk.synced_window_days if existing_chk else None
 
         lease = None
         if self._workspace is not None:
@@ -167,6 +169,8 @@ class EmailSyncService:
                 page_token=page_token,
                 cursor=cursor,
                 batch_size=effective_batch,
+                sync_window_days=sync_window_days,
+                synced_window_days=synced_window_days,
             )
             threads_batch = res["threads"]
             next_cursor = res["next_cursor"]
@@ -176,6 +180,7 @@ class EmailSyncService:
             pending_emails = int(res["pending_emails"])
             failed_count = prev_failed + int(res["failed_count"])
             coverage_label = str(res["coverage_label"])
+            next_synced_window_days = res.get("next_synced_window_days", synced_window_days)
         else:
             batch = await connector.sync_incremental(
                 user_id=user_id,
@@ -190,6 +195,7 @@ class EmailSyncService:
             pending_emails = 0
             failed_count = prev_failed
             coverage_label = "Simulated inbox synced (100%)"
+            next_synced_window_days = synced_window_days
         add_stage_ms("gmail_retrieval_ms", (time.perf_counter() - t_ret) * 1000.0)
 
         def _persist_sync_batch() -> EmailSyncCheckpoint:
@@ -309,6 +315,8 @@ class EmailSyncService:
                         coverage_label=coverage_label,
                         status="synced" if next_stage == "completed" else "in_progress",
                         emails_synced=total_synced,
+                        sync_window_days=sync_window_days,
+                        synced_window_days=next_synced_window_days,
                         last_synced_at=utc_now(),
                     ),
                     preserve_pause=respect_pause,
@@ -546,6 +554,111 @@ class EmailSyncService:
                 raise NotFoundError("Connected account not found in user scope")
             return self._repo.get_checkpoint_scoped(
                 db, user_id=user_id, account_id=account_id, provider=account.provider
+            )
+
+    def set_sync_window(
+        self, *, user_id: str, account_id: str, window_days: int | None
+    ) -> EmailSyncCheckpoint:
+        """Update the rolling sync window without deleting data or restarting from zero."""
+        with self._db.session() as db:
+            provider = self._require_active_account(db, user_id=user_id, account_id=account_id)
+            chk = self._repo.get_checkpoint_scoped(
+                db, user_id=user_id, account_id=account_id, provider=provider
+            )
+            if chk is None:
+                return self._repo.upsert_checkpoint(
+                    db,
+                    EmailSyncCheckpoint(
+                        user_id=user_id,
+                        account_id=account_id,
+                        provider=provider,
+                        stage="latest_100",
+                        status="idle",
+                        sync_window_days=window_days,
+                        synced_window_days=None,
+                        coverage_label=(
+                            f"Window set to last {window_days} days"
+                            if window_days is not None
+                            else "Entire inbox selected"
+                        ),
+                    ),
+                )
+
+            new_stage = chk.stage
+            new_page_token = chk.page_token
+            new_progress = chk.progress_percent
+            new_pending = chk.pending_emails
+            new_status = chk.status
+            new_synced_window = chk.synced_window_days
+            new_label = chk.coverage_label
+
+            if window_days is None:
+                # Expanding to full inbox: only fetch older emails beyond what we already synced.
+                if chk.stage == "completed" and chk.synced_window_days is not None:
+                    new_stage = "historical"
+                    new_page_token = None
+                    new_progress = 70
+                    new_pending = 1
+                    new_status = "in_progress"
+                    new_label = "Expanding to full inbox (fetching older emails only)..."
+                elif chk.stage == "window_sync":
+                    new_stage = "historical"
+                    new_page_token = None
+                    new_progress = 70
+                    new_pending = max(1, chk.pending_emails)
+                    new_status = "in_progress"
+                    new_label = "Expanding to full inbox (fetching older emails only)..."
+                else:
+                    new_label = "Entire inbox selected (continuing from checkpoint)"
+            else:
+                already_covered = chk.synced_window_days or 0
+                if chk.stage == "completed" and (
+                    chk.synced_window_days is None or already_covered >= window_days
+                ):
+                    new_label = f"Last {window_days} days synced (incremental active)"
+                elif chk.stage == "historical" and (
+                    already_covered >= window_days or chk.emails_synced > 0
+                ):
+                    # User narrowed from full historical crawl to a rolling day window:
+                    # stop fetching older years immediately, keep all already-synced emails.
+                    new_stage = "completed"
+                    new_page_token = None
+                    new_progress = 100
+                    new_pending = 0
+                    new_status = "synced"
+                    new_synced_window = max(already_covered, window_days)
+                    new_label = f"Last {window_days} days synced (incremental active)"
+                elif chk.stage == "completed" and already_covered < window_days:
+                    # User expanded window (e.g. 10 -> 20 days): patch only missing older days!
+                    new_stage = "window_expand"
+                    new_page_token = None
+                    new_progress = 70
+                    new_pending = 1
+                    new_status = "in_progress"
+                    new_label = (
+                        f"Expanding window: fetching missing days up to {window_days} days..."
+                    )
+                elif chk.stage in ("idle", ""):
+                    new_stage = "latest_100"
+                    new_page_token = None
+                    new_label = f"Window set to last {window_days} days"
+                else:
+                    new_label = f"Syncing last {window_days} days..."
+
+            return self._repo.upsert_checkpoint(
+                db,
+                chk.model_copy(
+                    update={
+                        "stage": new_stage,
+                        "page_token": new_page_token,
+                        "progress_percent": new_progress,
+                        "pending_emails": new_pending,
+                        "status": new_status,
+                        "sync_window_days": window_days,
+                        "synced_window_days": new_synced_window,
+                        "coverage_label": new_label,
+                    }
+                ),
             )
 
     async def get_ingestion_coverage(

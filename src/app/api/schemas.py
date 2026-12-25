@@ -128,3 +128,9 @@ class SearchMemoryRequest(BaseModel):
     query: str = Field(min_length=1)
     top_k: int = Field(default=5, ge=1, le=100)
     provider_name: str | None = Field(default=None, min_length=1)
+
+
+class SyncWindowRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    window_days: int | None = Field(default=None, ge=1, le=3650)

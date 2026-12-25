@@ -695,6 +695,8 @@ def _to_checkpoint(row: EmailSyncCheckpointORM) -> EmailSyncCheckpoint:
         consecutive_failures=row.consecutive_failures,
         next_retry_at=row.next_retry_at,
         emails_synced=row.emails_synced,
+        sync_window_days=row.sync_window_days,
+        synced_window_days=row.synced_window_days,
         last_synced_at=row.last_synced_at,
         error_summary=row.error_summary,
         updated_at=row.updated_at,
@@ -978,6 +980,8 @@ class EmailRepository:
                 consecutive_failures=checkpoint.consecutive_failures,
                 next_retry_at=checkpoint.next_retry_at,
                 emails_synced=checkpoint.emails_synced,
+                sync_window_days=checkpoint.sync_window_days,
+                synced_window_days=checkpoint.synced_window_days,
                 last_synced_at=checkpoint.last_synced_at,
                 error_summary=checkpoint.error_summary,
                 updated_at=checkpoint.updated_at,
@@ -998,6 +1002,8 @@ class EmailRepository:
             row.consecutive_failures = checkpoint.consecutive_failures
             row.next_retry_at = checkpoint.next_retry_at
             row.emails_synced = checkpoint.emails_synced
+            row.sync_window_days = checkpoint.sync_window_days
+            row.synced_window_days = checkpoint.synced_window_days
             row.last_synced_at = checkpoint.last_synced_at
             row.error_summary = checkpoint.error_summary
             row.updated_at = utc_now()

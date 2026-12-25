@@ -346,6 +346,8 @@ class EmailSyncCheckpointORM(Base):
     consecutive_failures: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     emails_synced: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    sync_window_days: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    synced_window_days: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
     last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error_summary: Mapped[str | None] = mapped_column(String(500), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)

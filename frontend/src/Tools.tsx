@@ -524,6 +524,32 @@ export function Tools({
                 <p>{syncState}{w.schedulerStatus?.last_error ? ` · ${w.schedulerStatus.last_error}` : ""}</p>
                 <p>{c?.emails_synced ?? "—"} emails fetched · {c ? `${c.progress_percent}% current fetch progress` : "Fetch progress unavailable"}</p>
                 {c && <progress aria-label="Email fetching progress" value={c.progress_percent} max={100} />}
+                <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "0.5rem", margin: "0.75rem 0" }}>
+                  <label htmlFor="sync-window-select"><strong>Sync window:</strong></label>
+                  <select
+                    id="sync-window-select"
+                    disabled={locked || !w.activeAccountId}
+                    value={c?.sync_window_days ?? "all"}
+                    onChange={(e) => {
+                      const val = e.target.value === "all" ? null : Number(e.target.value);
+                      void w.run(async () => {
+                        await api.setSyncWindow(w.accessToken, w.activeAccountId!, val);
+                        await w.refreshInbox();
+                      });
+                    }}
+                  >
+                    <option value="10">Last 10 days</option>
+                    <option value="20">Last 20 days</option>
+                    <option value="30">Last 30 days</option>
+                    <option value="90">Last 90 days</option>
+                    <option value="all">Entire inbox (optional)</option>
+                  </select>
+                  <small>
+                    {c?.sync_window_days
+                      ? `Rolling ${c.sync_window_days}-day window. Increasing days only fetches the missing older days.`
+                      : "Full inbox crawl. Choose a day limit to stop fetching old years; existing emails are kept."}
+                  </small>
+                </div>
                 {authBlocked ? <button onClick={() => a && w.manage(a, "reconnect")}>Reconnect Gmail</button> : <>
                   {w.schedulerStatus?.paused ? <button disabled={locked} onClick={() => w.run(() => w.runSyncAction("resume"))}>Resume</button> : <button disabled={locked} onClick={() => w.run(() => w.runSyncAction("pause"))}>Pause</button>}
                   <button disabled={locked || w.syncInProgress} onClick={w.handleSyncNow}>Sync now</button>

@@ -912,20 +912,29 @@ class GmailOAuthConnector(EmailConnector):
         page_token: str | None = None,
         cursor: str | None = None,
         batch_size: int = 25,
+        sync_window_days: int | None = None,
+        synced_window_days: int | None = None,
     ) -> dict[str, Any]:
         """Execute one resumable progressive sync batch.
 
-        Stages: ``latest_100`` -> ``recent_30d`` -> ``historical`` -> ``completed`` (``incremental``).
+        Supports optional rolling day windows (``sync_window_days``) that expand
+        by fetching only missing older days without restarting from zero.
         """
         _, profile = await self._gmail_get(
             user_id=user_id, account_id=account_id, path="/users/me/profile"
         )
         latest_history_id = str(profile.get("historyId") or cursor or "")
         current_stage = "latest_100" if stage in ("", "idle") else stage
+        next_synced_window_days = synced_window_days
 
         if current_stage in ("completed", "incremental") and cursor:
             batch = await self.sync_incremental(
                 user_id=user_id, account_id=account_id, cursor=cursor
+            )
+            label = (
+                f"Last {sync_window_days} days synced (incremental active)"
+                if sync_window_days is not None
+                else "Full history synced (incremental active)"
             )
             return {
                 "threads": batch.threads,
@@ -935,16 +944,27 @@ class GmailOAuthConnector(EmailConnector):
                 "progress_percent": 100,
                 "pending_emails": 0,
                 "failed_count": 0,
-                "coverage_label": "Full history synced (incremental active)",
+                "coverage_label": label,
+                "next_synced_window_days": synced_window_days,
             }
 
         params: dict[str, Any] = {"maxResults": min(batch_size, 100)}
         if page_token:
             params["pageToken"] = page_token
-        if current_stage == "recent_30d":
+        if current_stage == "window_sync" and sync_window_days is not None:
+            params["q"] = f"newer_than:{sync_window_days}d"
+        elif current_stage == "window_expand" and sync_window_days is not None:
+            old_days = max(0, (synced_window_days or 0) - 1)
+            new_days = sync_window_days + 1
+            if old_days > 0:
+                params["q"] = f"older_than:{old_days}d newer_than:{new_days}d"
+            else:
+                params["q"] = f"newer_than:{new_days}d"
+        elif current_stage == "recent_30d":
             params["q"] = "newer_than:30d"
         elif current_stage == "historical":
-            params["q"] = "older_than:30d"
+            older_cutoff = max(0, synced_window_days - 1) if synced_window_days is not None else 30
+            params["q"] = f"older_than:{older_cutoff}d"
 
         _, listed = await self._gmail_get(
             user_id=user_id,
@@ -971,11 +991,37 @@ class GmailOAuthConnector(EmailConnector):
                 failed_count += 1
 
         if current_stage == "latest_100":
-            next_stage = "recent_30d"
-            next_page_token = None
-            progress = 35
-            pending = max(0, est_total - len(thread_ids))
-            coverage = "Latest batch synced; recent 30 days & historical pending"
+            if sync_window_days is not None:
+                next_stage = "window_sync"
+                next_page_token = None
+                progress = 35
+                pending = max(0, est_total - len(thread_ids))
+                coverage = f"Latest batch synced; syncing last {sync_window_days} days..."
+            else:
+                next_stage = "recent_30d"
+                next_page_token = None
+                progress = 35
+                pending = max(0, est_total - len(thread_ids))
+                coverage = "Latest batch synced; recent 30 days & historical pending"
+        elif current_stage in ("window_sync", "window_expand"):
+            win = sync_window_days or 30
+            if next_page:
+                next_stage = current_stage
+                next_page_token = next_page
+                progress = 70 if current_stage == "window_sync" else 85
+                pending = max(1, est_total - len(thread_ids))
+                coverage = (
+                    f"Syncing last {win} days..."
+                    if current_stage == "window_sync"
+                    else f"Expanding window: fetching missing days up to {win} days..."
+                )
+            else:
+                next_stage = "completed"
+                next_page_token = None
+                next_synced_window_days = win
+                progress = 100
+                pending = 0
+                coverage = f"Last {win} days synced (incremental active)"
         elif current_stage == "recent_30d":
             if next_page:
                 next_stage = "recent_30d"
@@ -984,11 +1030,19 @@ class GmailOAuthConnector(EmailConnector):
                 pending = max(1, est_total - len(thread_ids))
                 coverage = "Syncing recent 30 days..."
             else:
-                next_stage = "historical"
-                next_page_token = None
-                progress = 70
-                pending = 1
-                coverage = "Recent 30 days synced; historical emails pending"
+                next_synced_window_days = max(synced_window_days or 0, 30)
+                if sync_window_days is not None and sync_window_days <= 30:
+                    next_stage = "completed"
+                    next_page_token = None
+                    progress = 100
+                    pending = 0
+                    coverage = f"Last {sync_window_days} days synced (incremental active)"
+                else:
+                    next_stage = "historical"
+                    next_page_token = None
+                    progress = 70
+                    pending = 1
+                    coverage = "Recent 30 days synced; historical emails pending"
         else:  # historical
             if next_page:
                 next_stage = "historical"
@@ -999,6 +1053,7 @@ class GmailOAuthConnector(EmailConnector):
             else:
                 next_stage = "completed"
                 next_page_token = None
+                next_synced_window_days = None
                 progress = 100
                 pending = 0
                 coverage = "Full history synced (incremental active)"
@@ -1012,4 +1067,5 @@ class GmailOAuthConnector(EmailConnector):
             "pending_emails": pending,
             "failed_count": failed_count,
             "coverage_label": coverage,
+            "next_synced_window_days": next_synced_window_days,
         }
