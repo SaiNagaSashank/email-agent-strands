@@ -174,7 +174,9 @@ class SyncScheduler:
             ev.set()
         return self._email_sync.get_sync_checkpoint(user_id=user_id, account_id=account_id)
 
-    async def pause(self, *, user_id: str, account_id: str) -> EmailSyncCheckpoint | None:
+    async def pause(
+        self, *, user_id: str, account_id: str, timeout_s: float | None = None
+    ) -> EmailSyncCheckpoint | None:
         """Pause and drain before a workspace lifecycle transition."""
         checkpoint = self.request_pause(user_id=user_id, account_id=account_id)
         key = (user_id, account_id)
@@ -182,8 +184,11 @@ class SyncScheduler:
             if task is not None and not task.done():
                 task.cancel()
                 try:
-                    await task
-                except asyncio.CancelledError:
+                    if timeout_s is not None:
+                        await asyncio.wait_for(task, timeout=timeout_s)
+                    else:
+                        await task
+                except (asyncio.CancelledError, asyncio.TimeoutError):
                     pass
         return checkpoint
 

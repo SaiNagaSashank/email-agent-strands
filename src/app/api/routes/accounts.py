@@ -151,7 +151,7 @@ async def reconnect_account(
     user_id: str = Depends(require_user_id),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
-    await container.sync_scheduler.pause(user_id=user_id, account_id=account_id)
+    await container.sync_scheduler.pause(user_id=user_id, account_id=account_id, timeout_s=5.0)
     account, summary = await container.accounts.reconnect_account(
         user_id=user_id,
         account_id=account_id,
@@ -174,7 +174,7 @@ async def remove_account(
     req = payload or RemoveAccountRequest()
     # Stop active sync and background indexing tasks BEFORE acquiring workspace gate
     # so removal never deadlocks behind an in-flight batch for this account.
-    await container.sync_scheduler.pause(user_id=user_id, account_id=account_id)
+    await container.sync_scheduler.pause(user_id=user_id, account_id=account_id, timeout_s=5.0)
     container.jobs.cancel_all_for_account(user_id=user_id, account_id=account_id)
     async with container.workspace._gate:
         outcome, summary = await container.accounts.remove_account(
