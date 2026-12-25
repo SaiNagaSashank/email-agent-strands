@@ -108,6 +108,8 @@ class EmailSyncCheckpoint(BaseModel):
     emails_synced: int = Field(default=0, ge=0)
     sync_window_days: int | None = Field(default=None, ge=1, le=3650)
     synced_window_days: int | None = Field(default=None, ge=1, le=3650)
+    memory_window_days: int | None = Field(default=None, ge=0, le=3650)
+    setup_completed: bool = Field(default=True)
     last_synced_at: datetime | None = Field(default=None)
     error_summary: str | None = Field(default=None, max_length=500)
     updated_at: datetime = Field(default_factory=utc_now)

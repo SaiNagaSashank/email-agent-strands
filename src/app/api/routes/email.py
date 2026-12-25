@@ -161,17 +161,38 @@ async def gmail_callback(
     existing_chk = container.email_sync.get_sync_checkpoint(
         user_id=user_id, account_id=account.account_id
     )
-    if existing_chk is not None and (
-        existing_chk.status == "reauth_required" or existing_chk.paused
-    ):
+    if existing_chk is None:
+        from app.models.email import EmailSyncCheckpoint
+
         with container.db.session() as db:
-            existing_chk.paused = False
-            existing_chk.status = "resumed"
-            existing_chk.consecutive_failures = 0
-            existing_chk.next_retry_at = None
-            existing_chk.error_summary = None
-            container.email_sync._repo.upsert_checkpoint(db, existing_chk)
-    container.sync_scheduler.ensure_started(user_id=user_id, account_id=account.account_id)
+            container.email_sync._repo.upsert_checkpoint(
+                db,
+                EmailSyncCheckpoint(
+                    user_id=user_id,
+                    account_id=account.account_id,
+                    provider="gmail",
+                    stage="latest_100",
+                    status="awaiting_setup",
+                    paused=True,
+                    sync_window_days=10,
+                    memory_window_days=10,
+                    setup_completed=False,
+                    coverage_label="Choose sync & Cognee day window to begin",
+                ),
+            )
+    else:
+        if existing_chk.status == "reauth_required" or (
+            existing_chk.paused and existing_chk.setup_completed
+        ):
+            with container.db.session() as db:
+                existing_chk.paused = False
+                existing_chk.status = "resumed"
+                existing_chk.consecutive_failures = 0
+                existing_chk.next_retry_at = None
+                existing_chk.error_summary = None
+                container.email_sync._repo.upsert_checkpoint(db, existing_chk)
+        if existing_chk.setup_completed:
+            container.sync_scheduler.ensure_started(user_id=user_id, account_id=account.account_id)
     return {
         "status": "connected",
         "account": account.model_dump(mode="json"),
@@ -426,11 +447,18 @@ async def set_sync_window(
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
     user_id, account_id = scope
+    update_mem = "memory_window_days" in payload.model_fields_set
     checkpoint = container.email_sync.set_sync_window(
-        user_id=user_id, account_id=account_id, window_days=payload.window_days
+        user_id=user_id,
+        account_id=account_id,
+        window_days=payload.window_days,
+        memory_window_days=payload.memory_window_days,
+        update_memory_window=update_mem,
+        setup_completed=payload.setup_completed,
     )
     if checkpoint.stage != "completed" and not checkpoint.paused:
         container.sync_scheduler.ensure_started(user_id=user_id, account_id=account_id)
+        await container.sync_scheduler.trigger_now(user_id=user_id, account_id=account_id)
     return {
         "account_id": account_id,
         "checkpoint": checkpoint.model_dump(mode="json"),

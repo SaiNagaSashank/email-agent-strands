@@ -525,7 +525,7 @@ export function Tools({
                 <p>{c?.emails_synced ?? "—"} emails fetched · {c ? `${c.progress_percent}% current fetch progress` : "Fetch progress unavailable"}</p>
                 {c && <progress aria-label="Email fetching progress" value={c.progress_percent} max={100} />}
                 <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "0.5rem", margin: "0.75rem 0" }}>
-                  <label htmlFor="sync-window-select"><strong>Sync window:</strong></label>
+                  <label htmlFor="sync-window-select"><strong>Inbox sync window:</strong></label>
                   <select
                     id="sync-window-select"
                     disabled={locked || !w.activeAccountId}
@@ -544,9 +544,33 @@ export function Tools({
                     <option value="90">Last 90 days</option>
                     <option value="all">Entire inbox (optional)</option>
                   </select>
+                  <label htmlFor="memory-window-select"><strong>Cognee / Memory days:</strong></label>
+                  <select
+                    id="memory-window-select"
+                    disabled={locked || !w.activeAccountId}
+                    value={c?.memory_window_days === 0 ? "0" : (c?.memory_window_days ?? "all")}
+                    onChange={(e) => {
+                      const memVal = e.target.value === "all" ? null : Number(e.target.value);
+                      void w.run(async () => {
+                        await api.setSyncWindow(
+                          w.accessToken,
+                          w.activeAccountId!,
+                          c?.sync_window_days ?? null,
+                          memVal,
+                        );
+                        await w.refreshInbox();
+                      });
+                    }}
+                  >
+                    <option value="10">Last 10 days</option>
+                    <option value="20">Last 20 days</option>
+                    <option value="30">Last 30 days</option>
+                    <option value="all">All synced emails</option>
+                    <option value="0">Manual only (paused)</option>
+                  </select>
                   <small>
                     {c?.sync_window_days
-                      ? `Rolling ${c.sync_window_days}-day window. Increasing days only fetches the missing older days.`
+                      ? `Rolling ${c.sync_window_days}-day inbox window. Increasing days only fetches missing older days.`
                       : "Full inbox crawl. Choose a day limit to stop fetching old years; existing emails are kept."}
                   </small>
                 </div>

@@ -134,3 +134,5 @@ class SyncWindowRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     window_days: int | None = Field(default=None, ge=1, le=3650)
+    memory_window_days: int | None = Field(default=None, ge=0, le=3650)
+    setup_completed: bool | None = Field(default=None)

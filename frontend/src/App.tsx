@@ -1,5 +1,6 @@
 import { lazy, Suspense } from "react";
 import { useState, useEffect } from "react";
+import { api } from "./api";
 import {
   Inbox,
   Sparkles,
@@ -82,6 +83,9 @@ export function App() {
   }, []);
   const current = !a && page === "Inbox" ? "Settings" : page;
   const ws = w.workspaceStatus;
+  const [setupInboxDays, setSetupInboxDays] = useState<string>("10");
+  const [setupMemoryDays, setSetupMemoryDays] = useState<string>("10");
+  const [setupSaving, setSetupSaving] = useState(false);
   return (
     <div
       className={
@@ -313,6 +317,71 @@ export function App() {
         )}
       </div>
       {w.dialogs}
+      {w.activeAccount && w.checkpoint && w.checkpoint.setup_completed === false && (
+        <div className="modal-backdrop">
+          <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="sync-setup-title">
+            <h3 id="sync-setup-title">Choose Sync &amp; Cognee Window</h3>
+            <p>
+              Connected <strong>{w.activeAccount.email || w.activeAccount.display_label}</strong>. Choose how many days
+              of emails to sync &amp; display and how many days Cognee should index. You can expand these anytime without
+              restarting from zero.
+            </p>
+            <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem", margin: "1rem 0" }}>
+              <label>
+                <strong>Inbox days to sync &amp; display</strong>
+                <select
+                  value={setupInboxDays}
+                  onChange={(e) => setSetupInboxDays(e.target.value)}
+                  style={{ display: "block", width: "100%", marginTop: "0.25rem" }}
+                >
+                  <option value="10">Last 10 days (Recommended)</option>
+                  <option value="20">Last 20 days</option>
+                  <option value="30">Last 30 days</option>
+                  <option value="90">Last 90 days</option>
+                  <option value="all">Entire inbox</option>
+                </select>
+              </label>
+              <label>
+                <strong>Days for Cognee / Memory to index</strong>
+                <select
+                  value={setupMemoryDays}
+                  onChange={(e) => setSetupMemoryDays(e.target.value)}
+                  style={{ display: "block", width: "100%", marginTop: "0.25rem" }}
+                >
+                  <option value="10">Last 10 days (Recommended)</option>
+                  <option value="20">Last 20 days</option>
+                  <option value="30">Last 30 days</option>
+                  <option value="all">All synced emails</option>
+                  <option value="0">Manual only (paused)</option>
+                </select>
+              </label>
+            </div>
+            <div className="row" style={{ justifyContent: "flex-end", gap: "0.5rem" }}>
+              <button
+                type="button"
+                disabled={setupSaving}
+                onClick={() => {
+                  setSetupSaving(true);
+                  void w
+                    .run(async () => {
+                      await api.setSyncWindow(
+                        w.accessToken,
+                        w.activeAccountId!,
+                        setupInboxDays === "all" ? null : Number(setupInboxDays),
+                        setupMemoryDays === "all" ? null : Number(setupMemoryDays),
+                        true,
+                      );
+                      await w.refreshInbox();
+                    })
+                    .finally(() => setSetupSaving(false));
+                }}
+              >
+                {setupSaving ? "Starting..." : "Apply & Start Sync"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {w.archiveBusy && (
         <div className="modal-backdrop">
           <div className="modal-card" role="status">

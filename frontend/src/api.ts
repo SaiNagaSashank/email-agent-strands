@@ -267,10 +267,23 @@ export const api = {
   pauseSync: (accessToken: string, accountId: string) => request<{ checkpoint: EmailSyncCheckpoint | null; scheduler: SyncSchedulerStatus }>("/api/v1/email/sync/pause", { method: "POST" }, { accessToken, accountId }),
   resumeSync: (accessToken: string, accountId: string) => request<{ checkpoint: EmailSyncCheckpoint | null; scheduler: SyncSchedulerStatus }>("/api/v1/email/sync/resume", { method: "POST" }, { accessToken, accountId }),
   retrySync: (accessToken: string, accountId: string) => request<{ checkpoint: EmailSyncCheckpoint | null; scheduler: SyncSchedulerStatus }>("/api/v1/email/sync/retry", { method: "POST" }, { accessToken, accountId }),
-  setSyncWindow: (accessToken: string, accountId: string, windowDays: number | null) =>
+  setSyncWindow: (
+    accessToken: string,
+    accountId: string,
+    windowDays: number | null,
+    memoryWindowDays?: number | null,
+    setupCompleted?: boolean,
+  ) =>
     request<{ checkpoint: EmailSyncCheckpoint | null; scheduler: SyncSchedulerStatus }>(
       "/api/v1/email/sync/window",
-      { method: "PUT", body: JSON.stringify({ window_days: windowDays }) },
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          window_days: windowDays,
+          ...(memoryWindowDays !== undefined ? { memory_window_days: memoryWindowDays } : {}),
+          ...(setupCompleted !== undefined ? { setup_completed: setupCompleted } : {}),
+        }),
+      },
       { accessToken, accountId },
     ),
   listThreads: (accessToken: string, accountId: string, offset = 0) =>

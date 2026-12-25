@@ -148,6 +148,8 @@ class EmailSyncService:
             prev_failed = existing_chk.failed_count if existing_chk else 0
             sync_window_days = existing_chk.sync_window_days if existing_chk else None
             synced_window_days = existing_chk.synced_window_days if existing_chk else None
+            memory_window_days = existing_chk.memory_window_days if existing_chk else None
+            setup_completed = existing_chk.setup_completed if existing_chk else True
 
         lease = None
         if self._workspace is not None:
@@ -300,6 +302,31 @@ class EmailSyncService:
                     ).scalar_one()
                     or 0
                 )
+                latest_chk = self._repo.get_checkpoint_scoped(
+                    db, user_id=user_id, account_id=account_id, provider=provider
+                )
+                eff_sync_window = latest_chk.sync_window_days if latest_chk is not None else sync_window_days
+                eff_synced_window = (
+                    latest_chk.synced_window_days
+                    if (latest_chk is not None and latest_chk.sync_window_days != sync_window_days)
+                    else next_synced_window_days
+                )
+                eff_memory_window = latest_chk.memory_window_days if latest_chk is not None else memory_window_days
+                eff_setup_completed = latest_chk.setup_completed if latest_chk is not None else setup_completed
+                eff_stage = next_stage
+                eff_page_token = next_page_token
+                eff_progress = progress_percent
+                eff_pending = pending_emails
+                eff_label = coverage_label
+                eff_status = "synced" if next_stage == "completed" else "in_progress"
+                if latest_chk is not None and latest_chk.sync_window_days != sync_window_days:
+                    # User changed the sync window while this batch was in-flight: never clobber it!
+                    eff_stage = latest_chk.stage
+                    eff_page_token = latest_chk.page_token
+                    eff_progress = latest_chk.progress_percent
+                    eff_pending = latest_chk.pending_emails
+                    eff_label = latest_chk.coverage_label
+                    eff_status = latest_chk.status
                 return self._repo.upsert_checkpoint(
                     db,
                     EmailSyncCheckpoint(
@@ -307,16 +334,18 @@ class EmailSyncService:
                         account_id=account_id,
                         provider=provider,
                         cursor=next_cursor,
-                        stage=next_stage,
-                        page_token=next_page_token,
-                        progress_percent=progress_percent,
-                        pending_emails=pending_emails,
+                        stage=eff_stage,
+                        page_token=eff_page_token,
+                        progress_percent=eff_progress,
+                        pending_emails=eff_pending,
                         failed_count=failed_count_total,
-                        coverage_label=coverage_label,
-                        status="synced" if next_stage == "completed" else "in_progress",
+                        coverage_label=eff_label,
+                        status=eff_status,
                         emails_synced=total_synced,
-                        sync_window_days=sync_window_days,
-                        synced_window_days=next_synced_window_days,
+                        sync_window_days=eff_sync_window,
+                        synced_window_days=eff_synced_window,
+                        memory_window_days=eff_memory_window,
+                        setup_completed=eff_setup_completed,
                         last_synced_at=utc_now(),
                     ),
                     preserve_pause=respect_pause,
@@ -557,9 +586,16 @@ class EmailSyncService:
             )
 
     def set_sync_window(
-        self, *, user_id: str, account_id: str, window_days: int | None
+        self,
+        *,
+        user_id: str,
+        account_id: str,
+        window_days: int | None,
+        memory_window_days: int | None = None,
+        update_memory_window: bool = False,
+        setup_completed: bool | None = None,
     ) -> EmailSyncCheckpoint:
-        """Update the rolling sync window without deleting data or restarting from zero."""
+        """Update the rolling sync/memory windows without deleting data or restarting from zero."""
         with self._db.session() as db:
             provider = self._require_active_account(db, user_id=user_id, account_id=account_id)
             chk = self._repo.get_checkpoint_scoped(
@@ -573,9 +609,12 @@ class EmailSyncService:
                         account_id=account_id,
                         provider=provider,
                         stage="latest_100",
-                        status="idle",
+                        status="in_progress" if setup_completed else "idle",
+                        paused=False if setup_completed else False,
                         sync_window_days=window_days,
                         synced_window_days=None,
+                        memory_window_days=memory_window_days if update_memory_window else None,
+                        setup_completed=True if setup_completed is None else setup_completed,
                         coverage_label=(
                             f"Window set to last {window_days} days"
                             if window_days is not None
@@ -589,7 +628,16 @@ class EmailSyncService:
             new_progress = chk.progress_percent
             new_pending = chk.pending_emails
             new_status = chk.status
+            new_paused = chk.paused
             new_synced_window = chk.synced_window_days
+            new_memory_window = memory_window_days if update_memory_window else chk.memory_window_days
+            new_setup_completed = chk.setup_completed if setup_completed is None else setup_completed
+            if setup_completed:
+                new_paused = False
+                if new_stage in ("idle", ""):
+                    new_stage = "latest_100"
+                if new_status == "awaiting_setup":
+                    new_status = "in_progress"
             new_label = chk.coverage_label
 
             if window_days is None:
@@ -654,8 +702,11 @@ class EmailSyncService:
                         "progress_percent": new_progress,
                         "pending_emails": new_pending,
                         "status": new_status,
+                        "paused": new_paused,
                         "sync_window_days": window_days,
                         "synced_window_days": new_synced_window,
+                        "memory_window_days": new_memory_window,
+                        "setup_completed": new_setup_completed,
                         "coverage_label": new_label,
                     }
                 ),
@@ -768,13 +819,24 @@ class EmailSyncService:
         scope = MemoryScope.create(user_id=user_id, account_id=account_id, provider_name=target)
         totals = {"processed": 0, "duplicates_skipped": 0}
 
+        mem_window = checkpoint.memory_window_days if checkpoint is not None else None
+        if provider_name is None and mem_window == 0:
+            return {"processed": 0, "duplicates_skipped": 0}
+
         def pending_ids() -> tuple[list[str], int]:
             indexed = self._ingestor.indexed_sources(user_id, account_id, target)
             with self._db.session() as db:
-                rows = db.execute(select(EmailMessageORM.email_id, EmailMessageORM.external_message_id)
-                    .where(EmailMessageORM.user_id == user_id, EmailMessageORM.account_id == account_id)
-                    .order_by(EmailMessageORM.sent_at.desc(), EmailMessageORM.email_id.desc()))
-                rows = rows.all()
+                stmt = select(EmailMessageORM.email_id, EmailMessageORM.external_message_id).where(
+                    EmailMessageORM.user_id == user_id,
+                    EmailMessageORM.account_id == account_id,
+                )
+                if mem_window is not None and mem_window > 0:
+                    from datetime import timedelta
+                    cutoff = utc_now() - timedelta(days=mem_window)
+                    stmt = stmt.where(EmailMessageORM.sent_at >= cutoff)
+                rows = db.execute(
+                    stmt.order_by(EmailMessageORM.sent_at.desc(), EmailMessageORM.email_id.desc())
+                ).all()
             pending = [email_id for email_id, source in rows if source not in indexed]
             return pending, len(rows) - len(pending)
 
