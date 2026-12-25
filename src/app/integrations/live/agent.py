@@ -272,30 +272,44 @@ class StrandsAgentService:
         if getattr(account, "metadata", {}).get("provider") == "gmail" and not self._allow_gmail:
             raise PermissionError("Live Bedrock use with Gmail content requires explicit consent")
 
-        yield AgentEvent(
-            event="status",
-            data={"stage": "local_email_search_started", "agent_provider": self.provider_name, "stream_mode": "upstream_bedrock"},
+        email_or_memory_terms = (
+            "email", "emails", "mail", "mails", "inbox", "gmail", "thread", "threads",
+            "attachment", "attachments", "sender", "subject", "reply", "replied", "sent",
+            "received", "remember", "memory", "memories", "task", "tasks", "deadline",
+            "deadlines", "calendar", "meeting", "schedule", "interview", "approval",
+            "follow-up", "followup", "newsletter", "invoice", "receipt", "notification",
+            "from ", "who ", "summarize", "summary",
         )
-        hits = self._email_hits(user_id, account_id, user_input)
+        low_input = f" {user_input.strip().lower()} "
+        wants_email_context = any(term in low_input for term in email_or_memory_terms)
 
-        yield AgentEvent(
-            event="status",
-            data={"stage": "memory_retrieval_started", "agent_provider": self.provider_name, "stream_mode": "upstream_bedrock"},
-        )
-        recalled: list[Any] = []
-        try:
-            recalled = await asyncio.wait_for(
-                self._memory.search_memories(
-                    user_id=user_id, account_id=account_id, session_id=session_id,
-                    provider_name=scope.provider_name, query=user_input, top_k=top_k,
-                ),
-                timeout=memory_timeout,
-            )
-        except asyncio.TimeoutError:
+        hits = []
+        if wants_email_context:
             yield AgentEvent(
                 event="status",
-                data={"stage": "memory_retrieval_skipped_busy", "agent_provider": self.provider_name, "stream_mode": "upstream_bedrock"},
+                data={"stage": "local_email_search_started", "agent_provider": self.provider_name, "stream_mode": "upstream_bedrock"},
             )
+            hits = self._email_hits(user_id, account_id, user_input)
+
+        recalled: list[Any] = []
+        if wants_email_context or hits:
+            yield AgentEvent(
+                event="status",
+                data={"stage": "memory_retrieval_started", "agent_provider": self.provider_name, "stream_mode": "upstream_bedrock"},
+            )
+            try:
+                recalled = await asyncio.wait_for(
+                    self._memory.search_memories(
+                        user_id=user_id, account_id=account_id, session_id=session_id,
+                        provider_name=scope.provider_name, query=user_input, top_k=top_k,
+                    ),
+                    timeout=memory_timeout,
+                )
+            except asyncio.TimeoutError:
+                yield AgentEvent(
+                    event="status",
+                    data={"stage": "memory_retrieval_skipped_busy", "agent_provider": self.provider_name, "stream_mode": "upstream_bedrock"},
+                )
 
         yield AgentEvent(
             event="status",

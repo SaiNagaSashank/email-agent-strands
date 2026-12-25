@@ -14,20 +14,24 @@ import {
   Search,
   Pencil,
   Trash2,
+  Loader2,
 } from "lucide-react";
 import { safe } from "./Mail";
 import type { Workspace } from "./useWorkspace";
 import { api } from "./api";
 import type { SourceReference } from "./types";
 function progress(stage: string | null) {
-  if (!stage) return "";
+  if (!stage || stage === "accepted") return "Thinking…";
+  if (stage.includes("skipped_busy"))
+    return "Memory busy — continuing with inbox & model…";
   if (stage.includes("memory") || stage.includes("memories"))
-    return "Retrieving relevant memories";
-  if (stage.includes("search")) return "Searching your inbox";
-  if (stage.startsWith("tool_execution")) return "Using a tool";
+    return "Checking saved memories…";
+  if (stage.includes("search")) return "Searching your inbox…";
+  if (stage.startsWith("tool_execution")) return "Using a tool…";
+  if (stage.includes("llm_inference")) return "Generating answer…";
   if (stage.includes("stream") || stage.includes("generat"))
-    return "Generating response";
-  return "Processing your request";
+    return "Streaming response…";
+  return "Processing your request…";
 }
 function sessionDay(value: string) {
   const date = new Date(value);
@@ -53,7 +57,7 @@ export function Assistant({
   const end = useRef<HTMLDivElement>(null);
   useEffect(() => {
     end.current?.scrollIntoView({ block: "nearest" });
-  }, [w.streamingText, w.chatMessages, mode]);
+  }, [w.streamingText, w.streamingStage, w.chatMessages, mode]);
   const busy = !!w.streamAbort || pending;
   const visibleSessions = w.sessions.filter((s) => s.title.toLowerCase().includes(query.toLowerCase()));
   const choose = (id?: string) =>
@@ -278,8 +282,14 @@ export function Assistant({
               ))}
               {w.streamingText !== null && (
                 <div className="bubble">
-                  <small role="status">{progress(w.streamingStage)}</small>
-                  {reply(w.streamingText)}
+                  <small
+                    role="status"
+                    style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem", opacity: 0.85 }}
+                  >
+                    {!w.streamingText && <Loader2 size={14} className="spin" />}
+                    {progress(w.streamingStage)}
+                  </small>
+                  {w.streamingText ? reply(w.streamingText) : null}
                   {cards(w.streamingSources)}
                 </div>
               )}
