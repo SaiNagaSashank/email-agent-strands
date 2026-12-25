@@ -130,9 +130,10 @@ class StrandsAgentService:
         collected_hits: list[Any] | None = None,
         *,
         suppress_stdout: bool = False,
+        include_tools: bool = True,
     ) -> Any:
         factory = self._factory
-        if factory is None:
+        if factory is None and include_tools:
             from strands import Agent
             from strands import tool
             factory = Agent
@@ -147,11 +148,19 @@ class StrandsAgentService:
                     collected_hits.extend(hits)
                 return "\n".join(f"id={m.email_id} thread={m.thread_id} subject={m.subject} from={m.sender} date={m.sent_at}\n{m.body_text[:5000]}" for m in hits) or "No matching cached email."
             tools = [search_emails]
-        else: tools = []
+        else:
+            if factory is None:
+                from strands import Agent
+                factory = Agent
+            tools = []
         kwargs: dict[str, Any] = {
             "model": self._model,
             "tools": tools,
-            "system_prompt": "Answer from the user's scoped email and memory. Cite email IDs in your answer. Never claim a source you did not retrieve.",
+            "system_prompt": (
+                "Answer from the user's scoped email and memory. Cite email IDs in your answer. Never claim a source you did not retrieve."
+                if include_tools
+                else "You are Strands, a helpful AI assistant. Answer concisely and directly."
+            ),
         }
         if suppress_stdout:
             kwargs["callback_handler"] = None
@@ -272,6 +281,42 @@ class StrandsAgentService:
         if getattr(account, "metadata", {}).get("provider") == "gmail" and not self._allow_gmail:
             raise PermissionError("Live Bedrock use with Gmail content requires explicit consent")
 
+        normalized_greeting = user_input.strip().lower().strip("!.?, ")
+        if normalized_greeting in {
+            "hi", "hello", "hey", "hi there", "hello there",
+            "good morning", "good afternoon", "good evening",
+            "how are you", "thanks", "thank you",
+        }:
+            greeting_reply = (
+                "You're welcome! Let me know if you need anything else."
+                if normalized_greeting in {"thanks", "thank you"}
+                else "Hello! How can I help you today? You can ask me about your emails, tasks, or anything else."
+            )
+            user_msg = self._sessions.add_message(
+                user_id=user_id, account_id=account_id, session_id=session_id,
+                role=MessageRole.USER, content=user_input,
+            )
+            yield AgentEvent(event="delta", data={"text": greeting_reply})
+            assistant = self._sessions.add_message(
+                user_id=user_id, account_id=account_id, session_id=session_id,
+                role=MessageRole.ASSISTANT, content=greeting_reply,
+                metadata={"sources": [], "fast_greeting": True},
+            )
+            elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+            yield AgentEvent(event="done", data={
+                "user_message": user_msg.model_dump(mode="json"),
+                "assistant_message": assistant.model_dump(mode="json"),
+                "sources": [],
+                "memory_provider": scope.provider_name,
+                "namespace_key": scope.namespace_key,
+                "agent_provider": self.provider_name,
+                "agent_mode": "fast_greeting",
+                "delta_count": 1,
+                "ttft_ms": elapsed_ms,
+                "total_ms": elapsed_ms,
+            })
+            return
+
         email_or_memory_terms = (
             "email", "emails", "mail", "mails", "inbox", "gmail", "thread", "threads",
             "attachment", "attachments", "sender", "subject", "reply", "replied", "sent",
@@ -315,13 +360,16 @@ class StrandsAgentService:
             event="status",
             data={"stage": "llm_inference_started", "agent_provider": self.provider_name, "stream_mode": "upstream_bedrock"},
         )
-        prompt = "Relevant account memories:\n" + "\n".join(x.record.content for x in recalled)
-        if hits:
-            prompt += "\n\nMatching local emails:\n" + "\n".join(
-                f"id={m.email_id} subject={m.subject} from={m.sender} date={m.sent_at}\n{m.body_text[:1500]}"
-                for m in hits
-            )
-        prompt += "\n\nUser request:\n" + user_input
+        if wants_email_context or hits or recalled:
+            prompt = "Relevant account memories:\n" + "\n".join(x.record.content for x in recalled)
+            if hits:
+                prompt += "\n\nMatching local emails:\n" + "\n".join(
+                    f"id={m.email_id} subject={m.subject} from={m.sender} date={m.sent_at}\n{m.body_text[:1500]}"
+                    for m in hits
+                )
+            prompt += "\n\nUser request:\n" + user_input
+        else:
+            prompt = user_input
 
         user_msg = self._sessions.add_message(
             user_id=user_id, account_id=account_id, session_id=session_id,
@@ -329,7 +377,13 @@ class StrandsAgentService:
         )
 
         tool_hits: list[Any] = []
-        agent = self._agent(user_id, account_id, collected_hits=tool_hits, suppress_stdout=True)
+        agent = self._agent(
+            user_id,
+            account_id,
+            collected_hits=tool_hits,
+            suppress_stdout=True,
+            include_tools=wants_email_context or bool(hits) or bool(recalled),
+        )
         stream_fn = getattr(agent, "stream_async", None)
         if stream_fn is None:
             # Test-double fallback when a custom agent_factory does not implement stream_async.
