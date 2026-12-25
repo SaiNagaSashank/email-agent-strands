@@ -151,6 +151,7 @@ export const api = {
         }),
       },
       { accessToken },
+      300_000,
     ),
   removeAccount: (
     accessToken: string,
@@ -179,12 +180,14 @@ export const api = {
       `/api/v1/accounts/${accountId}/archive`,
       { method: "POST" },
       { accessToken },
+      300_000,
     ),
   restoreSnapshot: (accessToken: string, snapshotId: string) =>
     request<{ snapshot: WorkspaceSnapshot; account: ConnectedAccount; bedrock_gmail_authorized: boolean }>(
       `/api/v1/accounts/snapshots/${snapshotId}/restore`,
       { method: "POST" },
       { accessToken },
+      300_000,
     ),
   deleteSnapshot: (accessToken: string, snapshotId: string, confirmDelete: boolean) =>
     request<{ snapshot_id: string; deleted: boolean }>(
@@ -239,6 +242,7 @@ export const api = {
         }),
       },
       { accessToken },
+      300_000,
     ),
   getGmailStatus: (accessToken: string, accountId: string) =>
     request<{ account_id: string; gmail_oauth_configured: boolean; authorization_status: string }>(
