@@ -6,7 +6,7 @@ Cached account and inbox reads use short SQLite sessions and never acquire the p
 
 The launcher uses SQLite WAL and ensures the two mailbox activity indexes exist on databases originally provisioned with `create_all`. Migration `0006_cached_mail_indexes` also persists the same indexes for databases managed with Alembic. No manual change to the existing demonstration database is required before integration.
 
-Email synchronization through the UI now wakes the existing scheduler. Indexing uses a short batch with the existing task-owned workspace fence and holds that fence until worker and ledger writes have finished. A busy provider can still delay provider-backed operations or account maintenance. Ordinary cached reads do not wait for it.
+Email synchronization through the UI now wakes the existing scheduler. Pause persists immediately and lets a current indexing batch finish safely. Account maintenance still drains the scheduler before it changes the workspace. Indexing uses a short batch with the existing task-owned workspace fence and holds that fence until worker and ledger writes have finished. A busy provider can still delay provider-backed operations or account maintenance. Ordinary cached reads do not wait for it.
 
 Gmail OAuth does not grant AI consent. A valid browser session can renew for the same user. An expired or missing local credential cannot claim an existing mailbox based on account size. Users with an already expired legacy application session require an authenticated recovery path. Gmail OAuth alone does not silently merge or transfer local ownership.
 

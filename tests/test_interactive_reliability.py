@@ -10,7 +10,9 @@ from app.api.deps import AppContainer, read_account_scope
 from app.api.main import create_app
 from app.api.routes.providers import ProviderObservations
 from app.db.base import finish_db_operation
+from app.db.repositories import EmailRepository
 from app.errors import ScopeIsolationError
+from app.models.email import EmailSyncCheckpoint
 
 
 def test_live_startup_serves_health_before_provider_initialization(test_settings, monkeypatch) -> None:
@@ -131,3 +133,42 @@ def test_session_renewal_requires_authentication_and_keeps_identity(client) -> N
     assert renewed.status_code == 200
     assert renewed.json()["user_id"] == user["user_id"]
     assert renewed.json()["access_token"] != user["access_token"]
+
+
+def test_sync_pause_acknowledges_while_current_indexing_drains(client) -> None:
+    user = client.post("/api/v1/users", json={"display_name": "Pause exercise"}).json()
+    auth = {"Authorization": f"Bearer {user['access_token']}"}
+    account = client.post("/api/v1/accounts", headers=auth, json={
+        "display_label": "Synthetic inbox", "provider": "mock_gmail", "memory_provider": "mock_cognee",
+    }).json()
+    scheduler = client.app.state.container.sync_scheduler
+    key = (user["user_id"], account["account_id"])
+    started = threading.Event()
+    release = threading.Event()
+
+    async def index() -> None:
+        scheduler._index_tasks[key] = asyncio.current_task()
+        started.set()
+        try:
+            await asyncio.to_thread(release.wait, 3)
+        finally:
+            scheduler._index_tasks.pop(key, None)
+
+    task = client.portal.start_task_soon(index)
+    try:
+        assert started.wait(3)
+        response = client.post("/api/v1/email/sync/pause", headers={**auth, "X-Account-Id": key[1]})
+        assert response.status_code == 200
+        assert response.json()["checkpoint"]["paused"] is True
+        assert not task.done()
+        c = client.app.state.container
+        with c.db.session() as db:
+            checkpoint = EmailRepository().upsert_checkpoint(db, EmailSyncCheckpoint(
+                user_id=key[0], account_id=key[1], provider="mock_gmail",
+                emails_synced=10, status="in_progress", paused=False,
+            ), preserve_pause=True)
+        assert checkpoint.paused is True
+        assert checkpoint.status == "paused"
+    finally:
+        release.set()
+        task.result(timeout=3)

@@ -106,6 +106,7 @@ class EmailSyncService:
         batch_size: int | None = None,
         job_id: str | None = None,
         ingest_memories: bool = True,
+        respect_pause: bool = False,
     ) -> EmailSyncCheckpoint:
         """Run progressive/incremental sync strictly for ``(user_id, account_id)``.
 
@@ -119,6 +120,7 @@ class EmailSyncService:
                 batch_size=batch_size,
                 job_id=job_id,
                 ingest_memories=ingest_memories,
+                respect_pause=respect_pause,
             )
 
     async def _sync_account_locked(
@@ -129,6 +131,7 @@ class EmailSyncService:
         batch_size: int | None = None,
         job_id: str | None = None,
         ingest_memories: bool = True,
+        respect_pause: bool = False,
     ) -> EmailSyncCheckpoint:
         with self._db.session() as db:
             provider = self._require_active_account(db, user_id=user_id, account_id=account_id)
@@ -196,6 +199,12 @@ class EmailSyncService:
                 account = self._accounts.get_scoped(db, user_id=user_id, account_id=account_id)
                 if account is None or account.status != AccountStatus.ACTIVE:
                     raise ConflictError("Account is no longer active; stale sync write aborted")
+                if respect_pause:
+                    current = self._repo.get_checkpoint_scoped(
+                        db, user_id=user_id, account_id=account_id, provider=provider,
+                    )
+                    if current is not None and current.paused:
+                        return current
                 if job_id is not None:
                     job = self._jobs.get_scoped(db, user_id=user_id, account_id=account_id, job_id=job_id)
                     if job is None or job.status == JobStatus.CANCELLED:
@@ -302,6 +311,7 @@ class EmailSyncService:
                         emails_synced=total_synced,
                         last_synced_at=utc_now(),
                     ),
+                    preserve_pause=respect_pause,
                 )
 
         if self._workspace is not None and lease is not None:

@@ -175,14 +175,20 @@ class SyncScheduler:
         return self._email_sync.get_sync_checkpoint(user_id=user_id, account_id=account_id)
 
     async def pause(self, *, user_id: str, account_id: str) -> EmailSyncCheckpoint | None:
+        """Pause and drain before a workspace lifecycle transition."""
+        checkpoint = self.request_pause(user_id=user_id, account_id=account_id)
         key = (user_id, account_id)
-        for task in (self._tasks.pop(key, None), self._index_tasks.pop(key, None)):
+        for task in (self._tasks.get(key), self._index_tasks.get(key)):
             if task is not None and not task.done():
                 task.cancel()
                 try:
                     await task
                 except asyncio.CancelledError:
                     pass
+        return checkpoint
+
+    def request_pause(self, *, user_id: str, account_id: str) -> EmailSyncCheckpoint | None:
+        """Acknowledge the requested pause without interrupting a storage write."""
         with self._db.session() as db:
             acct = self._accounts.get_scoped(db, user_id=user_id, account_id=account_id)
             if acct is None:
@@ -199,7 +205,11 @@ class SyncScheduler:
             else:
                 chk.paused = True
                 chk.status = "paused"
-            return self._repo.upsert_checkpoint(db, chk)
+            checkpoint = self._repo.upsert_checkpoint(db, chk)
+        event = self._wake_events.get((user_id, account_id))
+        if event is not None:
+            event.set()
+        return checkpoint
 
     async def resume(self, *, user_id: str, account_id: str) -> EmailSyncCheckpoint | None:
         return await self.trigger_now(user_id=user_id, account_id=account_id)
@@ -260,7 +270,10 @@ class SyncScheduler:
                         account_id=account_id,
                         batch_size=self._batch_size,
                         ingest_memories=False,
+                        respect_pause=True,
                     )
+                    if checkpoint.paused:
+                        break
                     if checkpoint.consecutive_failures > 0 or checkpoint.next_retry_at is not None:
                         with self._db.session() as db:
                             checkpoint.consecutive_failures = 0
@@ -364,6 +377,9 @@ class SyncScheduler:
 
     async def _index_missing_memories_step(self, *, user_id: str, account_id: str) -> None:
         if self._ingestor is None or self._memory_registry is None:
+            return
+        checkpoint = self._email_sync.get_sync_checkpoint(user_id=user_id, account_id=account_id)
+        if checkpoint is not None and checkpoint.paused:
             return
         try:
             await self._email_sync.backfill_provider(

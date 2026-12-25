@@ -929,7 +929,7 @@ class EmailRepository:
         return _to_email_attachment(row) if row else None
 
     def upsert_checkpoint(
-        self, db: Session, checkpoint: EmailSyncCheckpoint
+        self, db: Session, checkpoint: EmailSyncCheckpoint, *, preserve_pause: bool = False,
     ) -> EmailSyncCheckpoint:
         stmt = select(EmailSyncCheckpointORM).where(
             EmailSyncCheckpointORM.user_id == checkpoint.user_id,
@@ -968,8 +968,10 @@ class EmailRepository:
             row.pending_emails = checkpoint.pending_emails
             row.failed_count = checkpoint.failed_count
             row.coverage_label = checkpoint.coverage_label
-            row.status = checkpoint.status
-            row.paused = checkpoint.paused
+            if not preserve_pause or not row.paused:
+                row.status = checkpoint.status
+            if not preserve_pause:
+                row.paused = checkpoint.paused
             row.consecutive_failures = checkpoint.consecutive_failures
             row.next_retry_at = checkpoint.next_retry_at
             row.emails_synced = checkpoint.emails_synced
@@ -977,6 +979,8 @@ class EmailRepository:
             row.error_summary = checkpoint.error_summary
             row.updated_at = utc_now()
         db.flush()
+        if preserve_pause:
+            db.refresh(row)
         return _to_checkpoint(row)
 
     def get_checkpoint_scoped(

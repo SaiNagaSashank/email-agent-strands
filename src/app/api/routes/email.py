@@ -382,7 +382,7 @@ async def pause_account_sync(
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
     user_id, account_id = scope
-    checkpoint = await container.sync_scheduler.pause(user_id=user_id, account_id=account_id)
+    checkpoint = container.sync_scheduler.request_pause(user_id=user_id, account_id=account_id)
     return {
         "account_id": account_id,
         "checkpoint": checkpoint.model_dump(mode="json") if checkpoint else None,
