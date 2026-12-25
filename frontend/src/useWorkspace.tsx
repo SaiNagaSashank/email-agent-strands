@@ -309,12 +309,14 @@ export function useWorkspace(page: string) {
           // Immediately strip code/state and redirect away from /oauth/gmail/callback
           // so refreshes/StrictMode never replay single-use state tokens.
           window.history.replaceState({}, "", "/");
+          setArchiveBusy("Connecting & restoring workspace");
           try {
             const cb = await api.completeGmailCallback(
               token,
               oauthCode,
               oauthState,
             );
+            setArchiveBusy(null);
             if (cancelled) return;
             if (
               cb.status === "confirmation_required" &&
@@ -360,6 +362,7 @@ export function useWorkspace(page: string) {
             }
           } catch (cbErr) {
             if (!cancelled) {
+              setArchiveBusy(null);
               setErrorMsg(
                 cbErr instanceof Error
                   ? cbErr.message

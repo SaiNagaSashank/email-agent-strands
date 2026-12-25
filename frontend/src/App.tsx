@@ -233,20 +233,22 @@ export function App() {
                 <p>{w.errorMsg ? "The application is available, but the account session could not be restored." : "Checking for an existing account session. The rest of the app is available while this completes."}</p>
               </section>
             ) : current === "AI Assistant" && !a ? (
-              <section className="connect-splash">
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "center", minHeight: "70vh", width: "100%" }}>
+              <section className="connect-splash" style={{ textAlign: "center", margin: "0 auto", display: "flex", flexDirection: "column", alignItems: "center" }}>
                 <div className="connect-splash-icon"><Sparkles /></div>
                 <p className="eyebrow">YOUR EMAIL WORKSPACE</p>
                 <h1>Connect Gmail to get started</h1>
                 <p>Connect a Gmail account to sync your inbox and use the assistant, tasks, and account memories.</p>
                 {w.gmailConfigured === false && <p className="connect-config-error" role="alert">Gmail authorization is not configured on this backend. Check Settings &amp; Health.</p>}
                 {w.gmailConfigured === null && <p className="connect-config-pending">Checking Gmail authorization availability…</p>}
-                <div className="row">
+                <div className="row" style={{ justifyContent: "center" }}>
                   <button className="primary" disabled={!w.accessToken || w.gmailConfigured === false || w.accountActionBusy} onClick={w.handleConnectGmail}>
                     {!w.accessToken ? "Preparing account…" : w.accountActionBusy ? "Starting connection…" : "Connect Gmail"}
                   </button>
                   <button onClick={() => visit("Settings")}>Manage accounts</button>
                 </div>
               </section>
+              </div>
             ) :
             current === "AI Assistant" && a ? (
               <div className="home scroll">
