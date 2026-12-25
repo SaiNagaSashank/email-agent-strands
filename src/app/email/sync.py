@@ -9,7 +9,7 @@ import time
 from sqlalchemy import func, select
 
 from app.auth.workspace import WorkspaceCoordinator, WorkspaceLease
-from app.db.base import DatabaseManager, finish_db_write
+from app.db.base import DatabaseManager, finish_db_operation
 from app.db.orm import EmailMessageORM
 from app.db.repositories import AccountRepository, BackgroundJobRepository, EmailRepository
 from app.email.base import EmailConnector
@@ -305,9 +305,9 @@ class EmailSyncService:
                 )
 
         if self._workspace is not None and lease is not None:
-            checkpoint = await self._workspace.run_fenced_write(lease, lambda: finish_db_write(_persist_sync_batch))
+            checkpoint = await self._workspace.run_fenced_write(lease, lambda: finish_db_operation(_persist_sync_batch))
         else:
-            checkpoint = await finish_db_write(_persist_sync_batch)
+            checkpoint = await finish_db_operation(_persist_sync_batch)
 
         # Progressive memory + object storage ingestion for newly synced batch (optional so raw sync stays fast)
         if ingest_memories and self._ingestor is not None and self._memory_registry is not None and threads_batch:

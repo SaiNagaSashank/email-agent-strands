@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from threading import RLock
 from typing import Any, TypeVar
 
 from sqlalchemy import Engine, create_engine, event
@@ -25,6 +26,9 @@ class DatabaseManager:
         self.database_url = database_url
         self.is_sqlite = database_url.startswith("sqlite")
         self.engine: Engine = self._build_engine(database_url)
+        # In-memory SQLite uses one connection for every thread. Serialize its
+        # transactions and disposal. File-backed SQLite keeps independent WAL connections.
+        self._connection_guard = RLock() if isinstance(self.engine.pool, StaticPool) else nullcontext()
         self._session_factory = sessionmaker(
             bind=self.engine,
             autoflush=False,
@@ -76,32 +80,34 @@ class DatabaseManager:
     @contextmanager
     def session(self) -> Iterator[Session]:
         """Yield a transactional SQLAlchemy session."""
-        db_session = self._session_factory()
-        try:
-            yield db_session
-            db_session.commit()
-        except Exception:
-            db_session.rollback()
-            raise
-        finally:
-            db_session.close()
+        with self._connection_guard:
+            db_session = self._session_factory()
+            try:
+                yield db_session
+                db_session.commit()
+            except Exception:
+                db_session.rollback()
+                raise
+            finally:
+                db_session.close()
 
     def ping(self) -> bool:
         """Verify database connectivity."""
-        with self.engine.connect() as conn:
+        with self._connection_guard, self.engine.connect() as conn:
             conn.exec_driver_sql("SELECT 1")
         return True
 
     def dispose(self) -> None:
         """Dispose pooled connections cleanly."""
-        self.engine.dispose()
+        with self._connection_guard:
+            self.engine.dispose()
 
 
 T = TypeVar("T")
 
 
-async def finish_db_write(write: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
-    """Keep the caller's workspace lease until the SQLite thread has finished."""
+async def finish_db_operation(write: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+    """Wait for an SQLite operation even if the async caller is cancelled."""
     task = asyncio.create_task(asyncio.to_thread(write, *args, **kwargs))
     cancelled = False
     while not task.done():

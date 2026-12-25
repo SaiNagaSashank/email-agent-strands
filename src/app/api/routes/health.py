@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 import subprocess
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Response, status
 
 from app.api.deps import AppContainer, get_container
+from app.db.base import finish_db_operation
 
 router = APIRouter(tags=["health"])
 
@@ -54,7 +54,7 @@ async def readiness(
     db_ok = True
     db_error: str | None = None
     try:
-        await asyncio.to_thread(container.db.ping)
+        await finish_db_operation(container.db.ping)
     except Exception:
         db_ok = False
         db_error = "database_unreachable"

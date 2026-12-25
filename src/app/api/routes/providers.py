@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends
 
 from app.api.deps import AppContainer, get_container
+from app.db.base import finish_db_operation
 from app.integrations.live.worker import CogneeSubprocessProvider
 
 router = APIRouter(prefix="/api/v1/providers", tags=["providers"])
@@ -67,7 +68,9 @@ class ProviderObservations:
             return
         async with c.workspace._gate:
             try:
-                self.recovery_required = await asyncio.to_thread(c.workspace.provider_recovery_required)
+                # Lifespan shutdown disposes SQLite after this observer stops.
+                # Cancelling to_thread alone can leave its query using the connection.
+                self.recovery_required = await finish_db_operation(c.workspace.provider_recovery_required)
             except Exception:
                 self.recovery_required = True
             if self.recovery_required:

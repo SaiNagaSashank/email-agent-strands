@@ -8,7 +8,8 @@ from fastapi.testclient import TestClient
 
 from app.api.deps import AppContainer, read_account_scope
 from app.api.main import create_app
-from app.db.base import finish_db_write
+from app.api.routes.providers import ProviderObservations
+from app.db.base import finish_db_operation
 from app.errors import ScopeIsolationError
 
 
@@ -81,7 +82,7 @@ async def test_cancelled_database_writer_finishes_before_cancellation_is_visible
         if release.wait(3):
             finished.set()
 
-    task = asyncio.create_task(finish_db_write(write))
+    task = asyncio.create_task(finish_db_operation(write))
     try:
         assert await asyncio.to_thread(started.wait, 3)
         task.cancel()
@@ -92,6 +93,35 @@ async def test_cancelled_database_writer_finishes_before_cancellation_is_visible
     with pytest.raises(asyncio.CancelledError):
         await task
     assert finished.is_set()
+
+
+@pytest.mark.asyncio
+async def test_observer_shutdown_waits_for_its_database_connection(container, monkeypatch) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    stopped = threading.Event()
+    original = container.workspace.provider_recovery_required
+
+    def held_read():
+        started.set()
+        assert release.wait(3)
+        try:
+            return original()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(container.workspace, "provider_recovery_required", held_read)
+    observations = ProviderObservations(container)
+    observations.task = asyncio.create_task(observations.observe_memory(0))
+    try:
+        assert await asyncio.to_thread(started.wait, 3)
+        shutdown = asyncio.create_task(observations.stop())
+        finished, _ = await asyncio.wait({shutdown}, timeout=0.1)
+        assert not finished
+    finally:
+        release.set()
+    await shutdown
+    assert stopped.is_set()
 
 
 def test_session_renewal_requires_authentication_and_keeps_identity(client) -> None:
