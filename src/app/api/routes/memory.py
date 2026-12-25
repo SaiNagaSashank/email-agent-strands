@@ -42,7 +42,7 @@ async def switch_provider(
 
 
 @router.get("/namespaces")
-async def list_namespaces(
+def list_namespaces(
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
 ) -> list[dict[str, object]]:
@@ -57,7 +57,7 @@ async def list_namespaces(
 
 
 @router.get("/sync-status")
-async def list_sync_statuses(
+def list_sync_statuses(
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
 ) -> list[dict[str, object]]:
@@ -83,7 +83,7 @@ async def get_ingestion_coverage(
 
 
 @router.get("/metrics")
-async def get_ingestion_metrics(
+def get_ingestion_metrics(
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:

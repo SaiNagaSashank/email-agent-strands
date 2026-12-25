@@ -10,7 +10,7 @@ router = APIRouter(prefix="/api/v1/jobs", tags=["jobs"])
 
 
 @router.get("")
-async def list_jobs(
+def list_jobs(
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
 ) -> list[dict[str, object]]:
@@ -22,7 +22,7 @@ async def list_jobs(
 
 
 @router.get("/{job_id}")
-async def get_job(
+def get_job(
     job_id: str,
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),

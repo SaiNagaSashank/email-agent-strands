@@ -120,12 +120,18 @@ async def browser_check(client, chrome: Path, url: str, session, root: Path) -> 
                     await asyncio.sleep(0.1)
                 raise AssertionError(f"Expected browser state did not appear: {expression}")
 
+            session_storage = "localStorage.setItem('strands_auth_session', " + json.dumps(json.dumps(session)) + ")"
+            await call("Page.enable")
             await call("Page.addScriptToEvaluateOnNewDocument", source=(
-                "if (location.protocol === 'http:') localStorage.setItem('strands_auth_session', "
-                + json.dumps(json.dumps(session)) + ");"
+                "if (location.protocol === 'http:') " + session_storage + ";"
             ))
             start = time.perf_counter()
             await call("Page.navigate", url=url)
+            await wait_for("location.protocol === 'http:'")
+            expected_identity = json.dumps(session["user"]["user_id"])
+            if not await evaluate("JSON.parse(localStorage.getItem('strands_auth_session') || '{}').user?.user_id === " + expected_identity):
+                await evaluate(session_storage)
+                await call("Page.reload", ignoreCache=True)
             await wait_for("document.body?.innerText.includes('Reliability mailbox')")
             startup = 1000 * (time.perf_counter() - start)
             await evaluate("Array.from(document.querySelectorAll('nav button')).find(b => b.textContent.trim() === 'Inbox')?.click()")
@@ -240,21 +246,29 @@ async def exercise(args: argparse.Namespace) -> None:
                 raise AssertionError("No live Cognee indexing RPC was observed")
             samples = {label: [] for label in routes}
             during_index = 0
+            index_browser_root = root / "browser-during-index"
+            index_browser_root.mkdir()
             browser = asyncio.create_task(browser_check(client, args.chrome, frontend_url, {
                 "user": user.model_dump(mode="json"), "accessToken": token, "renewedAt": int(time.time() * 1000),
-            }, root)) if args.chrome else None
+            }, index_browser_root)) if args.chrome else None
             for _ in range(25):
                 if not index.done():
                     during_index += 1
                 await sample(samples)
             metrics = p95(samples)
             report = {"phase": "live_index", "messages": args.messages, "samples_per_route": 25, "rounds_during_indexing": during_index, "p95_ms": metrics,
-                      "browser": await browser if browser else None}
+                      "browser": None}
             support.print_result(report)
+            if browser:
+                try:
+                    report["browser"] = await browser
+                except (AssertionError, TimeoutError) as exc:
+                    report["browser"] = {"error": type(exc).__name__, "detail": str(exc)}
             report["index"] = await index
             support.print_result(report)
             assert report["index"]["processed"] == 1
             assert all(metrics[label] < 1000 for label in ("inbox", "search", "providers"))
+            assert not args.chrome or (report["browser"] and "error" not in report["browser"])
     finally:
         if vite:
             vite.terminate()

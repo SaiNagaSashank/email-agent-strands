@@ -52,7 +52,7 @@ def resume_demo_session(
 
 
 @router.get("/auth/me")
-async def auth_me(
+def auth_me(
     user_id: str = Depends(require_user_id),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
@@ -60,7 +60,7 @@ async def auth_me(
 
 
 @router.get("/auth/bedrock-consent")
-async def get_bedrock_consent(
+def get_bedrock_consent(
     user_id: str = Depends(require_user_id),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
@@ -204,7 +204,7 @@ async def clear_account_data(
 
 
 @router.get("/accounts/workspace-status")
-async def get_workspace_status(
+def get_workspace_status(
     user_id: str = Depends(require_user_id),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
@@ -212,7 +212,7 @@ async def get_workspace_status(
 
 
 @router.get("/accounts/snapshots")
-async def list_workspace_snapshots(
+def list_workspace_snapshots(
     account_id: str | None = Query(default=None),
     user_id: str = Depends(require_user_id),
     container: AppContainer = Depends(get_container),

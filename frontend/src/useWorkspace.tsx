@@ -208,15 +208,19 @@ export function useWorkspace() {
         setCheckpoint(result.checkpoint);
         setSchedulerStatus(result.scheduler || null);
       }),
-      load("Jobs", api.listJobs(token, accountId), setJobs),
-      load("Memory indexing", api.getMemoryCoverage(token, accountId), setIngestionCoverage),
       load("Gmail authorization", api.getGmailStatus(token, accountId), (result) => setGmailAuthStatus(result.authorization_status)),
     ];
-    if (includeHistory) reads.push(
-      load("Conversation history", api.listSessions(token, accountId), setSessions),
+    if (includeHistory) reads.push(load("Conversation history", api.listSessions(token, accountId), setSessions));
+    await Promise.all(reads);
+    if (epoch.current !== rev) return;
+    const secondary = [
+      load("Memory indexing", api.getMemoryCoverage(token, accountId), setIngestionCoverage),
+    ];
+    if (includeHistory) secondary.push(
+      load("Jobs", api.listJobs(token, accountId), setJobs),
       load("Memory synchronization", api.listMemorySyncStatus(token, accountId), setMemorySync),
     );
-    await Promise.all(reads);
+    await Promise.all(secondary);
   }, []);
 
   const loadAccountScope = useCallback(async (token: string, account: ConnectedAccount) => {

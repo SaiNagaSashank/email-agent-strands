@@ -115,7 +115,7 @@ async def add_message(
 
 
 @router.get("/{session_id}/messages")
-async def list_messages(
+def list_messages(
     session_id: str,
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
