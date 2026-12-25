@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+from contextlib import asynccontextmanager
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -39,11 +40,33 @@ class WorkspaceCoordinator:
     def __init__(self, db: DatabaseManager) -> None:
         self._db = db
         self._gate = asyncio.Lock()
+        self.lifecycle_epoch = 0
+        self.lifecycle_active = False
         self._owner_task: asyncio.Task[Any] | None = None
         self._owner_lease: tuple[str, str, int] | None = None
         self._held_owner: contextvars.ContextVar[
             tuple[asyncio.Task[Any], tuple[str, str, int]] | None
         ] = contextvars.ContextVar("workspace_held_owner", default=None)
+
+    def provider_recovery_required(self) -> bool:
+        from sqlalchemy import select
+
+        with self._db.session() as db:
+            return db.execute(select(WorkspaceLeaseORM.user_id).where(
+                (WorkspaceLeaseORM.workspace_state.in_(("archiving", "restoring", "failed")))
+                | (WorkspaceLeaseORM.pending_reset_account_id.is_not(None))
+            ).limit(1)).first() is not None
+
+    @asynccontextmanager
+    async def lifecycle_barrier(self):
+        async with self._gate:
+            self.lifecycle_epoch += 1
+            self.lifecycle_active = True
+            try:
+                yield
+            finally:
+                self.lifecycle_active = False
+                self.lifecycle_epoch += 1
 
     def _get_or_create_row(self, db: object, user_id: str) -> WorkspaceLeaseORM:
         row = db.get(WorkspaceLeaseORM, user_id)  # type: ignore[attr-defined]
@@ -180,7 +203,7 @@ class WorkspaceCoordinator:
         cleanup_fn: Callable[[str], Awaitable[None]],
     ) -> str | None:
         """Recover an incomplete reset left in ``pending_reset_account_id`` (fail closed)."""
-        async with self._gate:
+        async with self.lifecycle_barrier():
             with self._db.session() as db:
                 row = db.get(WorkspaceLeaseORM, user_id)
                 pending = row.pending_reset_account_id if row else None
@@ -202,6 +225,9 @@ class WorkspaceCoordinator:
                 raise ConflictError(
                     "Previous workspace cleanup is incomplete; resolve cleanup before activating."
                 )
+            if row.workspace_state in ("archiving", "restoring", "failed"):
+                raise ConflictError("Workspace recovery must complete before activation.")
+            row.workspace_state = "active"
             row.active_account_id = account_id
             row.pending_reset_account_id = None
             row.generation += 1
@@ -217,7 +243,7 @@ class WorkspaceCoordinator:
         cleanup_fn: Callable[[], Awaitable[None]],
     ) -> WorkspaceLease | None:
         """Hold serialized barrier, mark pending reset, run cleanup, and activate new account."""
-        async with self._gate:
+        async with self.lifecycle_barrier():
             with self._db.session() as db:
                 row = self._get_or_create_row(db, user_id)
                 row.generation += 1

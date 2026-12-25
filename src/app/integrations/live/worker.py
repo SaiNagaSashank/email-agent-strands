@@ -219,8 +219,12 @@ class CogneeSubprocessProvider(MemoryProvider):
         return self._state
 
     @property
+    def rpc_busy(self) -> bool:
+        return self._inflight > 0
+
+    @property
     def worker_pid(self) -> int | None:
-        return self._worker_pid
+        return self._process.pid if self._process is not None and self._process.returncode is None else None
 
     def _terminate_sync(self) -> None:
         proc = self._process
@@ -295,7 +299,7 @@ class CogneeSubprocessProvider(MemoryProvider):
             self._state = ManagedProviderState.READY
             self._epoch += 1
             logger.info("cognee_worker_started", pid=proc.pid, epoch=self._epoch)
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             self._state = ManagedProviderState.FAILED
             await self._force_stop_locked()
             raise
@@ -437,30 +441,48 @@ class CogneeSubprocessProvider(MemoryProvider):
                 if proc is None or proc.returncode is not None or proc.stdin is None or proc.stdout is None:
                     raise RetryableMemoryProviderError("Cognee worker process is not running")
 
-                req_id = new_id("rpc")
-                wire = json.dumps({"id": req_id, "op": op, **payload}) + "\n"
-                proc.stdin.write(wire.encode("utf-8"))
-                await proc.stdin.drain()
-                deadline = asyncio.get_running_loop().time() + call_timeout
-                while True:
-                    remaining = deadline - asyncio.get_running_loop().time()
-                    if remaining <= 0:
-                        raise asyncio.TimeoutError()
-                    raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=remaining)
-                    if not raw_line:
-                        self._state = ManagedProviderState.FAILED
-                        raise RetryableMemoryProviderError(
-                            f"Cognee worker closed pipe unexpectedly (code={proc.returncode})"
-                        )
-                    resp = json.loads(raw_line.decode("utf-8"))
-                    if resp.get("id") == req_id:
-                        break
-                    logger.warning(
-                        "cognee_worker_discarded_stale_rpc_response",
-                        expected_id=req_id,
-                        received_id=resp.get("id"),
-                        op=op,
-                    )
+                if scope is not None and self._current_generation(scope) != gen_before:
+                    raise ScopeIsolationError("Workspace generation changed before Cognee operation")
+
+                async def exchange():
+                    req_id = new_id("rpc")
+                    wire = json.dumps({"id": req_id, "op": op, **payload}) + "\n"
+                    proc.stdin.write(wire.encode("utf-8"))
+                    await proc.stdin.drain()
+                    while True:
+                        raw_line = await proc.stdout.readline()
+                        if not raw_line:
+                            self._state = ManagedProviderState.FAILED
+                            raise RetryableMemoryProviderError("Cognee worker closed its response pipe")
+                        response = json.loads(raw_line.decode("utf-8"))
+                        if response.get("id") == req_id:
+                            return response
+
+                # Once sent, cancellation cannot release the RPC or workspace
+                # fence while the worker could still be writing.
+                pending = asyncio.create_task(asyncio.wait_for(exchange(), timeout=call_timeout))
+                cancelled = False
+                try:
+                    while True:
+                        try:
+                            resp = await asyncio.shield(pending)
+                            break
+                        except asyncio.CancelledError:
+                            if pending.cancelled():
+                                self._state = ManagedProviderState.FAILED
+                                self._epoch += 1
+                                await self._force_stop_locked()
+                                raise
+                            cancelled = True
+                except (asyncio.TimeoutError, OSError, ValueError, RetryableMemoryProviderError):
+                    self._state = ManagedProviderState.FAILED
+                    self._epoch += 1
+                    # The RPC gate owns the process currently executing this
+                    # operation. Close may be waiting for us under lifecycle_lock.
+                    await self._force_stop_locked()
+                    raise
+                if cancelled:
+                    raise asyncio.CancelledError
 
             if scope is not None and gen_before is not None:
                 gen_after = self._current_generation(scope)
@@ -477,11 +499,7 @@ class CogneeSubprocessProvider(MemoryProvider):
                 raise _reconstruct_error(resp.get("error") or {})
             return resp.get("result")
         except asyncio.TimeoutError as exc:
-            # Recycle hung worker so subsequent operations don't wedge on a stuck pipe.
             logger.error("cognee_worker_rpc_timeout", op=op, timeout=timeout or self._config.timeout)
-            self._state = ManagedProviderState.FAILED
-            async with self._lifecycle_lock:
-                await self._force_stop_locked()
             raise RetryableMemoryProviderError(f"Cognee worker timed out during {op}") from exc
         finally:
             self._inflight -= 1

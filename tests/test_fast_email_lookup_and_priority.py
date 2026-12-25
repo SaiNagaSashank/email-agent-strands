@@ -128,8 +128,7 @@ async def test_fast_lookup_bypasses_ingestion_backlog_and_distinguishes_sender_v
     )
 
     # Simulate an active background ingestion task holding memory provider busy
-    lease_a = container.workspace.get_lease(user_id=user.user_id)
-    assert lease_a is not None
+    lease_a = container.workspace.mark_active_account(user_id=user.user_id, account_id=acct_a.account_id)
     bg_busy = asyncio.create_task(asyncio.sleep(2.0))
     try:
         t0 = time.perf_counter()

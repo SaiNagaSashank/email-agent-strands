@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
+from typing import Any
 from dataclasses import dataclass
 
 from fastapi import Depends, Header, Request
@@ -64,6 +66,7 @@ class AppContainer:
     orchestrator: AgentOrchestrator
     tasks: Any
     sync_scheduler: Any
+    provider_observations: Any = None
 
     async def memory_health_checks(self) -> dict[str, MemoryHealthStatus]:
         """Serialize provider probes behind workspace replacement and fail closed.
@@ -163,6 +166,10 @@ class AppContainer:
                 ),
                 generation_fn=_generation_for,
             )
+            # Record ownership before starting. A failed or cancelled startup
+            # must still leave the managed process reachable for shutdown.
+            self.memory_registry.replace(cognee)
+            self.ingestor._providers["cognee"] = cognee
             await cognee.start()
 
         existing_mem0 = (
@@ -174,10 +181,16 @@ class AppContainer:
             close_mem0 = getattr(existing_mem0, "close", None)
             if close_mem0 is not None:
                 await close_mem0()
-        mem0 = Mem0MemoryProvider.from_env()
-        self.memory_registry.replace(cognee)
+        mem0_init = asyncio.create_task(asyncio.to_thread(Mem0MemoryProvider.from_env))
+        try:
+            mem0 = await asyncio.shield(mem0_init)
+        except asyncio.CancelledError:
+            # Constructing embedded Qdrant can acquire database handles. If
+            # shutdown races startup, close those handles before returning.
+            mem0 = await mem0_init
+            await mem0.close()
+            raise
         self.memory_registry.replace(mem0)
-        self.ingestor._providers["cognee"] = cognee
         self.ingestor._providers["mem0"] = mem0
         self.snapshots._reinit_providers_fn = self.initialize_live_providers
         self.snapshots.mark_provider_recovery_ready()
@@ -388,7 +401,7 @@ def build_container(settings: Settings) -> AppContainer:
     )
 
 
-def get_container(request: Request) -> AppContainer:
+async def get_container(request: Request) -> AppContainer:
     return request.app.state.container
 
 
@@ -403,25 +416,39 @@ def require_user_id(
     return user.user_id
 
 
+def assert_account_scope(container: AppContainer, user_id: str, account_id: str) -> int:
+    from app.errors import ScopeIsolationError
+    from app.models.account import AccountStatus
+
+    acct = container.accounts.get_account(user_id=user_id, account_id=account_id)
+    workspace = container.workspace.get_workspace_status(user_id=user_id)
+    if acct.status in (
+        AccountStatus.ARCHIVED, AccountStatus.ARCHIVING, AccountStatus.RESTORING,
+        AccountStatus.CLEARING, AccountStatus.FAILED,
+    ) or (acct.provider == "gmail" and (
+        workspace["workspace_state"] != "active"
+        or workspace["pending_reset_account_id"] is not None
+        or (workspace["active_account_id"] is not None and workspace["active_account_id"] != account_id)
+    )):
+        raise ScopeIsolationError("Account workspace is unavailable during maintenance")
+    return int(workspace["generation"])
+
+
+def read_account_scope(container: AppContainer, scope: tuple[str, str], read):
+    from app.errors import ScopeIsolationError
+
+    generation = assert_account_scope(container, *scope)
+    value = read()
+    if assert_account_scope(container, *scope) != generation:
+        raise ScopeIsolationError("Account workspace changed during the request")
+    return value
+
+
 def require_account_scope(
     user_id: str = Depends(require_user_id),
     x_account_id: str = Header(..., alias="X-Account-Id", min_length=1),
     container: AppContainer = Depends(get_container),
 ) -> tuple[str, str]:
-    from app.errors import ScopeIsolationError
-    from app.models.account import AccountStatus
-
     account_id = x_account_id.strip()
-    # Never trust a frontend-supplied account_id without verifying ownership.
-    acct = container.accounts.get_account(user_id=user_id, account_id=account_id)
-    if acct.status in (
-        AccountStatus.ARCHIVED,
-        AccountStatus.ARCHIVING,
-        AccountStatus.RESTORING,
-        AccountStatus.CLEARING,
-        AccountStatus.FAILED,
-    ):
-        raise ScopeIsolationError(
-            f"Account workspace is {acct.status.value} and cannot be accessed by the active agent."
-        )
+    assert_account_scope(container, user_id, account_id)
     return (user_id, account_id)

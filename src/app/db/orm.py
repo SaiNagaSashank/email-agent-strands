@@ -235,6 +235,7 @@ class EmailThreadORM(Base):
     __table_args__ = (
         UniqueConstraint("account_id", "external_thread_id", name="uq_email_threads_acct_ext"),
         Index("ix_email_threads_scope", "user_id", "account_id"),
+        Index("ix_email_threads_scope_last_msg", "user_id", "account_id", "last_message_at"),
     )
 
     thread_id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -262,6 +263,7 @@ class EmailMessageORM(Base):
     __table_args__ = (
         UniqueConstraint("account_id", "external_message_id", name="uq_email_messages_acct_ext"),
         Index("ix_email_messages_scope_thread", "user_id", "account_id", "thread_id"),
+        Index("ix_email_messages_scope_sent_at", "user_id", "account_id", "sent_at"),
     )
 
     email_id: Mapped[str] = mapped_column(String(64), primary_key=True)

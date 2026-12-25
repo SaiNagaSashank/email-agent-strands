@@ -86,8 +86,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ display_name: displayName, email }),
     }),
-  resumeDemoSession: () =>
-    request<User>("/api/v1/auth/resume-demo", { method: "POST" }),
+  resumeDemoSession: (accessToken: string) =>
+    request<User>("/api/v1/auth/resume-demo", { method: "POST" }, { accessToken }),
   listTasks: (accessToken: string, accountId: string) =>
     request<
       Array<{
@@ -265,17 +265,17 @@ export const api = {
   pauseSync: (accessToken: string, accountId: string) => request<{ checkpoint: EmailSyncCheckpoint | null; scheduler: SyncSchedulerStatus }>("/api/v1/email/sync/pause", { method: "POST" }, { accessToken, accountId }),
   resumeSync: (accessToken: string, accountId: string) => request<{ checkpoint: EmailSyncCheckpoint | null; scheduler: SyncSchedulerStatus }>("/api/v1/email/sync/resume", { method: "POST" }, { accessToken, accountId }),
   retrySync: (accessToken: string, accountId: string) => request<{ checkpoint: EmailSyncCheckpoint | null; scheduler: SyncSchedulerStatus }>("/api/v1/email/sync/retry", { method: "POST" }, { accessToken, accountId }),
-  listThreads: (accessToken: string, accountId: string) =>
-    request<EmailThread[]>("/api/v1/email/threads", {}, { accessToken, accountId }),
+  listThreads: (accessToken: string, accountId: string, offset = 0) =>
+    request<EmailThread[]>(`/api/v1/email/threads?limit=200&offset=${offset}`, {}, { accessToken, accountId }),
   getThreadDetail: (accessToken: string, accountId: string, threadId: string) =>
     request<{ thread: EmailThread; messages: EmailMessage[] }>(
       `/api/v1/email/threads/${threadId}`,
       {},
       { accessToken, accountId },
     ),
-  searchMessages: (accessToken: string, accountId: string, q: string) =>
+  searchMessages: (accessToken: string, accountId: string, q: string, filter: string, offset = 0) =>
     request<EmailMessage[]>(
-      `/api/v1/email/messages?q=${encodeURIComponent(q)}`,
+      `/api/v1/email/messages?q=${encodeURIComponent(q)}&unread=${filter === "Unread"}&with_attachments=${filter === "Attachments"}&offset=${offset}`,
       {},
       { accessToken, accountId },
     ),

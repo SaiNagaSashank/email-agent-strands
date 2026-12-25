@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import asyncio
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.engine import make_url
@@ -61,7 +62,16 @@ class DatabaseManager:
         """Create missing tables (used for local dev and isolated test DBs)."""
         from app.db import orm as _orm  # noqa: F401
 
+        if self.is_sqlite and self.engine.url.database not in (None, "", ":memory:"):
+            with self.engine.connect() as conn:
+                conn.exec_driver_sql("PRAGMA journal_mode=WAL").scalar()
         Base.metadata.create_all(bind=self.engine)
+        # create_all skips indexes on existing tables. The launcher can also use
+        # databases originally provisioned without Alembic.
+        for table in ("email_threads", "email_messages"):
+            for index in Base.metadata.tables[table].indexes:
+                if index.name in {"ix_email_threads_scope_last_msg", "ix_email_messages_scope_sent_at"}:
+                    index.create(bind=self.engine, checkfirst=True)
 
     @contextmanager
     def session(self) -> Iterator[Session]:
@@ -85,3 +95,25 @@ class DatabaseManager:
     def dispose(self) -> None:
         """Dispose pooled connections cleanly."""
         self.engine.dispose()
+
+
+T = TypeVar("T")
+
+
+async def finish_db_write(write: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+    """Keep the caller's workspace lease until the SQLite thread has finished."""
+    task = asyncio.create_task(asyncio.to_thread(write, *args, **kwargs))
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+        except Exception:
+            break
+    try:
+        result = task.result()
+    finally:
+        if cancelled:
+            raise asyncio.CancelledError
+    return result

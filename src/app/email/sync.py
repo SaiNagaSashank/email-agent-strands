@@ -8,8 +8,8 @@ import time
 
 from sqlalchemy import func, select
 
-from app.auth.workspace import WorkspaceCoordinator
-from app.db.base import DatabaseManager
+from app.auth.workspace import WorkspaceCoordinator, WorkspaceLease
+from app.db.base import DatabaseManager, finish_db_write
 from app.db.orm import EmailMessageORM
 from app.db.repositories import AccountRepository, BackgroundJobRepository, EmailRepository
 from app.email.base import EmailConnector
@@ -73,6 +73,7 @@ class EmailSyncService:
         self._accounts = AccountRepository()
         self._repo = EmailRepository()
         self._jobs = BackgroundJobRepository()
+        self._backfill_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
         self._sync_locks: dict[tuple[str, str], asyncio.Lock] = {}
 
     def _get_sync_lock(self, *, user_id: str, account_id: str) -> asyncio.Lock:
@@ -146,8 +147,10 @@ class EmailSyncService:
         lease = None
         if self._workspace is not None:
             lease = self._workspace.get_lease(user_id=user_id)
-            if lease is None or lease.account_id != account_id:
-                lease = self._workspace.mark_active_account(user_id=user_id, account_id=account_id)
+            if provider == "gmail" and (lease is None or lease.account_id != account_id):
+                raise ScopeIsolationError("Gmail workspace no longer owns the active generation")
+            if lease is not None and lease.account_id != account_id:
+                raise ScopeIsolationError("Workspace lease does not match the account")
 
         connector = self.get_connector(provider)
         effective_batch = batch_size or self._batch_size
@@ -186,7 +189,7 @@ class EmailSyncService:
             coverage_label = "Simulated inbox synced (100%)"
         add_stage_ms("gmail_retrieval_ms", (time.perf_counter() - t_ret) * 1000.0)
 
-        async def _persist_sync_batch() -> EmailSyncCheckpoint:
+        def _persist_sync_batch() -> EmailSyncCheckpoint:
             batch_emails = 0
             with self._db.session() as db:
                 # Stale-write guard: abort if account was deactivated/replaced or job cancelled.
@@ -302,9 +305,9 @@ class EmailSyncService:
                 )
 
         if self._workspace is not None and lease is not None:
-            checkpoint = await self._workspace.run_fenced_write(lease, _persist_sync_batch)
+            checkpoint = await self._workspace.run_fenced_write(lease, lambda: finish_db_write(_persist_sync_batch))
         else:
-            checkpoint = await _persist_sync_batch()
+            checkpoint = await finish_db_write(_persist_sync_batch)
 
         # Progressive memory + object storage ingestion for newly synced batch (optional so raw sync stays fast)
         if ingest_memories and self._ingestor is not None and self._memory_registry is not None and threads_batch:
@@ -357,11 +360,7 @@ class EmailSyncService:
                             account_id=account_id,
                             provider_name=active_memory_provider,
                         )
-                        if self._workspace is not None and lease is not None:
-                            self._workspace._assert_lease_active(lease)
-                        await self._ingestor.ingest(
-                            user_id=user_id, scope=ingest_scope, batch=ingest_batch
-                        )
+                        await self._ingest_fenced(lease, ingest_scope, ingest_batch)
 
         logger.info(
             "email_sync_completed",
@@ -411,11 +410,15 @@ class EmailSyncService:
             return thread, messages, attachments_by_email
 
     def list_messages(
-        self, *, user_id: str, account_id: str, query: str | None = None
+        self, *, user_id: str, account_id: str, query: str | None = None,
+        limit: int | None = None, offset: int = 0, unread: bool = False,
+        with_attachments: bool = False, include_body: bool = True,
     ) -> list[EmailMessage]:
         with self._db.session() as db:
             return self._repo.list_messages_scoped(
-                db, user_id=user_id, account_id=account_id, query=query
+                db, user_id=user_id, account_id=account_id, query=query, include_html=False,
+                limit=limit, offset=offset, unread=unread, with_attachments=with_attachments,
+                include_body=include_body,
             )
 
     async def search_emails_fast(
@@ -432,8 +435,11 @@ class EmailSyncService:
         from app.email.search import parse_email_lookup, search_local_emails_fast
 
         parsed = parse_email_lookup(query)
-        all_local = self.list_messages(user_id=user_id, account_id=account_id, query=None)
-        sender_hits, content_hits, combined = search_local_emails_fast(all_local, parsed, limit=limit)
+        def search_local():
+            all_local = self.list_messages(user_id=user_id, account_id=account_id)
+            return search_local_emails_fast(all_local, parsed, limit=limit)
+
+        sender_hits, content_hits, combined = await asyncio.to_thread(search_local)
         if combined or not allow_gmail_api:
             return sender_hits, content_hits, combined, False
 
@@ -538,16 +544,17 @@ class EmailSyncService:
         """Return per-provider ingestion coverage for ``(user_id, account_id)``."""
         if self._ingestor is None or self._memory_registry is None:
             return []
-        with self._db.session() as db:
-            available = int(
+        def count_messages() -> int:
+            with self._db.session() as db:
+                return int(
                 db.execute(
-                    select(func.count(EmailMessageORM.email_id)).where(
-                        EmailMessageORM.user_id == user_id,
-                        EmailMessageORM.account_id == account_id,
-                    )
-                ).scalar_one()
-                or 0
-            )
+                        select(func.count(EmailMessageORM.email_id)).where(
+                            EmailMessageORM.user_id == user_id,
+                            EmailMessageORM.account_id == account_id,
+                        )
+                    ).scalar_one() or 0
+                )
+        available = await asyncio.to_thread(count_messages)
         out: list[dict[str, object]] = []
         for name in self._memory_registry.list_names():
             prov = self._memory_registry.get(name)
@@ -575,97 +582,128 @@ class EmailSyncService:
             )
         return out
 
-    async def backfill_provider(
-        self,
-        *,
-        user_id: str,
-        account_id: str,
-        provider_name: str | None = None,
+    async def _ingest_fenced(
+        self, lease: WorkspaceLease | None, scope: MemoryScope, batch: EmailBatch,
+        *, active_provider_only: bool = False,
     ) -> dict[str, int]:
-        """Resume or backfill memory ingestion for ``provider_name`` without duplicates."""
+        async def write() -> dict[str, int]:
+            with self._db.session() as db:
+                self._require_active_account(db, user_id=scope.user_id, account_id=scope.account_id)
+                account = self._accounts.get_scoped(db, user_id=scope.user_id, account_id=scope.account_id)
+            if active_provider_only and account.active_memory_provider != scope.provider_name:
+                return {"processed": 0, "duplicates_skipped": 0}
+            provider = self._memory_registry.get(scope.provider_name)
+            if not provider.capabilities.is_mock and self._workspace is not None:
+                self._workspace.assert_ai_processing_allowed(
+                    user_id=scope.user_id, account_id=scope.account_id,
+                    operation=f"email_indexing:{scope.provider_name}",
+                    allow_live_llm_for_gmail=self._allow_live_llm_for_gmail,
+                )
+            return await self._ingestor.ingest(user_id=scope.user_id, scope=scope, batch=batch)
+
+        if self._workspace is None:
+            return await write()
+        if lease is not None:
+            if lease.account_id != scope.account_id:
+                raise ScopeIsolationError("Workspace lease does not match the account")
+            return await self._workspace.run_fenced_write(lease, write)
+        async with self._workspace._gate:
+            if self._workspace.get_lease(user_id=scope.user_id) is not None:
+                raise ScopeIsolationError("Workspace generation changed before indexing")
+            return await write()
+
+    async def backfill_provider(
+        self, *, user_id: str, account_id: str, provider_name: str | None = None,
+        batch_size: int = 3, max_batches: int | None = None,
+    ) -> dict[str, int]:
+        """Index bounded batches, releasing the workspace barrier between them."""
         if self._ingestor is None or self._memory_registry is None:
             raise ProviderUnavailableError("Memory ingestor is not configured")
+        lease = self._workspace.get_lease(user_id=user_id) if self._workspace else None
         with self._db.session() as db:
             self._require_active_account(db, user_id=user_id, account_id=account_id)
             account = self._accounts.get_scoped(db, user_id=user_id, account_id=account_id)
             assert account is not None
-            target = provider_name or account.active_memory_provider
-            messages = self._repo.list_messages_scoped(db, user_id=user_id, account_id=account_id)
-            ext_threads = {
-                t.thread_id: t.external_thread_id
-                for t in self._repo.list_threads_scoped(db, user_id=user_id, account_id=account_id)
-            }
-            atts_by_email = {
-                m.email_id: self._repo.list_attachments_for_email(
-                    db, user_id=user_id, account_id=account_id, email_id=m.email_id
-                )
-                for m in messages
-            }
-            chk = self._repo.get_checkpoint_scoped(
-                db, user_id=user_id, account_id=account_id, provider=account.provider
+            checkpoint = self._repo.get_checkpoint_scoped(
+                db, user_id=user_id, account_id=account_id, provider=account.provider,
             )
-
-        mem_prov = self._memory_registry.get(target)
-        if "Stub only" in mem_prov.capabilities.notes:
-            raise ProviderUnavailableError(f"Memory provider '{target}' is unavailable")
-        if not mem_prov.capabilities.is_mock and self._workspace is not None:
+        if account.provider == "gmail" and self._workspace and (lease is None or lease.account_id != account_id):
+            raise ScopeIsolationError("Gmail workspace no longer owns the active generation")
+        target = provider_name or account.active_memory_provider
+        provider = self._memory_registry.get(target)
+        if not provider.capabilities.is_mock and self._workspace is not None:
             self._workspace.assert_ai_processing_allowed(
-                user_id=user_id,
-                account_id=account_id,
-                operation=f"provider_backfill:{target}",
+                user_id=user_id, account_id=account_id, operation=f"email_indexing:{target}",
                 allow_live_llm_for_gmail=self._allow_live_llm_for_gmail,
             )
-
-        email_inputs: list[EmailInput] = []
-        storage = getattr(self._ingestor, "_storage", None)
-        for m in messages:
-            att_inputs: list[EmailAttachmentInput] = []
-            for att in atts_by_email.get(m.email_id, ()):
-                data = b""
-                if storage is not None:
-                    key = build_account_object_key(
-                        user_id,
-                        account_id,
-                        f"email/{m.external_message_id}/attachments/{att.external_attachment_id}/{att.filename}",
-                    )
-                    try:
-                        data = await storage.get_object(
-                            user_id=user_id, account_id=account_id, object_key=key
-                        )
-                    except Exception:
-                        data = b""
-                att_inputs.append(
-                    EmailAttachmentInput(
-                        attachment_id=att.external_attachment_id,
-                        filename=att.filename,
-                        data=data,
-                        content_type=att.content_type,
-                    )
-                )
-            email_inputs.append(
-                EmailInput(
-                    message_id=m.external_message_id,
-                    thread_id=ext_threads.get(m.thread_id, m.thread_id),
-                    subject=m.subject,
-                    sender=m.sender,
-                    sent_at=_utc_iso(m.sent_at),
-                    body=m.body_text,
-                    attachments=tuple(att_inputs),
-                )
-            )
-        batch = EmailBatch(
-            account_id=account_id,
-            messages=tuple(email_inputs),
-            next_cursor=chk.cursor if chk else None,
-            complete=(chk.stage == "completed") if chk else False,
-        )
+        if "Stub only" in provider.capabilities.notes:
+            raise ProviderUnavailableError(f"Memory provider '{target}' is unavailable")
+        key = (user_id, account_id, target)
+        lock = self._backfill_locks.setdefault(key, asyncio.Lock())
+        if max_batches is not None and lock.locked():
+            return {"processed": 0, "duplicates_skipped": 0}
         scope = MemoryScope.create(user_id=user_id, account_id=account_id, provider_name=target)
-        if self._workspace is not None:
-            lease = self._workspace.get_lease(user_id=user_id)
-            if lease is None or lease.account_id != account_id:
-                lease = self._workspace.mark_active_account(user_id=user_id, account_id=account_id)
-            return await self._workspace.run_fenced_write(
-                lease,
-                lambda: self._ingestor.ingest(user_id=user_id, scope=scope, batch=batch),  # type: ignore[union-attr]
-            )
-        return await self._ingestor.ingest(user_id=user_id, scope=scope, batch=batch)
+        totals = {"processed": 0, "duplicates_skipped": 0}
+
+        def pending_ids() -> tuple[list[str], int]:
+            indexed = self._ingestor.indexed_sources(user_id, account_id, target)
+            with self._db.session() as db:
+                rows = db.execute(select(EmailMessageORM.email_id, EmailMessageORM.external_message_id)
+                    .where(EmailMessageORM.user_id == user_id, EmailMessageORM.account_id == account_id)
+                    .order_by(EmailMessageORM.sent_at.desc(), EmailMessageORM.email_id.desc()))
+                rows = rows.all()
+            pending = [email_id for email_id, source in rows if source not in indexed]
+            return pending, len(rows) - len(pending)
+
+        def load_batch(ids: list[str]):
+            with self._db.session() as db:
+                records = self._repo.list_messages_scoped(
+                    db, user_id=user_id, account_id=account_id, include_html=False, email_ids=ids,
+                )
+                return [(msg, self._repo.get_thread_scoped(
+                            db, user_id=user_id, account_id=account_id, thread_id=msg.thread_id,
+                        ), self._repo.list_attachments_for_email(
+                            db, user_id=user_id, account_id=account_id, email_id=msg.email_id,
+                        )) for msg in records]
+
+        async with lock:
+            ids, totals["duplicates_skipped"] = await asyncio.to_thread(pending_ids)
+            for batch_index, start in enumerate(range(0, len(ids), batch_size)):
+                if max_batches is not None and batch_index >= max_batches:
+                    break
+                inputs = []
+                for msg, thread, attachments in await asyncio.to_thread(load_batch, ids[start:start + batch_size]):
+                    stored = []
+                    for attachment in attachments:
+                        key = build_account_object_key(user_id, account_id,
+                            f"email/{msg.external_message_id}/attachments/{attachment.external_attachment_id}/{attachment.filename}")
+                        try:
+                            data = await self._ingestor._storage.get_object(
+                                user_id=user_id, account_id=account_id, object_key=key)
+                        except Exception:
+                            # Raw sync may not have archived the attachment bytes.
+                            # Keep the locally persisted reference and never upload an empty replacement.
+                            continue
+                        stored.append(EmailAttachmentInput(
+                            attachment_id=attachment.external_attachment_id, filename=attachment.filename,
+                            data=data, content_type=attachment.content_type,
+                        ))
+                    inputs.append(EmailInput(
+                        message_id=msg.external_message_id,
+                        thread_id=thread.external_thread_id if thread else msg.thread_id,
+                        subject=msg.subject, sender=msg.sender, sent_at=_utc_iso(msg.sent_at),
+                        body=msg.body_text, attachments=tuple(stored),
+                    ))
+                batch = EmailBatch(
+                    account_id=account_id, messages=tuple(inputs),
+                    next_cursor=checkpoint.cursor if checkpoint else None,
+                    complete=bool(checkpoint and checkpoint.stage == "completed" and start + batch_size >= len(ids)),
+                )
+                result = await self._ingest_fenced(
+                    lease, scope, batch,
+                    active_provider_only=provider_name is None,
+                )
+                for name in totals:
+                    totals[name] += result[name]
+                await asyncio.sleep(0)
+        return totals

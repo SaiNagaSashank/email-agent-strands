@@ -836,7 +836,7 @@ class WorkspaceSnapshotService:
         """
         result = {"rolled_back": 0, "committed_cleanup": 0, "recovery_required": 0}
         failures: list[str] = []
-        async with self._workspace._gate:
+        async with self._workspace.lifecycle_barrier():
             for root_value in (self._cognee_data_root, self._mem0_qdrant_path):
                 if not root_value:
                     continue
@@ -950,7 +950,7 @@ class WorkspaceSnapshotService:
         """Reconcile incomplete archive/delete/restore records and keep workspaces fenced."""
         result = {"archives_completed": 0, "archives_failed": 0, "restores_fenced": 0,
                   "deletions_completed": 0, "deletions_pending": 0}
-        async with self._workspace._gate:
+        async with self._workspace.lifecycle_barrier():
             with self._db.session() as db:
                 rows = db.execute(select(WorkspaceSnapshotORM).where(
                     WorkspaceSnapshotORM.status.in_(("archiving", "deleting"))
@@ -1665,7 +1665,7 @@ class WorkspaceSnapshotService:
         """Archive an active workspace into SeaweedFS/ObjectStorage, then unload it."""
         if self._snapshot_cipher is None or not self._snapshot_cipher.has_stable_key:
             raise ConflictError("Configure a stable APP_SECRET_KEY before creating workspace snapshots")
-        async with self._workspace._gate:
+        async with self._workspace.lifecycle_barrier():
             with self._db.session() as db:
                 acct = db.get(ConnectedAccountORM, account_id)
                 if acct is None or acct.user_id != user_id:
@@ -2126,7 +2126,7 @@ class WorkspaceSnapshotService:
         """Validate, stage, verify, and activate an archived workspace snapshot."""
         if self._snapshot_cipher is None or not self._snapshot_cipher.has_stable_key:
             raise ConflictError("Configure the original stable APP_SECRET_KEY before restoring snapshots")
-        async with self._workspace._gate:
+        async with self._workspace.lifecycle_barrier():
             # Step 1: Verify account ownership and workspace availability
             with self._db.session() as db:
                 snap_row = db.get(WorkspaceSnapshotORM, snapshot_id)
@@ -2577,7 +2577,7 @@ class WorkspaceSnapshotService:
             raise ConflictError(
                 "Explicit confirmation (confirm_delete=true) is required to permanently delete a snapshot."
             )
-        async with self._workspace._gate:
+        async with self._workspace.lifecycle_barrier():
             with self._db.session() as db:
                 row = db.get(WorkspaceSnapshotORM, snapshot_id)
                 if row is None or row.status in {"deleted", "deleting"}:

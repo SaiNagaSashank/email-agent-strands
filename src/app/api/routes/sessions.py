@@ -9,7 +9,7 @@ import threading
 from fastapi import APIRouter, Depends, Request, status
 from fastapi.responses import StreamingResponse
 
-from app.api.deps import AppContainer, get_container, require_account_scope
+from app.api.deps import AppContainer, get_container, read_account_scope, require_account_scope
 from app.api.schemas import AddMessageRequest, AgentTurnRequest, CreateSessionRequest, RenameSessionRequest
 from app.errors import AppError, ScopeIsolationError
 
@@ -53,19 +53,19 @@ async def create_session(
 
 
 @router.get("")
-async def list_sessions(
+def list_sessions(
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
 ) -> list[dict[str, object]]:
     user_id, account_id = scope
-    return [
+    return read_account_scope(container, scope, lambda: [
         sess.model_dump(mode="json")
         for sess in container.sessions.list_sessions(user_id=user_id, account_id=account_id)
-    ]
+    ])
 
 
 @router.get("/{session_id}")
-async def get_session(
+def get_session(
     session_id: str,
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),

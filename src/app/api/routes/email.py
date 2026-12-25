@@ -6,7 +6,7 @@ from dataclasses import asdict
 
 from fastapi import APIRouter, Depends, Query
 
-from app.api.deps import AppContainer, get_container, require_account_scope, require_user_id
+from app.api.deps import AppContainer, get_container, read_account_scope, require_account_scope, require_user_id
 from app.api.schemas import (
     ConfirmGmailSwitchRequest,
     GmailAuthorizeRequest,
@@ -73,19 +73,24 @@ async def gmail_callback(
         code=payload.code,
         state=payload.state,
     )
-    email_address = str(oauth_result["email_address"])
+    email_address = str(oauth_result["email_address"]).strip().lower()
+    target_account_id = oauth_result.get("target_account_id")
+    if target_account_id is not None:
+        target = container.accounts.get_account(user_id=user_id, account_id=target_account_id)
+        if target.provider != "gmail" or (target.external_account_id or "").casefold() != email_address:
+            raise ScopeIsolationError("Reconnect must use the same verified Gmail account.")
     gmail_accounts = [
         a for a in container.accounts.list_accounts(user_id=user_id) if a.provider == "gmail"
     ]
     same_account = next(
-        (a for a in gmail_accounts if a.external_account_id == email_address),
+        (a for a in gmail_accounts if (a.external_account_id or "").casefold() == email_address),
         None,
     )
     other_existing = next(
         (
             a
             for a in gmail_accounts
-            if a.external_account_id != email_address
+            if (a.external_account_id or "").casefold() != email_address
             and a.status in (AccountStatus.ACTIVE, AccountStatus.DISCONNECTED, AccountStatus.CLEARING)
         ),
         None,
@@ -124,20 +129,7 @@ async def gmail_callback(
 
     if same_account is not None:
         if same_account.status == AccountStatus.ARCHIVED:
-            # Previously removed account starts fresh synchronization
-            await container.accounts.remove_account(
-                user_id=user_id,
-                account_id=same_account.account_id,
-                retention_action=RetentionAction.CLEAR,
-                confirm_clear=True,
-            )
-            account = container.accounts.connect_account(
-                user_id=user_id,
-                display_label=payload.display_label or f"Gmail ({email_address})",
-                provider="gmail",
-                external_account_id=email_address,
-                email=email_address,
-            )
+            raise ConflictError("This Gmail workspace is archived. Restore it from Archived Workspaces before reconnecting.")
         elif same_account.status != AccountStatus.ACTIVE:
             account, _ = await container.accounts.reconnect_account(
                 user_id=user_id,
@@ -164,11 +156,7 @@ async def gmail_callback(
         scope=str(oauth_result["scope"]),
         expires_at=oauth_result.get("expires_at"),
     )
-    # Full AI authorization enabled by default upon explicit Gmail OAuth connection;
-    # users can change or disable this level at any time in Settings -> Privacy.
-    ai_authorized = container.workspace.set_bedrock_gmail_authorized(
-        user_id=user_id, authorized=True
-    )
+    ai_authorized = container.workspace.is_bedrock_gmail_authorized(user_id=user_id)
     existing_chk = container.email_sync.get_sync_checkpoint(
         user_id=user_id, account_id=account.account_id
     )
@@ -298,9 +286,7 @@ async def confirm_gmail_switch(
         scope=scope,
         expires_at=expires_at,
     )
-    ai_authorized = container.workspace.set_bedrock_gmail_authorized(
-        user_id=user_id, authorized=True
-    )
+    ai_authorized = container.workspace.is_bedrock_gmail_authorized(user_id=user_id)
     with container.db.session() as db:
         row = db.get(PendingAccountSwitchORM, payload.pending_switch_id)
         if row is not None:
@@ -334,7 +320,7 @@ async def confirm_gmail_switch(
 
 
 @router.get("/gmail/status")
-async def gmail_auth_status(
+def gmail_auth_status(
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
@@ -357,6 +343,14 @@ async def sync_account_emails(
 ) -> dict[str, object]:
     user_id, account_id = scope
 
+    if background:
+        checkpoint = await container.sync_scheduler.trigger_now(user_id=user_id, account_id=account_id)
+        return {
+            "scheduler_started": container.sync_scheduler.is_running(user_id=user_id, account_id=account_id),
+            "scheduler": container.sync_scheduler.get_scheduler_status(user_id=user_id, account_id=account_id),
+            "checkpoint": checkpoint.model_dump(mode="json") if checkpoint else None,
+        }
+
     async def _run() -> dict[str, object]:
         checkpoint = await container.email_sync.sync_account(
             user_id=user_id, account_id=account_id, batch_size=batch_size
@@ -374,13 +368,9 @@ async def sync_account_emails(
         task_fn=_run,
     )
     checkpoint = container.email_sync.get_sync_checkpoint(user_id=user_id, account_id=account_id)
-    scheduler_started = False
-    if background:
-        scheduler_started = container.sync_scheduler.ensure_started(user_id=user_id, account_id=account_id)
-
     return {
         "job": job.model_dump(mode="json"),
-        "scheduler_started": scheduler_started,
+        "scheduler_started": False,
         "scheduler": container.sync_scheduler.get_scheduler_status(user_id=user_id, account_id=account_id),
         "checkpoint": checkpoint.model_dump(mode="json") if checkpoint else None,
     }
@@ -429,7 +419,7 @@ async def retry_account_sync(
 
 
 @router.get("/sync-status")
-async def get_sync_status(
+def get_sync_status(
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
@@ -443,34 +433,31 @@ async def get_sync_status(
 
 
 @router.get("/threads")
-async def list_threads(
+def list_threads(
     limit: int = Query(default=200, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
 ) -> list[dict[str, object]]:
-    import asyncio
-
     user_id, account_id = scope
-    rows = await asyncio.to_thread(
-        container.email_sync.list_threads,
-        user_id=user_id,
-        account_id=account_id,
-        limit=limit,
-        offset=offset,
-    )
-    return [t.model_dump(mode="json") for t in rows]
+    return read_account_scope(container, scope, lambda: [
+        thread.model_dump(mode="json") for thread in container.email_sync.list_threads(
+            user_id=user_id, account_id=account_id, limit=limit, offset=offset,
+        )
+    ])
 
 
 @router.get("/threads/{thread_id}")
-async def get_thread_detail(
+def get_thread_detail(
     thread_id: str,
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
     user_id, account_id = scope
-    thread, messages, attachments_by_email = container.email_sync.get_thread_detail(
-        user_id=user_id, account_id=account_id, thread_id=thread_id
+    thread, messages, attachments_by_email = read_account_scope(
+        container, scope, lambda: container.email_sync.get_thread_detail(
+            user_id=user_id, account_id=account_id, thread_id=thread_id,
+        ),
     )
     return {
         "thread": thread.model_dump(mode="json"),
@@ -488,28 +475,35 @@ async def get_thread_detail(
 
 
 @router.get("/messages")
-async def list_messages(
-    q: str | None = Query(default=None),
+def list_messages(
+    q: str | None = Query(default=None, max_length=500),
+    limit: int = Query(default=200, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+    unread: bool = False,
+    with_attachments: bool = False,
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
 ) -> list[dict[str, object]]:
     user_id, account_id = scope
-    return [
-        m.model_dump(mode="json")
-        for m in container.email_sync.list_messages(user_id=user_id, account_id=account_id, query=q)
-    ]
+    return read_account_scope(container, scope, lambda: [
+        m.model_dump(mode="json", exclude={"body_html", "body_text"})
+        for m in container.email_sync.list_messages(
+            user_id=user_id, account_id=account_id, query=q, limit=limit, offset=offset,
+            unread=unread, with_attachments=with_attachments, include_body=False,
+        )
+    ])
 
 
 @router.get("/messages/{email_id}")
-async def get_message_detail(
+def get_message_detail(
     email_id: str,
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
     user_id, account_id = scope
-    msg, attachments = container.email_sync.get_message_detail(
-        user_id=user_id, account_id=account_id, email_id=email_id
-    )
+    msg, attachments = read_account_scope(container, scope, lambda: container.email_sync.get_message_detail(
+        user_id=user_id, account_id=account_id, email_id=email_id,
+    ))
     return {
         "message": msg.model_dump(mode="json"),
         "attachments": [a.model_dump(mode="json") for a in attachments],

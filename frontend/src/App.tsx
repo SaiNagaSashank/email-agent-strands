@@ -174,7 +174,7 @@ export function App() {
           >
             <RefreshCw className={w.syncInProgress && w.gmailAuthStatus === "active" ? "spin" : ""} />
             <span>
-              {a.provider === "gmail" && w.gmailAuthStatus !== "active"
+              {w.gmailNeedsReconnect
                 ? "Authorization required"
                 : w.schedulerStatus?.paused
                   ? "Sync paused"
@@ -183,7 +183,7 @@ export function App() {
                     : w.syncInProgress
                       ? "Processing email sync"
                       : w.checkpoint?.coverage_label || "Automatic sync"}
-              <small>{w.checkpoint?.emails_synced ?? 0} emails fetched</small>
+              <small>{w.checkpoint ? `${w.checkpoint.emails_synced} emails fetched` : "Email count unavailable"}</small>
             </span>
           </button>
         )}

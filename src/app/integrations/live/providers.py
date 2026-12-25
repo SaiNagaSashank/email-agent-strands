@@ -544,6 +544,9 @@ class CogneeMemoryProvider(_ProviderBase):
         os.environ["COGNEE_SKIP_CONNECTION_TEST"] = "true"
         os.environ["TELEMETRY_DISABLED"] = "1"
         os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+        # Titan handles one text per request. Cognee's hosted default fans out
+        # a graph batch aggressively, which can create a storm of 429 retries.
+        os.environ.setdefault("EMBEDDING_MAX_CONCURRENT_REQUESTS", "4")
         os.environ.update({
             "VECTOR_DB_PROVIDER": "lancedb",
             "GRAPH_DATABASE_PROVIDER": "ladybug",

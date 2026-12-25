@@ -25,48 +25,38 @@ let startupIdentityRequest: Promise<StartupIdentity> | null = null;
 function resolveStartupIdentity(): Promise<StartupIdentity> {
   if (startupIdentityRequest) return startupIdentityRequest;
   const request = (async () => {
-    let activeUser: User | null = null;
-    let token = "";
-    let allAccounts: ConnectedAccount[] = [];
-    const savedRaw = window.localStorage.getItem("strands_auth_session") || window.sessionStorage.getItem("strands_auth_session");
-    if (savedRaw) {
-      try {
-        const saved = JSON.parse(savedRaw) as { user: User; accessToken: string };
-        if (saved.accessToken && saved.user) {
-          allAccounts = await api.listAccounts(saved.accessToken);
-          activeUser = saved.user;
-          token = saved.accessToken;
-        }
-      } catch (sessionError) {
-        if (sessionError instanceof SyntaxError || (sessionError instanceof ApiError && [401, 403].includes(sessionError.status))) {
-          window.localStorage.removeItem("strands_auth_session");
-          window.sessionStorage.removeItem("strands_auth_session");
-        } else {
-          throw sessionError;
-        }
-      }
+    const storageKey = "strands_auth_session";
+    const savedRaw = window.localStorage.getItem(storageKey) || window.sessionStorage.getItem(storageKey);
+    const saved = savedRaw ? JSON.parse(savedRaw) as { user: User; accessToken: string; renewedAt?: number } : null;
+    let user = saved?.user;
+    let token = saved?.accessToken;
+    let renewedAt = saved?.renewedAt ?? 0;
+    if (!user || !token) {
+      user = await api.createUser("Enterprise Demo User", "demo@enterprise.local");
+      token = user.access_token;
+      renewedAt = Date.now();
     }
-    if (!activeUser || !token) {
-      try {
-        activeUser = await api.resumeDemoSession();
-      } catch (resumeError) {
-        if (!(resumeError instanceof ApiError) || resumeError.status !== 404) throw resumeError;
-        activeUser = await api.createUser("Enterprise Demo User", "demo@enterprise.local");
+    if (!token) throw new Error("The backend did not issue a local session.");
+    const persist = (identity: User, session: string, issuedAt: number) => {
+      const value = JSON.stringify({ user: identity, accessToken: session, renewedAt: issuedAt });
+      window.localStorage.setItem(storageKey, value);
+      window.sessionStorage.setItem(storageKey, value);
+    };
+    persist(user, token, renewedAt);
+    try {
+      const accounts = await api.listAccounts(token);
+      if (Date.now() - renewedAt > 8 * 60 * 60 * 1000) {
+        void api.resumeDemoSession(token).then((renewed) => {
+          if (renewed.access_token) persist(renewed, renewed.access_token, Date.now());
+        }).catch(() => {});
       }
-      token = activeUser.access_token || "";
-      // Store the identity before dependent account requests so retry/Strict Mode
-      // cannot create a second local user after a transient list failure.
-      if (token) {
-        const saved = JSON.stringify({ user: activeUser, accessToken: token });
-        window.localStorage.setItem("strands_auth_session", saved);
-        window.sessionStorage.setItem("strands_auth_session", saved);
+      return { user, token, accounts };
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        throw new Error("The local application session expired. Restore a valid local session to access this workspace.");
       }
-      allAccounts = token ? await api.listAccounts(token) : [];
+      throw error;
     }
-    const saved = JSON.stringify({ user: activeUser, accessToken: token });
-    window.localStorage.setItem("strands_auth_session", saved);
-    window.sessionStorage.setItem("strands_auth_session", saved);
-    return { user: activeUser, token, accounts: allAccounts };
   })();
   startupIdentityRequest = request;
   void request.catch(() => {
@@ -167,10 +157,75 @@ export function useWorkspace() {
   const [startupAttempt, setStartupAttempt] = useState(0);
   const [reading, setReading] = useState(false);
   const [retry, setRetry] = useState("");
-  const loadAccountScope = useCallback(
-    async (token: string, account: ConnectedAccount) => {
-      const rev = ++epoch.current;
-      const initial = ++selection.current;
+  const [accountErrors, setAccountErrors] = useState<Record<string, string>>({});
+  const [threadsLoaded, setThreadsLoaded] = useState(false);
+  const [moreThreads, setMoreThreads] = useState(false);
+  const [loadingMoreThreads, setLoadingMoreThreads] = useState(false);
+  const loadedAccount = useRef<string | null>(null);
+  const inboxVersion = useRef(0);
+
+  const readAccountData = useCallback(async (token: string, accountId: string, includeHistory: boolean) => {
+    const rev = epoch.current;
+    const initial = selection.current;
+    const request = inboxVersion.current;
+    const load = async <T,>(key: string, promise: Promise<T>, apply: (value: T) => void) => {
+      try {
+        const value = await promise;
+        if (epoch.current !== rev) return;
+        apply(value);
+        setAccountErrors((previous) => {
+          if (!(key in previous)) return previous;
+          const next = { ...previous };
+          delete next[key];
+          return next;
+        });
+      } catch (error) {
+        if (epoch.current !== rev) return;
+        setAccountErrors((previous) => ({ ...previous, [key]: error instanceof Error ? error.message : "Request failed" }));
+      }
+    };
+    const reads = [
+      load("Inbox", api.listThreads(token, accountId), (list) => {
+        if (request !== inboxVersion.current) return;
+        setThreads((previous) => {
+          if (includeHistory || previous.length <= 200) return list;
+          const latest = new Set(list.map((thread) => thread.thread_id));
+          return [...list, ...previous.filter((thread) => !latest.has(thread.thread_id))];
+        });
+        if (includeHistory || list.length < 200) setMoreThreads(list.length === 200);
+        setThreadsLoaded(true);
+        if (includeHistory && list.length && initial === selection.current) {
+          setSelectedThreadId(list[0].thread_id);
+          setReading(true);
+          void load("Email", api.getThreadDetail(token, accountId, list[0].thread_id), (detail) => {
+            if (initial === selection.current) setThreadMessages(detail.messages);
+          }).finally(() => {
+            if (epoch.current === rev && initial === selection.current) setReading(false);
+          });
+        }
+      }),
+      load("Synchronization", api.getSyncStatus(token, accountId), (result) => {
+        setCheckpoint(result.checkpoint);
+        setSchedulerStatus(result.scheduler || null);
+      }),
+      load("Jobs", api.listJobs(token, accountId), setJobs),
+      load("Memory indexing", api.getMemoryCoverage(token, accountId), setIngestionCoverage),
+      load("Gmail authorization", api.getGmailStatus(token, accountId), (result) => setGmailAuthStatus(result.authorization_status)),
+    ];
+    if (includeHistory) reads.push(
+      load("Conversation history", api.listSessions(token, accountId), setSessions),
+      load("Memory synchronization", api.listMemorySyncStatus(token, accountId), setMemorySync),
+    );
+    await Promise.all(reads);
+  }, []);
+
+  const loadAccountScope = useCallback(async (token: string, account: ConnectedAccount) => {
+    const accountId = account.account_id;
+    if (loadedAccount.current !== accountId) {
+      loadedAccount.current = accountId;
+      epoch.current += 1;
+      selection.current += 1;
+      inboxVersion.current += 1;
       setRetry("");
       setChatInput("");
       setStreamingText(null);
@@ -178,61 +233,45 @@ export function useWorkspace() {
       setStreamAbort(null);
       setStreamingStage(null);
       setReading(false);
-      setIngestionCoverage([]);
-      const accountId = account.account_id;
-
       setThreads([]);
+      setThreadsLoaded(false);
+      setMoreThreads(false);
+      setLoadingMoreThreads(false);
       setSelectedThreadId(null);
       setThreadMessages([]);
-
       setSessions([]);
       setActiveSessionId(null);
       setChatMessages([]);
       setCheckpoint(null);
+      setSchedulerStatus(null);
       setJobs([]);
       setMemorySync([]);
+      setIngestionCoverage([]);
+      setGmailAuthStatus("unknown");
+      setAccountErrors({});
+    }
+    await readAccountData(token, accountId, true);
+  }, [readAccountData]);
 
-      const [thrList, syncRes, jobList, sessList, memSyncList, covList] =
-        await Promise.all([
-          api.listThreads(token, accountId),
-          api.getSyncStatus(token, accountId),
-          api.listJobs(token, accountId),
-          api.listSessions(token, accountId),
-          api.listMemorySyncStatus(token, accountId),
-          api.getMemoryCoverage(token, accountId),
-        ]);
-      if (epoch.current !== rev) return;
-      setThreads(thrList);
-      setCheckpoint(syncRes.checkpoint);
-      setSchedulerStatus(syncRes.scheduler || null);
-      setJobs(jobList);
-      setSessions(sessList);
-      setMemorySync(memSyncList);
-      setIngestionCoverage(covList);
-
-      if (account.provider === "gmail") {
-        const gStatus = await api.getGmailStatus(token, accountId);
-        if (epoch.current !== rev) return;
-        setGmailAuthStatus(gStatus.authorization_status);
-      } else {
-        setGmailAuthStatus("simulated");
-      }
-
-      if (thrList.length > 0 && initial === selection.current) {
-        setSelectedThreadId(thrList[0].thread_id);
-        const detail = await api.getThreadDetail(
-          token,
-          accountId,
-          thrList[0].thread_id,
-        );
-        if (epoch.current !== rev) return;
-        if (initial === selection.current) setThreadMessages(detail.messages);
-      }
-      // A new app load always starts with an empty, unsaved conversation.
-      // Existing sessions remain available from the history panel.
-    },
-    [],
-  );
+  const loadMoreThreads = async () => {
+    if (!activeAccountId || loadingMoreThreads || !moreThreads) return;
+    const rev = epoch.current;
+    inboxVersion.current += 1;
+    setLoadingMoreThreads(true);
+    try {
+      const list = await api.listThreads(accessToken, activeAccountId, threads.length);
+      if (rev !== epoch.current) return;
+      setThreads((previous) => {
+        const existing = new Set(previous.map((thread) => thread.thread_id));
+        return [...previous, ...list.filter((thread) => !existing.has(thread.thread_id))];
+      });
+      setMoreThreads(list.length === 200);
+    } catch (error) {
+      if (rev === epoch.current) setErrorMsg(error instanceof Error ? error.message : "Could not load older emails.");
+    } finally {
+      if (rev === epoch.current) setLoadingMoreThreads(false);
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -277,6 +316,8 @@ export function useWorkspace() {
         const oauthState = params.get("state");
         if (oauthCode && oauthState && token && !handledOAuthStates.current.has(oauthState)) {
           handledOAuthStates.current.add(oauthState);
+          const allowOnboardingAI = window.sessionStorage.getItem("strands_onboarding_consent") === oauthState;
+          if (allowOnboardingAI) window.sessionStorage.removeItem("strands_onboarding_consent");
           // Immediately strip code/state and redirect away from /oauth/gmail/callback
           // so refreshes/StrictMode never replay single-use state tokens.
           window.history.replaceState({}, "", "/");
@@ -311,10 +352,12 @@ export function useWorkspace() {
                 return [newAcct, ...others];
               });
               setActiveAccountId(newAcct.account_id);
-              setBedrockConsent((prev) => ({
-                ...prev,
-                authorized: true,
-              }));
+              const consentRequest = allowOnboardingAI
+                ? api.setBedrockConsent(token, true)
+                : api.getBedrockConsent(token);
+              void consentRequest.then((consent) => {
+                if (!cancelled) setBedrockConsent({ authorized: consent.bedrock_gmail_authorized, notice: consent.notice });
+              }).catch(() => {});
               setLoading(false);
               // Kick off account data & workspace refresh in background (never block OAuth callback UI).
               void api
@@ -368,19 +411,15 @@ export function useWorkspace() {
     await loadAccountScope(accessToken, acct);
   };
 
-  const handleConnectGmail = async () => {
+  const beginGmailAuthorization = async (reconnect: boolean) => {
     if (!accessToken) return;
     setErrorMsg(null);
     setAccountActionBusy(true);
     try {
-      if (!bedrockConsent.authorized) {
-        const allow = window.confirm("Allow AWS Bedrock to process Gmail email content for AI answers and memory indexing? Choose Cancel to connect Gmail while keeping AI processing disabled.");
-        if (allow) {
-          const updated = await api.setBedrockConsent(accessToken, true);
-          setBedrockConsent({ authorized: updated.bedrock_gmail_authorized, notice: updated.notice });
-        }
-      }
-      const auth = await api.authorizeGmail(accessToken);
+      const allow = !reconnect && !activeAccount
+        && window.confirm("Allow AWS Bedrock to process Gmail email content for AI answers and memory indexing? Choose Cancel to connect Gmail without enabling AI processing.");
+      const auth = await api.authorizeGmail(accessToken, reconnect ? activeAccountId || undefined : undefined);
+      if (allow) window.sessionStorage.setItem("strands_onboarding_consent", auth.state);
       window.location.href = auth.authorization_url;
     } catch (err) {
       setErrorMsg(
@@ -391,11 +430,16 @@ export function useWorkspace() {
     }
   };
 
+  const handleConnectGmail = () => beginGmailAuthorization(false);
+  const reconnectGmail = () => beginGmailAuthorization(true);
+
   const retryStartup = () => {
     setErrorMsg(null);
     setLoading(true);
     setStartupAttempt((attempt) => attempt + 1);
   };
+
+  const gmailNeedsReconnect = ["missing", "reauth_required", "revoked"].includes(gmailAuthStatus);
 
   const retryAccountLoad = () => {
     if (!accessToken || !activeAccount) return;
@@ -406,7 +450,7 @@ export function useWorkspace() {
   };
 
   const handleSyncNow = async () => {
-    if (!accessToken || !activeAccount || activeAccount.provider !== "gmail" || gmailAuthStatus !== "active") return;
+    if (!accessToken || !activeAccount || activeAccount.provider !== "gmail" || gmailNeedsReconnect) return;
     setErrorMsg(null);
     const rev = epoch.current;
     setSyncInProgress(true);
@@ -422,7 +466,7 @@ export function useWorkspace() {
   };
 
   const runSyncAction = async (action: "pause" | "resume" | "retry") => {
-    if (!accessToken || !activeAccountId || gmailAuthStatus !== "active") return;
+    if (!accessToken || !activeAccountId || gmailNeedsReconnect) return;
     setErrorMsg(null);
     try {
       const result = action === "pause" ? await api.pauseSync(accessToken, activeAccountId) : action === "resume" ? await api.resumeSync(accessToken, activeAccountId) : await api.retrySync(accessToken, activeAccountId);
@@ -434,21 +478,42 @@ export function useWorkspace() {
   };
 
   const refreshInbox = async () => {
-    if (!activeAccountId) return;
-    const rev = epoch.current;
-    const [list, status, cov, j] = await Promise.all([
-      api.listThreads(accessToken, activeAccountId),
-      api.getSyncStatus(accessToken, activeAccountId),
-      api.getMemoryCoverage(accessToken, activeAccountId),
-      api.listJobs(accessToken, activeAccountId),
-    ]);
-    if (rev !== epoch.current) return;
-    setThreads(list);
-    setCheckpoint(status.checkpoint);
-    setSchedulerStatus(status.scheduler || null);
-    setIngestionCoverage(cov);
-    setJobs(j);
+    if (activeAccountId && accessToken) await readAccountData(accessToken, activeAccountId, false);
   };
+
+  useEffect(() => {
+    if (!accessToken || !activeAccountId || archiveBusy) return;
+    const rev = epoch.current;
+    let pending = false;
+    const timer = window.setInterval(async () => {
+      if (pending || rev !== epoch.current) return;
+      pending = true;
+      try {
+        await readAccountData(accessToken, activeAccountId, false);
+      } finally {
+        pending = false;
+      }
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, [accessToken, activeAccountId, readAccountData, archiveBusy]);
+
+  useEffect(() => {
+    let active = true;
+    let pending = false;
+    const timer = window.setInterval(async () => {
+      if (pending) return;
+      pending = true;
+      try {
+        const report = await api.getProvidersStatus();
+        if (active) setProvidersStatus(report);
+      } catch {
+        if (active) setProvidersStatus(null);
+      } finally {
+        pending = false;
+      }
+    }, 5000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, []);
   const handleSelectThread = async (threadId: string) => {
     if (!activeAccountId) return;
     const rev = ++selection.current;
@@ -639,20 +704,14 @@ export function useWorkspace() {
   };
 
   const refreshWorkspaceLists = useCallback(async (token: string) => {
-    const [updatedAccounts, updatedSnaps, updatedWs, consent] =
-      await Promise.all([
-        api.listAccounts(token),
-        api.listSnapshots(token),
-        api.getWorkspaceStatus(token),
-        api.getBedrockConsent(token),
-      ]);
+    const updatedAccounts = await api.listAccounts(token);
     setAccounts(updatedAccounts);
-    setSnapshots(updatedSnaps);
-    setWorkspaceStatus(updatedWs);
-    setBedrockConsent({
+    void api.listSnapshots(token).then(setSnapshots).catch(() => {});
+    void api.getWorkspaceStatus(token).then(setWorkspaceStatus).catch(() => {});
+    void api.getBedrockConsent(token).then((consent) => setBedrockConsent({
       authorized: consent.bedrock_gmail_authorized,
       notice: consent.notice,
-    });
+    })).catch(() => {});
     return updatedAccounts;
   }, []);
 
@@ -665,6 +724,7 @@ export function useWorkspace() {
       const updated = await refreshWorkspaceLists(accessToken);
       if (activeAccountId === acct.account_id) {
         const next = updated.find((a) => a.status === "active") || null;
+        if (!next) { epoch.current += 1; selection.current += 1; loadedAccount.current = null; }
         setActiveAccountId(next ? next.account_id : null);
         if (next) {
           await loadAccountScope(accessToken, next);
@@ -1216,6 +1276,11 @@ export function useWorkspace() {
     checkpoint,
     jobs,
     threads,
+    threadsLoaded,
+    moreThreads,
+    loadingMoreThreads,
+    loadMoreThreads,
+    accountErrors,
     threadMessages,
     selectedThreadId,
     handleSelectThread,
@@ -1256,6 +1321,8 @@ export function useWorkspace() {
     retryAccountLoad,
     gmailConfigured,
     gmailAuthStatus,
+    gmailNeedsReconnect,
+    reconnectGmail,
     handleSelectAccount,
     errorMsg,
     setErrorMsg,

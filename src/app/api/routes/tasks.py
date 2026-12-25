@@ -6,7 +6,7 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, Query, status
 
-from app.api.deps import AppContainer, get_container, require_account_scope
+from app.api.deps import AppContainer, get_container, read_account_scope, require_account_scope
 from app.errors import NotFoundError
 from app.models.task import TaskCreateRequest, TaskPriority, TaskStatus, TaskUpdateRequest
 
@@ -14,7 +14,7 @@ router = APIRouter(prefix="/api/v1/tasks", tags=["tasks"])
 
 
 @router.get("")
-async def list_tasks(
+def list_tasks(
     task_status: TaskStatus | None = Query(default=None, alias="status"),
     priority: TaskPriority | None = Query(default=None),
     due_from: datetime | None = Query(default=None),
@@ -23,14 +23,14 @@ async def list_tasks(
     container: AppContainer = Depends(get_container),
 ) -> list[dict[str, object]]:
     user_id, account_id = scope
-    items = container.tasks.list_tasks(
+    items = read_account_scope(container, scope, lambda: container.tasks.list_tasks(
         user_id=user_id,
         account_id=account_id,
         status=task_status,
         priority=priority,
         due_from=due_from,
         due_to=due_to,
-    )
+    ))
     return [t.model_dump(mode="json") for t in items]
 
 
@@ -73,7 +73,7 @@ async def delete_task(
 
 
 @router.get("/extraction-status")
-async def get_extraction_status(
+def get_extraction_status(
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:

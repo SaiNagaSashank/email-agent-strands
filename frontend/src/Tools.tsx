@@ -273,7 +273,7 @@ export function Tools({
     cov = w.ingestionCoverage.find((x) => x.provider_name === p);
   const [busy, set] = useState(false);
   const locked = busy || !!w.streamAbort || !!w.archiveBusy;
-  const authBlocked = a?.provider === "gmail" && w.gmailAuthStatus !== "active";
+  const authBlocked = w.gmailNeedsReconnect;
   const providerHealth = p ? w.providersStatus?.memory[p] : undefined;
   const providerJobs = w.jobs
     .filter((job) => job.job_type === `memory_backfill:${p || "active"}`)
@@ -338,14 +338,14 @@ export function Tools({
                 </div>
               ))}
             <p>
-              <strong>Onboarding:</strong> Connecting Gmail grants (1) read-only Gmail access via Google, (2) automatic background sync (enabled by default, pause anytime), and (3) full AWS Bedrock AI authorization by default (changeable below in Privacy).
+              <strong>Onboarding:</strong> Connecting Gmail grants (1) read-only Gmail access via Google, (2) automatic background sync (enabled by default, pause anytime), and (3) optional AWS Bedrock processing with your explicit consent (changeable below in Privacy).
             </p>
             <button
               className="primary"
               disabled={w.gmailConfigured === false || locked || w.accountActionBusy}
-              onClick={w.handleConnectGmail}
+              onClick={w.gmailNeedsReconnect ? w.reconnectGmail : w.handleConnectGmail}
             >
-              {w.gmailAuthStatus === "reauth_required"
+              {w.gmailNeedsReconnect
                 ? "Reconnect Gmail"
                 : w.accounts.some((x) => x.provider === "gmail")
                   ? "Connect another Gmail account"
@@ -370,18 +370,18 @@ export function Tools({
             </p>
             <p>
               Assistant · {w.providersStatus?.agent.mode || "unknown"} ·{" "}
-              {w.providersStatus?.agent.status || "unavailable"}
+              {w.providersStatus?.agent.status || "Status unknown"}
             </p>
             <p>
               Storage ·{" "}
               {w.providersStatus?.object_storage?.provider || "Unavailable"} ·{" "}
-              {w.providersStatus?.object_storage?.status || "unavailable"}
+              {w.providersStatus?.object_storage?.status || "Status unknown"}
             </p>
             {Object.entries(w.providersStatus?.memory || {})
               .filter(([name]) => ["cognee", "mem0"].includes(name))
               .map(([name, s]) => (
                 <p key={name}>
-                  {name} · {s.mode} · {s.ready ? "Ready" : "Unavailable"}
+                  {name} · {s.mode} · {s.ready ? "Ready" : s.status.replaceAll("_", " ")}
                   {!s.ready && typeof s.details?.reason === "string"
                     ? ` — ${s.details.reason}`
                     : ""}
@@ -494,12 +494,12 @@ export function Tools({
                   }
                 }}
               >
-                {busy ? "Queueing index…" : activeIndexJob ? `Indexing ${activeIndexJob.progress}%…` : providerHealth?.ready === false ? "Provider unavailable" : "Index missing emails"}
+                {busy ? "Queueing index…" : activeIndexJob ? `Indexing ${activeIndexJob.progress}%…` : providerHealth?.ready === false ? providerHealth.status.replaceAll("_", " ") : "Index missing emails"}
               </button>
             </div>
             {providerHealth?.ready === false && (
               <div className="warn" role="alert">
-                <strong>{p === "cognee" ? "Cognee is unavailable." : "Mem0 is unavailable."}</strong>{" "}
+                <strong>{p === "cognee" ? "Cognee" : "Mem0"}: {providerHealth.status.replaceAll("_", " ")}.</strong>{" "}
                 {safeProviderMessage(typeof providerHealth.details?.error === "string" ? providerHealth.details.error : typeof providerHealth.details?.reason === "string" ? providerHealth.details.reason : `Provider readiness returned ${providerHealth.status}.`)}
                 <button type="button" disabled={busy} onClick={() => void w.refreshProviderStatus()}>Check provider again</button>
               </div>
@@ -520,8 +520,8 @@ export function Tools({
               <section>
                 <h3>Inbox availability</h3>
                 <p>{syncState}{w.schedulerStatus?.last_error ? ` · ${w.schedulerStatus.last_error}` : ""}</p>
-                <p>{c?.emails_synced ?? "—"} emails fetched · {c?.progress_percent ?? 0}% current fetch progress</p>
-                <progress aria-label="Email fetching progress" value={c?.progress_percent ?? 0} max={100} />
+                <p>{c?.emails_synced ?? "—"} emails fetched · {c ? `${c.progress_percent}% current fetch progress` : "Fetch progress unavailable"}</p>
+                {c && <progress aria-label="Email fetching progress" value={c.progress_percent} max={100} />}
                 {authBlocked ? <button onClick={() => a && w.manage(a, "reconnect")}>Reconnect Gmail</button> : <>
                   {w.schedulerStatus?.paused ? <button disabled={locked} onClick={() => w.run(() => w.runSyncAction("resume"))}>Resume</button> : <button disabled={locked} onClick={() => w.run(() => w.runSyncAction("pause"))}>Pause</button>}
                   <button disabled={locked || w.syncInProgress} onClick={w.handleSyncNow}>Sync now</button>

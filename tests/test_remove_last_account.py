@@ -60,9 +60,9 @@ async def test_remove_only_gmail_account_retain_and_clear_and_reconnect(
         tok = db.query(OAuthTokenORM).filter_by(account_id=acct.account_id).first()
         assert tok is None
 
-    # Restart with zero active Gmail accounts -> resume-demo returns 404 (no mock selected)
+    # An unauthenticated browser cannot obtain another user's local session.
     res_demo = client.post("/api/v1/auth/resume-demo")
-    assert res_demo.status_code == 404
+    assert res_demo.status_code == 401
 
     # 3. Connect a fresh Gmail account after removal, then CLEAR it permanently
     acct2 = container.accounts.connect_account(

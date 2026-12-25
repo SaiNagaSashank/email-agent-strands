@@ -276,12 +276,13 @@ async def test_scheduler_indexes_messages_using_thread_id_and_naive_retry_at(tmp
     ingested_ids: list[tuple[str, str]] = []
 
     class _FakeIngestor:
-        def is_message_ingested(self, **kwargs: Any) -> bool:
-            return False
+        def indexed_sources(self, user_id: str, account_id: str, provider: str) -> set[str]:
+            return set()
 
-        async def ingest(self, *, user_id: str, scope: Any, batch: Any) -> None:
+        async def ingest(self, *, user_id: str, scope: Any, batch: Any) -> dict[str, int]:
             for m in batch.messages:
                 ingested_ids.append((m.message_id, m.thread_id))
+            return {"processed": len(batch.messages), "duplicates_skipped": 0}
 
     class _FakeProv:
         class _Caps:
@@ -300,17 +301,19 @@ async def test_scheduler_indexes_messages_using_thread_id_and_naive_retry_at(tmp
     class _DummyConn:
         provider_name = "gmail"
 
-    email_sync = EmailSyncService(db, _DummyConn())  # type: ignore[arg-type]
+    ingestor = _FakeIngestor()
+    registry = _FakeRegistry()
+    email_sync = EmailSyncService(
+        db, _DummyConn(), ingestor=ingestor, memory_registry=registry,  # type: ignore[arg-type]
+    )
     scheduler = SyncScheduler(
-        db=db,
-        email_sync=email_sync,
-        ingestor=_FakeIngestor(),  # type: ignore[arg-type]
-        memory_registry=_FakeRegistry(),  # type: ignore[arg-type]
+        db=db, email_sync=email_sync,
+        ingestor=ingestor, memory_registry=registry,  # type: ignore[arg-type]
     )
     await scheduler._index_missing_memories_step(user_id=user.user_id, account_id=acct.account_id)
     assert len(ingested_ids) == 1
     assert ingested_ids[0][0] == "ext_m1"
-    assert ingested_ids[0][1].startswith("thr_")
+    assert ingested_ids[0][1] == "ext_t1"
 
 
 @pytest.mark.asyncio

@@ -246,14 +246,14 @@ export function Mail({
     const t = setTimeout(
       () =>
         api
-          .searchMessages(w.accessToken, w.activeAccountId!, q.trim())
+          .searchMessages(w.accessToken, w.activeAccountId!, q.trim(), filter)
           .then((x) => {
             if (alive) setHits(x);
           })
           .catch((e) => {
             if (alive) {
               w.setErrorMsg(e.message);
-              setHits([]);
+
             }
           })
           .finally(() => {
@@ -265,7 +265,7 @@ export function Mail({
       alive = false;
       clearTimeout(t);
     };
-  }, [q, filter]);
+  }, [q, filter, w.activeAccountId, w.accessToken]);
   const results = hits?.filter(
     (m) =>
       filter === "All" ||
@@ -300,16 +300,20 @@ export function Mail({
       <section className="list">
         <header>
           <h1>Inbox</h1>
-          <span className="count">{threads.length}</span>
+          <span className="count">{results || w.threadsLoaded ? threads.length : "—"}</span>
           <i />
-          {w.activeAccount?.provider === "gmail" && w.gmailAuthStatus !== "active" ? (
-            <button onClick={() => w.manage(w.activeAccount!, "reconnect")}>Reconnect Gmail</button>
+          {w.gmailNeedsReconnect ? (
+            <button onClick={w.reconnectGmail}>Reconnect Gmail</button>
           ) : (
             <button title="Sync now" disabled={w.syncInProgress} onClick={w.handleSyncNow}>
               <RefreshCw className={w.syncInProgress ? "spin" : ""} />
             </button>
           )}
         </header>
+        {w.accountErrors.Inbox && <p role="status">
+          {w.threadsLoaded ? "Showing previously loaded emails." : "Inbox could not be loaded."}{" "}
+          <button onClick={() => void w.refreshInbox()}>Retry inbox</button>
+        </p>}
         <div className="search">
           <Search />
           <input
@@ -339,6 +343,11 @@ export function Mail({
               : "All conversations"
             : filter}
           <i />
+          {!results && w.moreThreads && (page + 1) * 30 >= threads.length && (
+            <button disabled={w.loadingMoreThreads} onClick={() => void w.loadMoreThreads()}>
+              {w.loadingMoreThreads ? "Loading..." : "Load older emails"}
+            </button>
+          )}
           {threads.length > 30 && (
             <>
               <button

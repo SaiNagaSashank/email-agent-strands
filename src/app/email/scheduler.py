@@ -13,12 +13,11 @@ from app.db.orm import ConnectedAccountORM, EmailSyncCheckpointORM
 from app.db.repositories import AccountRepository, EmailRepository
 from app.email.sync import EmailSyncService
 from app.errors import AuthenticationError, ScopeIsolationError
-from app.integrations.live.ingestion import EmailBatch, EmailInput, EmailAttachmentInput, EmailMemoryIngestor
+from app.integrations.live.ingestion import EmailMemoryIngestor
 from app.logging import get_logger
 from app.memory.registry import MemoryProviderRegistry
 from app.models.account import AccountStatus, utc_now
 from app.models.email import EmailSyncCheckpoint
-from app.models.memory import MemoryScope
 
 logger = get_logger(__name__)
 
@@ -75,6 +74,7 @@ class SyncScheduler:
         self._repo = EmailRepository()
         self._tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
         self._index_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
+        self._index_retry: dict[tuple[str, str], tuple[int, float]] = {}
         self._wake_events: dict[tuple[str, str], asyncio.Event] = {}
         self._stopping = False
 
@@ -251,8 +251,6 @@ class SyncScheduler:
                         retry_at = _as_utc(chk.next_retry_at)
                         now = utc_now()
                         if retry_at > now:
-                            delay = min(self._poll_interval, max(0.1, (retry_at - now).total_seconds()))
-                            await asyncio.sleep(delay)
                             continue
 
                 try:
@@ -336,6 +334,8 @@ class SyncScheduler:
         if self._stopping:
             return
         key = (user_id, account_id)
+        if self._index_retry.get(key, (0, 0.0))[1] > asyncio.get_running_loop().time():
+            return
         existing = self._index_tasks.get(key)
         if existing is not None and not existing.done():
             return
@@ -344,11 +344,16 @@ class SyncScheduler:
         )
 
     async def _run_indexing_background(self, *, user_id: str, account_id: str) -> None:
+        key = (user_id, account_id)
         try:
             await self._index_missing_memories_step(user_id=user_id, account_id=account_id)
+            self._index_retry.pop(key, None)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            failures = self._index_retry.get(key, (0, 0.0))[0] + 1
+            delay = _compute_backoff_seconds(min(failures, 10), exc, base=15)
+            self._index_retry[key] = (failures, asyncio.get_running_loop().time() + delay)
             logger.warning(
                 "scheduler_memory_indexing_error",
                 account_id=account_id,
@@ -360,80 +365,11 @@ class SyncScheduler:
     async def _index_missing_memories_step(self, *, user_id: str, account_id: str) -> None:
         if self._ingestor is None or self._memory_registry is None:
             return
-        with self._db.session() as db:
-            acct = self._accounts.get_scoped(db, user_id=user_id, account_id=account_id)
-        if acct is None or acct.status != AccountStatus.ACTIVE:
-            return
-        provider_name = acct.active_memory_provider
-        if not self._memory_registry.has(provider_name):
-            return
-        mem_prov = self._memory_registry.get(provider_name)
-        if "Stub only" in mem_prov.capabilities.notes:
-            return
-        if not mem_prov.capabilities.is_mock and self._workspace is not None:
-            try:
-                self._workspace.assert_ai_processing_allowed(
-                    user_id=user_id,
-                    account_id=account_id,
-                    operation=f"background_memory_indexing:{provider_name}",
-                    allow_live_llm_for_gmail=self._allow_live_llm_for_gmail,
-                )
-            except ScopeIsolationError:
-                return
-
-        # Load only lightweight message IDs (never deserialize 100+ MB of body_html on the event loop).
-        from app.db.orm import EmailMessageORM
-
-        def _pick_missing_messages() -> list[EmailMessageORM]:
-            with self._db.session() as db:
-                id_rows = db.execute(
-                    select(EmailMessageORM.email_id, EmailMessageORM.external_message_id)
-                    .where(
-                        EmailMessageORM.user_id == user_id,
-                        EmailMessageORM.account_id == account_id,
-                    )
-                    .order_by(EmailMessageORM.sent_at.desc())
-                    .limit(200)
-                ).all()
-                chosen_ids: list[str] = []
-                for email_id, ext_id in id_rows:
-                    if not self._ingestor.is_message_ingested(
-                        user_id=user_id,
-                        account_id=account_id,
-                        provider_name=provider_name,
-                        message_id=ext_id,
-                    ):
-                        chosen_ids.append(email_id)
-                        if len(chosen_ids) >= self._memory_batch_size:
-                            break
-                if not chosen_ids:
-                    return []
-                return list(
-                    db.execute(
-                        select(EmailMessageORM).where(
-                            EmailMessageORM.user_id == user_id,
-                            EmailMessageORM.account_id == account_id,
-                            EmailMessageORM.email_id.in_(chosen_ids),
-                        )
-                    ).scalars().all()
-                )
-
-        missing = await asyncio.to_thread(_pick_missing_messages)
-        if not missing:
-            return
-        scope = MemoryScope.create(user_id=user_id, account_id=account_id, provider_name=provider_name)
-
-        email_inputs = tuple(
-            EmailInput(
-                message_id=m.external_message_id,
-                thread_id=m.thread_id,
-                subject=m.subject,
-                sender=m.sender,
-                sent_at=_as_utc(m.sent_at).isoformat() if isinstance(m.sent_at, datetime) else str(m.sent_at),
-                body=m.body_text,
-                attachments=(),
+        try:
+            await self._email_sync.backfill_provider(
+                user_id=user_id, account_id=account_id,
+                batch_size=self._memory_batch_size, max_batches=1,
             )
-            for m in missing
-        )
-        batch = EmailBatch(account_id=account_id, messages=email_inputs, next_cursor=None, complete=False)
-        await self._ingestor.ingest(user_id=user_id, scope=scope, batch=batch)
+        except ScopeIsolationError:
+            # Consent, provider selection or the captured generation changed.
+            return

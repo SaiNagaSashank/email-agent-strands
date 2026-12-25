@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import delete, select
-from sqlalchemy.orm import Session
+from sqlalchemy import delete, or_, select
+from sqlalchemy.orm import Session, defer
 
 from app.db.orm import (
     AgentSessionORM,
@@ -637,7 +637,9 @@ def _to_email_thread(row: EmailThreadORM) -> EmailThread:
     )
 
 
-def _to_email_message(row: EmailMessageORM) -> EmailMessage:
+def _to_email_message(
+    row: EmailMessageORM, *, include_html: bool = True, include_body: bool = True,
+) -> EmailMessage:
     return EmailMessage(
         email_id=row.email_id,
         thread_id=row.thread_id,
@@ -648,8 +650,8 @@ def _to_email_message(row: EmailMessageORM) -> EmailMessage:
         sender=row.sender,
         recipients=list(row.recipients_json or []),
         subject=row.subject,
-        body_text=row.body_text,
-        body_html=row.body_html,
+        body_text=row.body_text if include_body else "",
+        body_html=row.body_html if include_html else None,
         snippet=row.snippet,
         labels=list(row.labels_json or []),
         is_unread=row.is_unread,
@@ -764,7 +766,7 @@ class EmailRepository:
                 EmailThreadORM.user_id == user_id,
                 EmailThreadORM.account_id == account_id,
             )
-            .order_by(EmailThreadORM.last_message_at.desc())
+            .order_by(EmailThreadORM.last_message_at.desc(), EmailThreadORM.thread_id.desc())
         )
         if offset > 0:
             stmt = stmt.offset(offset)
@@ -832,6 +834,13 @@ class EmailRepository:
         account_id: str,
         thread_id: str | None = None,
         query: str | None = None,
+        include_html: bool = True,
+        include_body: bool = True,
+        limit: int | None = None,
+        offset: int = 0,
+        unread: bool = False,
+        with_attachments: bool = False,
+        email_ids: list[str] | None = None,
     ) -> list[EmailMessage]:
         stmt = select(EmailMessageORM).where(
             EmailMessageORM.user_id == user_id,
@@ -839,18 +848,28 @@ class EmailRepository:
         )
         if thread_id is not None:
             stmt = stmt.where(EmailMessageORM.thread_id == thread_id)
-        stmt = stmt.order_by(EmailMessageORM.sent_at.desc())
-        items = [_to_email_message(row) for row in db.execute(stmt).scalars().all()]
+        if email_ids is not None:
+            stmt = stmt.where(EmailMessageORM.email_id.in_(email_ids))
         if query and query.strip():
-            q = query.strip().lower()
-            items = [
-                m
-                for m in items
-                if q in m.subject.lower()
-                or q in m.body_text.lower()
-                or q in m.sender.lower()
-            ]
-        return items
+            q = query.strip()
+            stmt = stmt.where(or_(
+                EmailMessageORM.subject.icontains(q, autoescape=True),
+                EmailMessageORM.sender.icontains(q, autoescape=True),
+                EmailMessageORM.body_text.icontains(q, autoescape=True),
+            ))
+        if unread:
+            stmt = stmt.where(EmailMessageORM.is_unread.is_(True))
+        if with_attachments:
+            stmt = stmt.where(EmailMessageORM.has_attachments.is_(True))
+        stmt = stmt.order_by(EmailMessageORM.sent_at.desc(), EmailMessageORM.email_id.desc())
+        if limit is not None:
+            stmt = stmt.limit(limit).offset(offset)
+        if not include_html:
+            stmt = stmt.options(defer(EmailMessageORM.body_html, raiseload=True))
+        if not include_body:
+            stmt = stmt.options(defer(EmailMessageORM.body_text, raiseload=True))
+        return [_to_email_message(row, include_html=include_html, include_body=include_body)
+                for row in db.scalars(stmt)]
 
     def get_message_scoped(
         self, db: Session, *, user_id: str, account_id: str, email_id: str

@@ -105,7 +105,11 @@ def _classify_gmail_error_response(resp: httpx.Response) -> tuple[bool, bool, fl
             or "concurrent" in msg_lower
         ):
             return True, False, retry_after, reason_text or "rateLimitExceeded"
-        return False, True, None, reason_text or "forbidden"
+        revoked = any(reason in {
+            "autherror", "invalidcredentials", "insufficientpermissions",
+            "access_token_scope_insufficient",
+        } for reason in reasons)
+        return False, revoked, None, reason_text or "forbidden"
 
     if resp.status_code == 401:
         return False, True, None, reason_text or "unauthorized"
@@ -370,7 +374,7 @@ class GmailOAuthConnector(EmailConnector):
                 err_code = str(resp.json().get("error") or "")
             except Exception:
                 pass
-            if err_code in {"invalid_grant", "unauthorized_client"} or resp.status_code in {401, 403}:
+            if err_code == "invalid_grant":
                 raise AuthenticationError("Gmail authorization expired or revoked; reconnect required")
             raise ProviderUnavailableError(f"Gmail OAuth token request failed ({resp.status_code})")
         return dict(resp.json())
@@ -454,7 +458,7 @@ class GmailOAuthConnector(EmailConnector):
             raise AuthenticationError("Gmail access unauthorized or revoked; reconnect required")
         if resp.status_code >= 400:
             raise ProviderUnavailableError(f"Gmail API error ({resp.status_code}: {reason})")
-        return resp.status_code, dict(resp.json())
+        return resp.status_code, await asyncio.to_thread(resp.json)
 
     async def complete_oauth_callback(
         self,
@@ -683,8 +687,7 @@ class GmailOAuthConnector(EmailConnector):
 
             new_access = str(payload.get("access_token") or "")
             if not new_access:
-                self._mark_token_reauth_required(user_id=user_id, account_id=account_id)
-                raise AuthenticationError("Gmail token refresh failed; reconnect required")
+                raise ProviderUnavailableError("Gmail returned no access token during refresh; retry later")
 
             rotated_refresh = payload.get("refresh_token")
             expires_in = int(payload.get("expires_in") or 3600)
@@ -695,7 +698,11 @@ class GmailOAuthConnector(EmailConnector):
                         OAuthTokenORM.account_id == account_id,
                         OAuthTokenORM.provider == self.provider_name,
                     )
-                ).scalar_one()
+                ).scalar_one_or_none()
+                if row is None or row.status != "active":
+                    raise ScopeIsolationError("Gmail credential changed while refresh was running")
+                if self._cipher.decrypt(row.encrypted_access_token) != current_access:
+                    return self._cipher.decrypt(row.encrypted_access_token)
                 row.encrypted_access_token = self._cipher.encrypt(new_access)
                 if rotated_refresh:
                     row.encrypted_refresh_token = self._cipher.encrypt(str(rotated_refresh))
@@ -776,7 +783,7 @@ class GmailOAuthConnector(EmailConnector):
         )
         if status_code == 404 or not raw:
             raise ProviderUnavailableError(f"Gmail message not found: {external_message_id}")
-        return _parse_gmail_message(raw)
+        return await asyncio.to_thread(_parse_gmail_message, raw)
 
     async def get_thread(
         self,
@@ -793,7 +800,7 @@ class GmailOAuthConnector(EmailConnector):
         )
         if status_code == 404 or not raw:
             raise ProviderUnavailableError(f"Gmail thread not found: {external_thread_id}")
-        msgs = [_parse_gmail_message(m) for m in (raw.get("messages") or [])]
+        msgs = await asyncio.to_thread(lambda: [_parse_gmail_message(m) for m in (raw.get("messages") or [])])
         msgs.sort(key=lambda m: m.sent_at)
         participants = sorted({m.sender for m in msgs} | {r for m in msgs for r in m.recipients})
         first = msgs[0] if msgs else None
