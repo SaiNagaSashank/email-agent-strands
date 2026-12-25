@@ -168,7 +168,7 @@ export const api = {
         }),
       },
       { accessToken },
-      60_000,
+      300_000,
     ),
   getWorkspaceStatus: (accessToken: string) =>
     request<WorkspaceStatus>("/api/v1/accounts/workspace-status", {}, { accessToken }),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from collections.abc import Awaitable, Callable
 
@@ -468,40 +469,61 @@ class AccountService:
         )
         if self._ingestor is not None:
             await self._ingestor.clear_account(user_id, account_id)
-        with self._db.session() as db:
-            messages_deleted = self._messages.delete_all_for_account(
-                db, user_id=user_id, account_id=account_id
-            )
-            sessions_deleted = self._sessions.delete_all_for_account(
-                db, user_id=user_id, account_id=account_id
-            )
-            artifacts_deleted = self._artifacts.delete_all_for_account(
-                db, user_id=user_id, account_id=account_id
-            )
-            configs_deleted = self._provider_configs.delete_all_for_account(
-                db, user_id=user_id, account_id=account_id
-            )
-            syncs_deleted = self._sync_statuses.delete_all_for_account(
-                db, user_id=user_id, account_id=account_id
-            )
-            email_counts = self._emails.delete_all_for_account(
-                db, user_id=user_id, account_id=account_id
-            )
-            jobs_deleted = self._jobs.delete_all_for_account(
-                db, user_id=user_id, account_id=account_id
-            )
-            db.execute(
-                delete(OAuthTokenORM).where(
-                    OAuthTokenORM.user_id == user_id,
-                    OAuthTokenORM.account_id == account_id,
+
+        def _delete_sql_records() -> tuple[int, int, int, int, int, dict[str, int], int]:
+            with self._db.session() as db:
+                messages_deleted = self._messages.delete_all_for_account(
+                    db, user_id=user_id, account_id=account_id
                 )
-            )
-            db.execute(
-                delete(OAuthStateORM).where(
-                    OAuthStateORM.user_id == user_id,
-                    OAuthStateORM.account_id == account_id,
+                sessions_deleted = self._sessions.delete_all_for_account(
+                    db, user_id=user_id, account_id=account_id
                 )
-            )
+                artifacts_deleted = self._artifacts.delete_all_for_account(
+                    db, user_id=user_id, account_id=account_id
+                )
+                configs_deleted = self._provider_configs.delete_all_for_account(
+                    db, user_id=user_id, account_id=account_id
+                )
+                syncs_deleted = self._sync_statuses.delete_all_for_account(
+                    db, user_id=user_id, account_id=account_id
+                )
+                email_counts = self._emails.delete_all_for_account(
+                    db, user_id=user_id, account_id=account_id
+                )
+                jobs_deleted = self._jobs.delete_all_for_account(
+                    db, user_id=user_id, account_id=account_id
+                )
+                db.execute(
+                    delete(OAuthTokenORM).where(
+                        OAuthTokenORM.user_id == user_id,
+                        OAuthTokenORM.account_id == account_id,
+                    )
+                )
+                db.execute(
+                    delete(OAuthStateORM).where(
+                        OAuthStateORM.user_id == user_id,
+                        OAuthStateORM.account_id == account_id,
+                    )
+                )
+                return (
+                    messages_deleted,
+                    sessions_deleted,
+                    artifacts_deleted,
+                    configs_deleted,
+                    syncs_deleted,
+                    email_counts,
+                    jobs_deleted,
+                )
+
+        (
+            messages_deleted,
+            sessions_deleted,
+            artifacts_deleted,
+            configs_deleted,
+            syncs_deleted,
+            email_counts,
+            jobs_deleted,
+        ) = await asyncio.to_thread(_delete_sql_records)
 
         summary = AccountClearSummary(
             user_id=user_id,
