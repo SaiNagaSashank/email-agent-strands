@@ -130,7 +130,22 @@ async def gmail_callback(
 
     if same_account is not None:
         if same_account.status == AccountStatus.ARCHIVED:
-            raise ConflictError("This Gmail workspace is archived. Restore it from Archived Workspaces before reconnecting.")
+            target_snapshot = container.snapshots.get_latest_snapshot_for_email(
+                user_id=user_id, email=email_address
+            )
+            if target_snapshot is not None:
+                await container.snapshots.restore_workspace(
+                    user_id=user_id, snapshot_id=target_snapshot.snapshot_id
+                )
+                account = container.accounts.get_account(
+                    user_id=user_id, account_id=target_snapshot.account_id
+                )
+            else:
+                account, _ = await container.accounts.reconnect_account(
+                    user_id=user_id,
+                    account_id=same_account.account_id,
+                    retention_action=RetentionAction.RETAIN,
+                )
         elif same_account.status != AccountStatus.ACTIVE:
             account, _ = await container.accounts.reconnect_account(
                 user_id=user_id,

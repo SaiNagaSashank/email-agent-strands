@@ -218,6 +218,7 @@ export const api = {
       "/api/v1/email/gmail/callback",
       { method: "POST", body: JSON.stringify({ code, state }) },
       { accessToken },
+      300_000,
     ),
   confirmGmailSwitch: (
     accessToken: string,
