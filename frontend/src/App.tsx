@@ -388,7 +388,9 @@ export function App() {
         <div className="modal-backdrop">
           <div className="modal-card" role="status">
             <RefreshCw className="spin" /> {w.archiveBusy} ·{" "}
-            {ws?.operation_stage?.replaceAll("_", " ")}
+            {ws?.operation_stage && !ws.operation_stage.endsWith("_failed") && ws.operation_stage !== "completed" && ws.operation_stage !== "idle"
+              ? ws.operation_stage.replaceAll("_", " ")
+              : "starting…"}
           </div>
         </div>
       )}
