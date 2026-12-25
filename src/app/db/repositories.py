@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, or_, select, text
 from sqlalchemy.orm import Session, defer
 
 from app.db.orm import (
@@ -852,11 +852,34 @@ class EmailRepository:
             stmt = stmt.where(EmailMessageORM.email_id.in_(email_ids))
         if query and query.strip():
             q = query.strip()
-            stmt = stmt.where(or_(
-                EmailMessageORM.subject.icontains(q, autoescape=True),
-                EmailMessageORM.sender.icontains(q, autoescape=True),
-                EmailMessageORM.body_text.icontains(q, autoescape=True),
-            ))
+            used_fts = False
+            bind = db.get_bind()
+            if bind.dialect.name == "sqlite" and len(q) >= 3:
+                has_fts = (
+                    db.execute(
+                        text(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='email_messages_fts'"
+                        )
+                    ).fetchone()
+                    is not None
+                )
+                if has_fts:
+                    # Quote phrase for trigram MATCH so punctuation/operators match literally.
+                    fts_query = '"' + q.replace('"', '""') + '"'
+                    stmt = stmt.where(
+                        text(
+                            "email_messages.rowid IN ("
+                            "SELECT rowid FROM email_messages_fts WHERE email_messages_fts MATCH :fts_q"
+                            ")"
+                        ).bindparams(fts_q=fts_query)
+                    )
+                    used_fts = True
+            if not used_fts:
+                stmt = stmt.where(or_(
+                    EmailMessageORM.subject.icontains(q, autoescape=True),
+                    EmailMessageORM.sender.icontains(q, autoescape=True),
+                    EmailMessageORM.body_text.icontains(q, autoescape=True),
+                ))
         if unread:
             stmt = stmt.where(EmailMessageORM.is_unread.is_(True))
         if with_attachments:

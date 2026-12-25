@@ -86,8 +86,11 @@ class ProviderObservations:
         if name not in ("agent", "storage") and self.epoch != self.container.workspace.lifecycle_epoch:
             sample = None
         value = {**defaults, **(sample[2] if sample else {})}
-        if state is None and (sample is None or time.monotonic() - sample[0] > 20):
-            state = "checking"
+        if state is None:
+            if sample is None:
+                state = "checking"
+            elif (time.monotonic() - sample[0] > 20) and not self.container.workspace._gate.locked():
+                state = "checking"
         if state is not None:
             value.update(status=state, ready=False, healthy=False)
         else:
