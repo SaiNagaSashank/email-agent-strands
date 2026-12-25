@@ -19,12 +19,12 @@ from app.integrations.live.worker import (
 from app.models.memory import MemoryCreateRequest, MemoryScope
 
 
-def _fake_worker_script(tmp_path: Path) -> Path:
+def _fake_worker_script(tmp_path: Path, *, ready_delay_s: float = 0.0) -> Path:
     script = tmp_path / "fake_worker.py"
-    script.write_text(
-        """
+    script_body = """
 import json, os, sys, time
 init = json.loads(sys.stdin.readline())
+time.sleep(READY_DELAY_S)
 lock_file = os.path.join(init["data_root"], "held.db")
 os.makedirs(init["data_root"], exist_ok=True)
 fh = open(lock_file, "a+b")
@@ -69,10 +69,37 @@ while True:
     elif op == "list_memories":
         sys.stdout.write(json.dumps({"id": req["id"], "ok": True, "result": []}) + "\\n")
         sys.stdout.flush()
-""",
-        encoding="utf-8",
-    )
+""".replace("READY_DELAY_S", repr(ready_delay_s))
+    script.write_text(script_body, encoding="utf-8")
     return script
+
+
+@pytest.mark.asyncio
+async def test_worker_startup_deadline_is_independent_of_runtime_rpc_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_script = _fake_worker_script(tmp_path, ready_delay_s=0.2)
+    orig_exec = asyncio.create_subprocess_exec
+
+    async def patched_exec(program, *args, **kwargs):
+        if "-m" in args and "app.integrations.live.worker_process" in args:
+            return await orig_exec(sys.executable, "-u", str(fake_script), **kwargs)
+        return await orig_exec(program, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", patched_exec)
+    provider = CogneeSubprocessProvider(CogneeWorkerConfig(
+        data_root=str(tmp_path / "startup-deadline"),
+        llm_api_key=None, embedding_api_key=None, llm_model="m", llm_region="us-east-1",
+        embedding_model="e", embedding_region="ap-south-1", timeout=0.05,
+        startup_timeout=1.0, shutdown_timeout=1.0,
+    ))
+
+    await provider.start()
+    assert provider.lifecycle_state == ManagedProviderState.READY
+    health = await provider.health_check()
+    assert health.healthy is True
+    await provider.close()
+    assert provider.confirm_handles_released() is True
 
 
 class _TerminationRefusedProcess:

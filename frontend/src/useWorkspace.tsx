@@ -65,7 +65,7 @@ function resolveStartupIdentity(): Promise<StartupIdentity> {
   return request;
 }
 
-export function useWorkspace() {
+export function useWorkspace(page: string) {
   const [user, setUser] = useState<User | null>(null);
   const [accessToken, setAccessToken] = useState<string>("");
   const [accounts, setAccounts] = useState<ConnectedAccount[]>([]);
@@ -294,26 +294,10 @@ export function useWorkspace() {
         setAccounts(allAccounts);
         const firstActive = allAccounts.find((a) => a.status === "active" && a.provider === "gmail") || null;
         setActiveAccountId(firstActive?.account_id || null);
-        // Identity hydration is enough to render the application. Provider, health,
-        // connector, consent, and workspace probes are independent background work.
+        // Account hydration owns the inbox and history. Management panels
+        // request their data when opened, so they do not queue ahead of either.
         setLoading(false);
-        void api.listProviders().then((value) => { if (!cancelled) setProviders(value); }).catch(() => {});
-        void api.healthReady().then((value) => { if (!cancelled) setHealthInfo(value); }).catch(() => {});
-        void api.listConnectors().then((value) => { if (!cancelled) setGmailConfigured(value.gmail_oauth_configured); }).catch(() => {});
-        void api.getProvidersStatus().then((value) => { if (!cancelled) setProvidersStatus(value); }).catch(() => {});
-        api
-          .getBedrockConsent(token)
-          .then((c) => {
-            if (!cancelled)
-              setBedrockConsent({
-                authorized: c.bedrock_gmail_authorized,
-                notice: c.notice,
-              });
-          })
-          .catch(() => {});
-        void api.listSnapshots(token).then((snaps) => { if (!cancelled) setSnapshots(snaps); }).catch(() => {});
-        void api.getWorkspaceStatus(token).then((ws) => { if (!cancelled) setWorkspaceStatus(ws); }).catch(() => {});
-
+        if (firstActive) void loadAccountScope(token, firstActive);
         // Handle OAuth callback params if returning from Google OAuth consent
         const params = new URLSearchParams(window.location.search);
         const oauthCode = params.get("code");
@@ -357,7 +341,7 @@ export function useWorkspace() {
               });
               setActiveAccountId(newAcct.account_id);
               const consentRequest = allowOnboardingAI
-                ? api.setBedrockConsent(token, true)
+                ? api.setBedrockConsent(token, newAcct.account_id, true)
                 : api.getBedrockConsent(token);
               void consentRequest.then((consent) => {
                 if (!cancelled) setBedrockConsent({ authorized: consent.bedrock_gmail_authorized, notice: consent.notice });
@@ -387,11 +371,7 @@ export function useWorkspace() {
           }
         }
 
-        if (firstActive) {
-          void loadAccountScope(token, firstActive).catch((error) => {
-            if (!cancelled) setErrorMsg(error instanceof Error ? `Account data could not be loaded: ${error.message}` : "Account data could not be loaded. Retry from Settings.");
-          });
-        }
+
       } catch (err) {
         if (!cancelled) {
           setErrorMsg(err instanceof Error ? err.message : "Bootstrap failed");
@@ -406,6 +386,33 @@ export function useWorkspace() {
       cancelled = true;
     };
   }, [loadAccountScope, startupAttempt]);
+
+  useEffect(() => {
+    if (!accessToken) return;
+    let active = true;
+    const apply = <T,>(request: Promise<T>, commit: (value: T) => void) => {
+      void request.then((value) => { if (active) commit(value); }).catch(() => {});
+    };
+    if (!activeAccountId || page === "Settings") {
+      apply(api.listConnectors(), (value) => setGmailConfigured(value.gmail_oauth_configured));
+    }
+    if (page === "Settings") {
+      apply(api.health(), setHealthInfo);
+      apply(api.getBedrockConsent(accessToken), (value) => setBedrockConsent({
+        authorized: value.bedrock_gmail_authorized, notice: value.notice,
+      }));
+    }
+    if (page === "Archived Workspaces") {
+      apply(api.listSnapshots(accessToken), setSnapshots);
+    }
+    if (page === "Settings" || page === "Archived Workspaces") {
+      apply(api.getWorkspaceStatus(accessToken), setWorkspaceStatus);
+    }
+    if (page === "Memory Explorer" || page === "Memory Visualizer" || page === "Synchronization") {
+      apply(api.listProviders(), setProviders);
+    }
+    return () => { active = false; };
+  }, [accessToken, activeAccountId, page]);
 
   const handleSelectAccount = async (acct: ConnectedAccount) => {
     if (!accessToken || acct.status !== "active" || acct.provider !== "gmail") return;
@@ -504,7 +511,7 @@ export function useWorkspace() {
   useEffect(() => {
     let active = true;
     let pending = false;
-    const timer = window.setInterval(async () => {
+    const refresh = async () => {
       if (pending) return;
       pending = true;
       try {
@@ -515,7 +522,9 @@ export function useWorkspace() {
       } finally {
         pending = false;
       }
-    }, 5000);
+    };
+    void refresh();
+    const timer = window.setInterval(refresh, 5000);
     return () => { active = false; window.clearInterval(timer); };
   }, []);
   const handleSelectThread = async (threadId: string) => {

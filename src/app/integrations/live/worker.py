@@ -95,6 +95,7 @@ class CogneeWorkerConfig:
     embedding_model: str
     embedding_region: str
     timeout: float = 180.0
+    startup_timeout: float = 300.0
     shutdown_timeout: float = 15.0
 
 
@@ -287,7 +288,7 @@ class CogneeSubprocessProvider(MemoryProvider):
             proc.stdin.write((json.dumps(init_payload) + "\n").encode("utf-8"))
             await proc.stdin.drain()
             ready_line = await asyncio.wait_for(
-                proc.stdout.readline(), timeout=self._config.timeout
+                proc.stdout.readline(), timeout=self._config.startup_timeout
             )
             if not ready_line:
                 raise RetryableMemoryProviderError(

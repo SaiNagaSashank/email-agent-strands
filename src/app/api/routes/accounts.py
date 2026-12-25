@@ -76,13 +76,13 @@ def get_bedrock_consent(
 
 
 @router.post("/auth/bedrock-consent")
-async def set_bedrock_consent(
+def set_bedrock_consent(
     payload: BedrockConsentRequest,
     user_id: str = Depends(require_user_id),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
     authorized = container.workspace.set_bedrock_gmail_authorized(
-        user_id=user_id, authorized=payload.authorized
+        user_id=user_id, authorized=payload.authorized, account_id=payload.account_id
     )
     return {
         "bedrock_gmail_authorized": authorized,

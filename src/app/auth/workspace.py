@@ -176,18 +176,43 @@ class WorkspaceCoordinator:
             if acct.provider != "gmail":
                 return
             row = db.get(WorkspaceLeaseORM, user_id)
-            consented = bool(row and row.bedrock_gmail_authorized)
-            if not (allow_live_llm_for_gmail or consented):
+            consented = bool(
+                row and row.active_account_id == account_id
+                and row.workspace_state == "active" and row.pending_reset_account_id is None
+                and row.bedrock_gmail_authorized and acct.status == "active"
+            )
+            if not consented:
                 raise ScopeIsolationError(
                     f"External AI processing ({operation}) for real Gmail accounts is disabled "
                     "until explicit user authorization is granted."
                 )
 
-    def set_bedrock_gmail_authorized(self, *, user_id: str, authorized: bool) -> bool:
+    def set_bedrock_gmail_authorized(
+        self, *, user_id: str, authorized: bool, account_id: str | None = None,
+    ) -> bool:
+        from sqlalchemy import exists, update
+        from app.db.orm import ConnectedAccountORM
+
         with self._db.session() as db:
-            row = self._get_or_create_row(db, user_id)
-            row.bedrock_gmail_authorized = authorized
-            row.updated_at = utc_now()
+            row = db.get(WorkspaceLeaseORM, user_id)
+            target = account_id or (row.active_account_id if row else None)
+            if target is None:
+                raise ConflictError("Select an active Gmail account before changing consent.")
+            account_active = exists().where(
+                ConnectedAccountORM.account_id == target,
+                ConnectedAccountORM.user_id == user_id,
+                ConnectedAccountORM.provider == "gmail",
+                ConnectedAccountORM.status == "active",
+            )
+            result = db.execute(update(WorkspaceLeaseORM).where(
+                WorkspaceLeaseORM.user_id == user_id,
+                WorkspaceLeaseORM.active_account_id == target,
+                WorkspaceLeaseORM.workspace_state == "active",
+                WorkspaceLeaseORM.pending_reset_account_id.is_(None),
+                account_active,
+            ).values(bedrock_gmail_authorized=authorized, updated_at=utc_now()))
+            if result.rowcount != 1:
+                raise ConflictError("The active Gmail account changed. Reload before changing consent.")
         logger.info("bedrock_gmail_consent_updated", user_id=user_id, authorized=authorized)
         return authorized
 
@@ -227,6 +252,8 @@ class WorkspaceCoordinator:
                 )
             if row.workspace_state in ("archiving", "restoring", "failed"):
                 raise ConflictError("Workspace recovery must complete before activation.")
+            if row.active_account_id != account_id:
+                row.bedrock_gmail_authorized = False
             row.workspace_state = "active"
             row.active_account_id = account_id
             row.pending_reset_account_id = None
@@ -248,6 +275,7 @@ class WorkspaceCoordinator:
                 row = self._get_or_create_row(db, user_id)
                 row.generation += 1
                 row.active_account_id = None
+                row.bedrock_gmail_authorized = False
                 row.pending_reset_account_id = previous_account_id
                 row.updated_at = utc_now()
 

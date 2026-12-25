@@ -157,9 +157,9 @@ def _install_provider_trees(
             source = source.resolve()
             destination = destinations[label].resolve()
             destination.parent.mkdir(parents=True, exist_ok=True)
-            staged = destination.parent / f".{destination.name}.{operation_id}.restore-stage"
-            backup = destination.parent / f".{destination.name}.{operation_id}.restore-backup"
-            displaced = destination.parent / f".{destination.name}.{operation_id}.restore-displaced"
+            staged = _provider_transaction_path(destination, operation_id, "stage")
+            backup = _provider_transaction_path(destination, operation_id, "backup")
+            displaced = _provider_transaction_path(destination, operation_id, "displaced")
             journal = destination.parent / f".{destination.name}.{operation_id}.restore-journal.json"
             if journal.exists() or backup.exists() or displaced.exists():
                 raise RuntimeError(f"Unresolved previous restore transaction exists for {label}")
@@ -241,6 +241,23 @@ def _install_provider_trees(
         raise
 
 
+def _provider_transaction_path(destination: Path, operation_id: str, role: str) -> Path:
+    """Return a short sibling path for Windows MAX_PATH-safe tree operations.
+
+    LanceDB segment filenames can already bring a valid provider path close to
+    the legacy 260-character Win32 limit. Transaction directory names therefore
+    must stay compact. The operation digest prevents collisions while keeping
+    the added path length bounded. Journal paths remain human-readable and
+    version 1 journals retain their original naming convention.
+    """
+    if role not in {"stage", "backup", "displaced"}:
+        raise ValueError("Unknown provider transaction path role")
+    digest = hashlib.sha256(operation_id.encode("utf-8")).hexdigest()[:12]
+    provider_code = hashlib.sha256(destination.name.casefold().encode("utf-8")).hexdigest()[:2]
+    role_code = {"stage": "s", "backup": "b", "displaced": "d"}[role]
+    return destination.parent / f".{provider_code}-{digest}-{role_code}"
+
+
 @dataclass
 class ProviderTreeTransaction:
     provider: str
@@ -310,7 +327,7 @@ def _write_provider_transaction_journal(
     if phase is not None:
         transaction.phase = phase
     payload = {
-        "version": 1,
+        "version": 2,
         "operation_id": transaction.operation_id,
         "provider": transaction.provider,
         "destination": str(transaction.destination),
@@ -457,7 +474,8 @@ def _read_provider_transaction_journal(
     journal: Path, *, expected_destination: Path
 ) -> ProviderTreeTransaction:
     payload = json.loads(journal.read_text(encoding="utf-8"))
-    if payload.get("version") != 1:
+    version = payload.get("version")
+    if version not in {1, 2}:
         raise RuntimeError("Unsupported provider restore journal version")
     destination = Path(payload["destination"]).resolve()
     expected_destination = expected_destination.resolve()
@@ -472,9 +490,18 @@ def _read_provider_transaction_journal(
     staged = Path(payload["staged"]).resolve()
     backup = Path(payload["backup"]).resolve() if payload.get("backup") else None
     displaced = Path(payload["displaced"]).resolve() if payload.get("displaced") else None
-    expected_staged = destination.parent / f".{destination.name}.{operation_id}.restore-stage"
-    expected_backup = destination.parent / f".{destination.name}.{operation_id}.restore-backup"
-    expected_displaced = destination.parent / f".{destination.name}.{operation_id}.restore-displaced"
+    expected_staged = (
+        _provider_transaction_path(destination, operation_id, "stage")
+        if version == 2 else destination.parent / f".{destination.name}.{operation_id}.restore-stage"
+    )
+    expected_backup = (
+        _provider_transaction_path(destination, operation_id, "backup")
+        if version == 2 else destination.parent / f".{destination.name}.{operation_id}.restore-backup"
+    )
+    expected_displaced = (
+        _provider_transaction_path(destination, operation_id, "displaced")
+        if version == 2 else destination.parent / f".{destination.name}.{operation_id}.restore-displaced"
+    )
     if staged != expected_staged.resolve():
         raise RuntimeError("Provider restore staged path does not match its operation id")
     if not isinstance(payload.get("original_exists"), bool):

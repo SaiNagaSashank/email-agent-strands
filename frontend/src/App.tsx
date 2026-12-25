@@ -34,10 +34,10 @@ const nav = [
   ["Settings", Settings],
 ] as const;
 export function App() {
-  const w = useWorkspace(),
+  const [page, go] = useState("AI Assistant");
+  const w = useWorkspace(page),
     a = w.activeAccount;
-  const [page, go] = useState("AI Assistant"),
-    [compact, collapse] = useState(false),
+  const [compact, collapse] = useState(false),
     [drawer, toggle] = useState(false),
     [mode, dock] = useState(innerWidth >= 1200 ? "dock" : "off"),
     [dark, theme] = useState(localStorage.theme === "dark"),

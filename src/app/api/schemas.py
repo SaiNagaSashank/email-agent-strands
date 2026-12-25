@@ -90,6 +90,7 @@ class DeleteSnapshotRequest(BaseModel):
 class BedrockConsentRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    account_id: str = Field(min_length=1)
     authorized: bool
 
 

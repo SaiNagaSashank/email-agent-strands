@@ -113,7 +113,7 @@ def test_windows_fallback_install_failure_restores_original_tree(tmp_path: Path,
     def fail_after_old_tree_was_moved(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
         nonlocal denied_root_renames
         source_path, target_path = Path(src), Path(dst)
-        if source_path == active and target_path.name.endswith("restore-displaced"):
+        if source_path == active and target_path == snapshots._provider_transaction_path(active, "fault-reproduction", "displaced"):
             denied_root_renames += 1
             raise PermissionError("simulated Windows provider directory handle")
         if source_path.name.endswith("restore-tmp") and target_path == active / "b-new.db":
@@ -158,6 +158,33 @@ def test_windows_fallback_success_keeps_backup_until_commit(tmp_path: Path, monk
     assert not transactions[0].backup.exists()
 
 
+def test_restore_transaction_paths_stay_within_windows_legacy_limit(tmp_path: Path) -> None:
+    """Exercise LanceDB-shaped deep paths close to Win32 MAX_PATH."""
+    operation_id = "12345678-1234-4234-8234-123456789abc"
+    relative = Path("vectors.lance.db") / "DocumentChunk_text.lance" / "data" / ("a" * 32 + ".lance")
+    filler_length = max(1, 215 - len(str(tmp_path)) - len(str(Path("cognee") / relative)) - 1)
+    root = tmp_path / ("d" * filler_length)
+    source, active = root / "source", root / "cognee"
+    _write(source / relative, b"synthetic lance segment")
+    _write(active / relative, b"previous lance segment")
+    original_file_path_length = len(str(active / relative))
+    legacy_backup = active.parent / f".{active.name}.{operation_id}.restore-backup"
+    compact_backup = snapshots._provider_transaction_path(active, operation_id, "backup") / relative
+    assert original_file_path_length < 260
+    assert len(str(legacy_backup / relative)) >= 260
+    assert len(str(compact_backup)) < 260
+
+    transactions = snapshots._install_provider_trees(
+        {"cognee": source}, {"cognee": active}, operation_id=operation_id
+    )
+    assert snapshots._provider_tree_inventory(active) == snapshots._provider_tree_inventory(source)
+    assert transactions[0].backup is not None
+    assert snapshots._provider_tree_inventory(transactions[0].backup)[relative.as_posix()]["sha256"] == hashlib.sha256(
+        b"previous lance segment"
+    ).hexdigest()
+    snapshots._commit_provider_trees(transactions)
+
+
 def test_failure_during_backup_copy_preserves_original_checksum(tmp_path: Path, monkeypatch) -> None:
     source, active = tmp_path / "stage", tmp_path / "active"
     source.mkdir()
@@ -169,7 +196,7 @@ def test_failure_during_backup_copy_preserves_original_checksum(tmp_path: Path, 
 
     def fail_backup_copy(src, dst, *args, **kwargs):
         nonlocal calls
-        if Path(src) == active and Path(dst).name.endswith("restore-backup"):
+        if Path(src) == active and Path(dst) == snapshots._provider_transaction_path(active, "backup-fault", "backup"):
             calls += 1
             Path(dst).mkdir()
             _write(Path(dst) / "partial.db", b"partial backup")
@@ -221,7 +248,7 @@ def test_interrupted_rollback_is_repeatable_after_restart(tmp_path: Path, monkey
     real_replace = os.replace
 
     def process_termination(src, dst):
-        if Path(src) == active and Path(dst).name.endswith("restore-displaced"):
+        if Path(src) == active and Path(dst) == snapshots._provider_transaction_path(active, "restart-fault", "displaced"):
             raise PermissionError("Windows locked directory")
         if Path(dst) == active / "new.db" and Path(src).name.endswith("restore-tmp"):
             raise SystemExit("simulated process termination")
@@ -272,7 +299,7 @@ def test_process_restart_during_second_provider_install_recovers_both(tmp_path: 
 
     def terminate_during_mem0(src, dst):
         source_path, target_path = Path(src), Path(dst)
-        if any(source_path == active and target_path.name.endswith("restore-displaced")
+        if any(source_path == active and target_path == snapshots._provider_transaction_path(active, "second-restart", "displaced")
                for active in actives.values()):
             raise PermissionError("simulated Windows lock")
         if source_path.name.endswith("restore-tmp") and target_path == actives["mem0"] / "new.db":
@@ -465,7 +492,7 @@ def test_application_restart_recovers_pending_journal_before_provider_startup(
 
     def terminate_install(src, dst):
         source_path, target_path = Path(src), Path(dst)
-        if source_path == active and target_path.name.endswith("restore-displaced"):
+        if source_path == active and target_path == snapshots._provider_transaction_path(active, "startup-recovery", "displaced"):
             raise PermissionError("Windows directory lock")
         if source_path.name.endswith("restore-tmp") and target_path == active / "graph.db":
             raise SystemExit("terminate process after journal is durable")

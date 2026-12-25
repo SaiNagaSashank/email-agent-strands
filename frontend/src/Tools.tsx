@@ -401,10 +401,12 @@ export function Tools({
                 disabled={locked || a?.provider !== "gmail"}
                 checked={w.bedrockConsent.authorized}
                 onChange={(e) => {
+                  if (!a) return;
                   const checked = e.target.checked;
                   void w.run(async () => {
                     const r = await api.setBedrockConsent(
                       w.accessToken,
+                      a.account_id,
                       checked,
                     );
                     w.setBedrockConsent({

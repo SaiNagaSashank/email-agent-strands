@@ -149,6 +149,9 @@ class Mem0MemoryProvider(_ProviderBase):
         mem0_dir = Path(os.getenv("MEM0_DIR", str(Path(path) / ".mem0")))
         mem0_dir.mkdir(parents=True, exist_ok=True)
         os.environ["MEM0_DIR"] = str(mem0_dir)
+        # Do not initialize a second persistent Qdrant client for SDK telemetry
+        # or contact a third-party service during local provider startup.
+        os.environ["MEM0_TELEMETRY"] = "false"
         from mem0 import Memory
         config = {
             "version": "v1.1", "vector_store": {"provider": "qdrant",

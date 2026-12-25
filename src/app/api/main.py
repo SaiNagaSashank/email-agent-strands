@@ -46,10 +46,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         container.provider_observations = providers.ProviderObservations(container)
         app.state.container = container
         app.state.startup_pending = True
+        app.state.startup_recovery_complete = False
 
         async def initialize() -> None:
-            await container.initialize_live_providers()
+            # Reconcile durable archive/restore state before opening providers.
+            # Once this barrier is complete, account and conversation metadata
+            # can be used while provider startup continues in the background.
             await container.snapshots.recover_interrupted_operations()
+            app.state.startup_recovery_complete = True
+            await container.initialize_live_providers()
             await container.provider_observations.start()
             container.sync_scheduler.start()
             app.state.startup_pending = False
@@ -98,7 +103,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         started = perf_counter()
         try:
             identity_write = request.url.path in {"/api/v1/users", "/api/v1/auth/resume-demo"}
+            metadata_write = (
+                request.method == "POST"
+                and request.url.path in {"/api/v1/accounts", "/api/v1/sessions"}
+                and getattr(app.state, "startup_recovery_complete", False)
+            )
             if (getattr(app.state, "startup_pending", False) and not identity_write
+                    and not metadata_write
                     and request.method in {"POST", "PUT", "PATCH", "DELETE"}):
                 response = JSONResponse(status_code=503, content={
                     "error": "WorkspaceStarting",

@@ -29,8 +29,24 @@ def test_live_startup_serves_health_before_provider_initialization(test_settings
         try:
             assert started.wait(3)
             assert client.get("/health").status_code == 200
-            assert client.post("/api/v1/users", json={"display_name": "Warmup"}).status_code == 201
-            assert client.post("/api/v1/accounts", json={}).status_code == 503
+            user = client.post("/api/v1/users", json={"display_name": "Warmup"}).json()
+            headers = {"Authorization": f"Bearer {user['access_token']}"}
+            account = client.post(
+                "/api/v1/accounts", headers=headers,
+                json={"display_label": "Warmup synthetic Gmail", "provider": "gmail",
+                      "external_account_id": "warmup@example.invalid", "email": "warmup@example.invalid"},
+            )
+            assert account.status_code == 201, account.text
+            headers["X-Account-Id"] = account.json()["account_id"]
+            session = client.post("/api/v1/sessions", headers=headers, json={"title": "Warmup"})
+            assert session.status_code == 201, session.text
+            # Provider dependent inference stays blocked until its live worker
+            # initializes; metadata remains usable during the cold start.
+            turn = client.post(
+                f"/api/v1/sessions/{session.json()['session_id']}/turns",
+                headers=headers, json={"user_input": "Synthetic warmup"},
+            )
+            assert turn.status_code == 503
         finally:
             release.set()
 

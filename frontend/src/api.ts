@@ -80,6 +80,7 @@ async function request<T>(
 }
 
 export const api = {
+  health: () => request<Record<string, unknown>>("/health"),
   healthReady: () => request<Record<string, unknown>>("/health/ready"),
   createUser: (displayName: string, email?: string) =>
     request<User>("/api/v1/users", {
@@ -105,10 +106,10 @@ export const api = {
       {},
       { accessToken },
     ),
-  setBedrockConsent: (accessToken: string, authorized: boolean) =>
+  setBedrockConsent: (accessToken: string, accountId: string, authorized: boolean) =>
     request<{ bedrock_gmail_authorized: boolean; notice: string }>(
       "/api/v1/auth/bedrock-consent",
-      { method: "POST", body: JSON.stringify({ authorized }) },
+      { method: "POST", body: JSON.stringify({ account_id: accountId, authorized }) },
       { accessToken },
     ),
   listAccounts: (accessToken: string) =>

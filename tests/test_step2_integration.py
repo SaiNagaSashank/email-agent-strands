@@ -86,11 +86,16 @@ async def test_bedrock_privacy_consent_endpoint_and_no_silent_fallback(
     assert c_get.status_code == 200
     assert c_get.json()["bedrock_gmail_authorized"] is False
 
-    # Explicitly authorize
+    # Explicit consent is bound to a selected Gmail workspace.
+    account = client.post("/api/v1/accounts", headers=headers, json={
+        "display_label": "Consent Gmail", "provider": "gmail",
+    }).json()
+    assert client.post("/api/v1/auth/bedrock-consent", headers=headers,
+                       json={"account_id": "another-account", "authorized": True}).status_code == 409
     c_set = client.post(
         "/api/v1/auth/bedrock-consent",
         headers=headers,
-        json={"authorized": True},
+        json={"account_id": account["account_id"], "authorized": True},
     )
     assert c_set.status_code == 200
     assert c_set.json()["bedrock_gmail_authorized"] is True

@@ -206,10 +206,10 @@ foreach ($port in @(19333,18080,18888,$SeaweedS3Port)) { Wait-Port $port 60 'Sea
 
 $backendArgs = @('-m','uvicorn','app.api.main:create_app','--factory','--host','127.0.0.1','--port',"$ApiPort",'--workers','1','--no-access-log')
 Start-Tracked 'backend' $python $backendArgs $root 'uvicorn'
-Wait-Http "http://127.0.0.1:$ApiPort/health/ready" 300 'FastAPI readiness' | Out-Null
-$providerStatus = Invoke-RestMethod -Uri "http://127.0.0.1:$ApiPort/api/v1/providers/status" -TimeoutSec 10
-if (-not $providerStatus.agent.ready -or -not $providerStatus.memory.cognee.ready -or -not $providerStatus.memory.mem0.ready -or -not $providerStatus.object_storage.ready) {
-    throw "One or more configured live providers are not ready (agent=$($providerStatus.agent.ready), cognee=$($providerStatus.memory.cognee.ready), mem0=$($providerStatus.memory.mem0.ready), object_storage=$($providerStatus.object_storage.ready)). The launcher will not fall back to mocks; inspect sanitized health status and private logs."
+$health = (Wait-Http "http://127.0.0.1:$ApiPort/health" 90 'FastAPI liveness').Content | ConvertFrom-Json
+$expectedCommit = (& git -C $root rev-parse --short=12 HEAD).Trim()
+if ($health.commit_sha -ne $expectedCommit) {
+    throw "The running backend reports $($health.commit_sha), but this worktree is at $expectedCommit. Restart the tracked services before using this deployment."
 }
 
 $node = (Get-Command node.exe).Source
@@ -218,5 +218,13 @@ $node = (Get-Command node.exe).Source
     Start-Tracked 'frontend' $node $frontArgs (Join-Path $root 'frontend') 'vite.js'
 Wait-Http "http://127.0.0.1:$FrontendPort/" 60 'React frontend' | Out-Null
 
-Write-DemoStatus "Demo ready: http://127.0.0.1:$FrontendPort (API http://127.0.0.1:$ApiPort). Gmail AI override remains OFF; per-user consent also starts false."
+try {
+    $providerStatus = Invoke-RestMethod -Uri "http://127.0.0.1:$ApiPort/api/v1/providers/status" -TimeoutSec 5
+    if (-not $providerStatus.agent.ready -or -not $providerStatus.memory.cognee.ready -or -not $providerStatus.memory.mem0.ready -or -not $providerStatus.object_storage.ready) {
+        Write-Warning 'One or more live providers are still starting or need attention. The inbox and recovery screens are available. Check Settings & Health.'
+    }
+} catch {
+    Write-Warning 'Provider status has not responded. Check Settings & Health.'
+}
+Write-DemoStatus "Application available: http://127.0.0.1:$FrontendPort (API http://127.0.0.1:$ApiPort). Gmail AI override remains OFF; per-user consent also starts false."
 Write-DemoStatus "Persistent demo SeaweedFS data: $seaweedData. Private logs/config are under data/demo and are ignored by Git."
