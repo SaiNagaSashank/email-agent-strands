@@ -116,7 +116,9 @@ class EmailMemoryIngestor:
         self.metrics = metrics or IngestionMetricsRecorder()
         self._storage_sem = asyncio.Semaphore(4)
         self._provider_sems: dict[str, asyncio.Semaphore] = {}
-        with sqlite3.connect(self._path) as db:
+        with sqlite3.connect(self._path, timeout=15.0) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA busy_timeout=5000")
             db.execute(
                 """CREATE TABLE IF NOT EXISTS ingestion (
                 user_id TEXT NOT NULL, account_id TEXT NOT NULL, provider TEXT NOT NULL,
@@ -423,7 +425,8 @@ class EmailMemoryIngestor:
 
     async def coverage(self, *, user_id: str, account_id: str, provider_name: str, available: int) -> IngestionCoverage:
         def read() -> tuple[int, str | None, bool, int, int, int]:
-            with sqlite3.connect(self._path) as db:
+            with sqlite3.connect(self._path, timeout=15.0) as db:
+                db.execute("PRAGMA busy_timeout=5000")
                 count = db.execute(
                     "SELECT COUNT(*) FROM ingestion WHERE user_id=? AND account_id=? AND provider=?",
                     (user_id, account_id, provider_name),
