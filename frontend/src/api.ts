@@ -194,7 +194,7 @@ export const api = {
       `/api/v1/accounts/snapshots/${snapshotId}/restore`,
       { method: "POST" },
       { accessToken },
-      300_000,
+      600_000,
     ),
   deleteSnapshot: (accessToken: string, snapshotId: string, confirmDelete: boolean) =>
     request<{ snapshot_id: string; deleted: boolean }>(

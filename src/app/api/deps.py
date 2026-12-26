@@ -233,6 +233,9 @@ class AppContainer:
             close_mem0 = getattr(existing_mem0, "close", None)
             if close_mem0 is not None:
                 await close_mem0()
+        existing_mem0 = None
+        import gc
+        gc.collect()
         bedrock_routing = {
             "enabled": self.settings.bedrock_load_balancing_enabled,
             "extraction_api_key": (self.settings.bedrock_extraction_api_key.get_secret_value()

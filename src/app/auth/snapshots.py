@@ -2372,6 +2372,12 @@ class WorkspaceSnapshotService:
                         installed_provider_trees = _install_provider_trees(
                             source_roots, destinations, operation_id=snapshot_id
                         )
+                        for label, dest_root in destinations.items():
+                            if label == "mem0":
+                                try:
+                                    (dest_root / ".lock").unlink(missing_ok=True)
+                                except OSError:
+                                    pass
                         if self._reinit_providers_fn is not None:
                             restore_phase = "provider_reopen"
                             provider_reopen_attempted = True
