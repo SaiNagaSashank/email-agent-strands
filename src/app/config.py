@@ -97,6 +97,19 @@ class Settings(BaseSettings):
     )
     embedding_dimensions: int = Field(default=1024, gt=0, le=8192)
 
+    # Independent endpoints for routine extraction and regional Titan routing.
+    # The flag defaults off for deployments without the additional credentials.
+    bedrock_extraction_api_key: SecretStr | None = Field(default=None)
+    bedrock_extraction_model: str = Field(default="nvidia.nemotron-nano-3-30b", min_length=1)
+    bedrock_extraction_region: str = Field(default="ap-south-1", min_length=1)
+    bedrock_secondary_embedding_api_key: SecretStr | None = Field(default=None)
+    bedrock_secondary_embedding_model: str = Field(default="amazon.titan-embed-text-v2:0", min_length=1)
+    bedrock_secondary_embedding_region: str = Field(default="us-east-1", min_length=1)
+    bedrock_load_balancing_enabled: bool = Field(default=False)
+    bedrock_controller_database: str = Field(default="./data/native/bedrock-controller.sqlite3", min_length=1)
+    bedrock_endpoint_max_inflight: int = Field(default=4, ge=1, le=16)
+    bedrock_memory_batch_size: int = Field(default=5, ge=3, le=10)
+
     # Optional vector/graph backends (where supported by memory provider)
     qdrant_url: str = Field(default="http://127.0.0.1:16333", min_length=1)
     qdrant_api_key: SecretStr | None = Field(default=None)
@@ -122,7 +135,8 @@ class Settings(BaseSettings):
             )
         return cleaned
 
-    @field_validator("aws_default_region", "bedrock_embedding_region", "seaweedfs_region")
+    @field_validator("aws_default_region", "bedrock_embedding_region", "bedrock_extraction_region",
+                     "bedrock_secondary_embedding_region", "seaweedfs_region")
     @classmethod
     def validate_region_nonblank(cls, value: str) -> str:
         cleaned = value.strip()
@@ -151,6 +165,24 @@ class Settings(BaseSettings):
                 raise ValueError(
                     f"Missing mandatory environment variable(s): {', '.join(missing)}"
                 )
+
+        if self.bedrock_load_balancing_enabled:
+            missing_routing: list[str] = []
+            if not _has_secret(self.bedrock_extraction_api_key):
+                missing_routing.append("BEDROCK_EXTRACTION_API_KEY")
+            if not _has_secret(self.bedrock_embedding_api_key):
+                missing_routing.append("BEDROCK_EMBEDDING_API_KEY")
+            if not _has_secret(self.bedrock_secondary_embedding_api_key):
+                missing_routing.append("BEDROCK_SECONDARY_EMBEDDING_API_KEY")
+            if not _has_secret(self.aws_bearer_token_bedrock):
+                missing_routing.append("AWS_BEARER_TOKEN_BEDROCK (Super fallback)")
+            if missing_routing:
+                raise ValueError("Missing mandatory environment variable(s) for Bedrock routing: "
+                                 + ", ".join(missing_routing))
+            if self.bedrock_embedding_model_id != self.bedrock_secondary_embedding_model:
+                raise ValueError("Primary and secondary embedding model IDs must match")
+            if self.bedrock_embedding_region == self.bedrock_secondary_embedding_region:
+                raise ValueError("Primary and secondary embedding regions must be distinct")
 
         if self.object_storage_provider == "seaweedfs":
             missing_s3: list[str] = []
@@ -204,6 +236,14 @@ class Settings(BaseSettings):
             "bedrock_embedding_model_id": self.bedrock_embedding_model_id,
             "bedrock_embedding_key_configured": _has_secret(self.bedrock_embedding_api_key),
             "embedding_dimensions": self.embedding_dimensions,
+            "bedrock_extraction_region": self.bedrock_extraction_region,
+            "bedrock_extraction_model": self.bedrock_extraction_model,
+            "bedrock_extraction_key_configured": _has_secret(self.bedrock_extraction_api_key),
+            "bedrock_secondary_embedding_region": self.bedrock_secondary_embedding_region,
+            "bedrock_secondary_embedding_model": self.bedrock_secondary_embedding_model,
+            "bedrock_secondary_embedding_key_configured": _has_secret(self.bedrock_secondary_embedding_api_key),
+            "bedrock_load_balancing_enabled": self.bedrock_load_balancing_enabled,
+            "bedrock_memory_batch_size": self.bedrock_memory_batch_size,
             "gmail_oauth_configured": bool(
                 self.gmail_client_id and _has_secret(self.gmail_client_secret)
             ),

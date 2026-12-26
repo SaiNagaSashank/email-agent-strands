@@ -118,6 +118,34 @@ class AppContainer:
         if self.settings.memory_provider_mode != "live":
             self.snapshots.mark_provider_recovery_ready()
             return
+        if self.settings.bedrock_load_balancing_enabled:
+            from app.integrations.live.bedrock_control import (
+                BedrockEndpoint, verify_titan_region_compatibility,
+            )
+            compatibility = await asyncio.to_thread(
+                verify_titan_region_compatibility,
+                [
+                    BedrockEndpoint(
+                        self.settings.bedrock_embedding_model_id,
+                        self.settings.bedrock_embedding_region,
+                        self.settings.bedrock_embedding_api_key.get_secret_value()
+                        if self.settings.bedrock_embedding_api_key else "",
+                        self.settings.bedrock_endpoint_max_inflight,
+                    ),
+                    BedrockEndpoint(
+                        self.settings.bedrock_secondary_embedding_model,
+                        self.settings.bedrock_secondary_embedding_region,
+                        self.settings.bedrock_secondary_embedding_api_key.get_secret_value()
+                        if self.settings.bedrock_secondary_embedding_api_key else "",
+                        self.settings.bedrock_endpoint_max_inflight,
+                    ),
+                ],
+                dimensions=self.settings.embedding_dimensions,
+            )
+            self.provider_observations = {
+                **(self.provider_observations or {}),
+                "bedrock_embedding_compatibility": compatibility,
+            }
         os.environ.update({
             "BEDROCK_MODEL_ID": self.settings.bedrock_llm_model_id,
             "BEDROCK_REGION": self.settings.aws_default_region,
@@ -162,6 +190,17 @@ class AppContainer:
                     llm_region=self.settings.aws_default_region,
                     embedding_model=self.settings.bedrock_embedding_model_id,
                     embedding_region=self.settings.bedrock_embedding_region,
+                    extraction_api_key=(self.settings.bedrock_extraction_api_key.get_secret_value()
+                                        if self.settings.bedrock_extraction_api_key else None),
+                    extraction_model=self.settings.bedrock_extraction_model,
+                    extraction_region=self.settings.bedrock_extraction_region,
+                    secondary_embedding_api_key=(self.settings.bedrock_secondary_embedding_api_key.get_secret_value()
+                                                 if self.settings.bedrock_secondary_embedding_api_key else None),
+                    secondary_embedding_model=self.settings.bedrock_secondary_embedding_model,
+                    secondary_embedding_region=self.settings.bedrock_secondary_embedding_region,
+                    load_balancing_enabled=self.settings.bedrock_load_balancing_enabled,
+                    controller_database=self.settings.bedrock_controller_database,
+                    endpoint_max_inflight=self.settings.bedrock_endpoint_max_inflight,
                     timeout=180.0,
                 ),
                 generation_fn=_generation_for,
@@ -181,7 +220,30 @@ class AppContainer:
             close_mem0 = getattr(existing_mem0, "close", None)
             if close_mem0 is not None:
                 await close_mem0()
-        mem0_init = asyncio.create_task(asyncio.to_thread(Mem0MemoryProvider.from_env))
+        bedrock_routing = {
+            "enabled": self.settings.bedrock_load_balancing_enabled,
+            "extraction_api_key": (self.settings.bedrock_extraction_api_key.get_secret_value()
+                                    if self.settings.bedrock_extraction_api_key else None),
+            "extraction_model": self.settings.bedrock_extraction_model,
+            "extraction_region": self.settings.bedrock_extraction_region,
+            "embedding_api_key": (self.settings.bedrock_embedding_api_key.get_secret_value()
+                                  if self.settings.bedrock_embedding_api_key else None),
+            "embedding_model": self.settings.bedrock_embedding_model_id,
+            "embedding_region": self.settings.bedrock_embedding_region,
+            "secondary_embedding_api_key": (self.settings.bedrock_secondary_embedding_api_key.get_secret_value()
+                                             if self.settings.bedrock_secondary_embedding_api_key else None),
+            "secondary_embedding_model": self.settings.bedrock_secondary_embedding_model,
+            "secondary_embedding_region": self.settings.bedrock_secondary_embedding_region,
+            "fallback_api_key": (self.settings.aws_bearer_token_bedrock.get_secret_value()
+                                 if self.settings.aws_bearer_token_bedrock else None),
+            "fallback_model": self.settings.bedrock_llm_model_id,
+            "fallback_region": self.settings.aws_default_region,
+            "controller_database": self.settings.bedrock_controller_database,
+            "endpoint_max_inflight": self.settings.bedrock_endpoint_max_inflight,
+        }
+        mem0_init = asyncio.create_task(asyncio.to_thread(
+            Mem0MemoryProvider.from_env, bedrock_routing=bedrock_routing
+        ))
         try:
             mem0 = await asyncio.shield(mem0_init)
         except asyncio.CancelledError:
@@ -344,6 +406,18 @@ def build_container(settings: Settings) -> AppContainer:
             email_sync=email_sync,
             allow_live_llm_for_gmail=settings.allow_live_llm_for_gmail,
         )
+        if settings.bedrock_load_balancing_enabled and inner._model is not None:
+            from app.integrations.live.bedrock_control import (
+                BedrockEndpoint, BedrockRequestController, ControlledBotoClientProxy,
+            )
+            controller = BedrockRequestController(
+                settings.bedrock_controller_database, enabled=True,
+            )
+            endpoint = BedrockEndpoint(settings.bedrock_llm_model_id,
+                                       settings.aws_default_region, "", 2)
+            inner._model.client = ControlledBotoClientProxy(
+                inner._model.client, controller, endpoint,
+            )
         agent_service = LiveStrandsAgentAdapter(
             inner=inner,
             workspace=workspace,
@@ -375,6 +449,8 @@ def build_container(settings: Settings) -> AppContainer:
         task_service=tasks_svc,
         workspace=workspace,
         allow_live_llm_for_gmail=settings.allow_live_llm_for_gmail,
+        memory_batch_size=(settings.bedrock_memory_batch_size
+                           if settings.bedrock_load_balancing_enabled else 3),
     )
 
     return AppContainer(

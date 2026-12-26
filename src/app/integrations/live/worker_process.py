@@ -57,6 +57,15 @@ async def _serve(proto_in: Any, proto_out: Any) -> int:
         llm_region=init_cfg["llm_region"],
         embedding_model=init_cfg["embedding_model"],
         embedding_region=init_cfg["embedding_region"],
+        extraction_api_key=init_cfg.get("extraction_api_key"),
+        extraction_model=init_cfg.get("extraction_model", "nvidia.nemotron-nano-3-30b"),
+        extraction_region=init_cfg.get("extraction_region", "ap-south-1"),
+        secondary_embedding_api_key=init_cfg.get("secondary_embedding_api_key"),
+        secondary_embedding_model=init_cfg.get("secondary_embedding_model", "amazon.titan-embed-text-v2:0"),
+        secondary_embedding_region=init_cfg.get("secondary_embedding_region", "us-east-1"),
+        load_balancing_enabled=bool(init_cfg.get("load_balancing_enabled", False)),
+        controller_database=init_cfg.get("controller_database", "./data/native/bedrock-controller.sqlite3"),
+        endpoint_max_inflight=int(init_cfg.get("endpoint_max_inflight", 4)),
     )
 
     proto_out.write(
@@ -81,6 +90,8 @@ async def _serve(proto_in: Any, proto_out: Any) -> int:
             op = req.get("op")
             timings = StageTimings()
             token = bind_timings(timings)
+            from app.integrations.live.bedrock_control import BEDROCK_REQUEST_PRIORITY
+            priority_token = BEDROCK_REQUEST_PRIORITY.set(0 if op in {"search_memories", "health_check"} else 1)
             try:
                 if op == "shutdown":
                     await provider.close()
@@ -158,6 +169,7 @@ async def _serve(proto_in: Any, proto_out: Any) -> int:
                 )
                 proto_out.flush()
             finally:
+                BEDROCK_REQUEST_PRIORITY.reset(priority_token)
                 reset_timings(token)
     finally:
         try:

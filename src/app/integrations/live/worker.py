@@ -94,6 +94,15 @@ class CogneeWorkerConfig:
     llm_region: str
     embedding_model: str
     embedding_region: str
+    extraction_api_key: str | None = None
+    extraction_model: str = "nvidia.nemotron-nano-3-30b"
+    extraction_region: str = "ap-south-1"
+    secondary_embedding_api_key: str | None = None
+    secondary_embedding_model: str = "amazon.titan-embed-text-v2:0"
+    secondary_embedding_region: str = "us-east-1"
+    load_balancing_enabled: bool = False
+    controller_database: str = "./data/native/bedrock-controller.sqlite3"
+    endpoint_max_inflight: int = 4
     timeout: float = 180.0
     startup_timeout: float = 300.0
     shutdown_timeout: float = 15.0
@@ -282,6 +291,15 @@ class CogneeSubprocessProvider(MemoryProvider):
             "llm_region": self._config.llm_region,
             "embedding_model": self._config.embedding_model,
             "embedding_region": self._config.embedding_region,
+            "extraction_api_key": self._config.extraction_api_key,
+            "extraction_model": self._config.extraction_model,
+            "extraction_region": self._config.extraction_region,
+            "secondary_embedding_api_key": self._config.secondary_embedding_api_key,
+            "secondary_embedding_model": self._config.secondary_embedding_model,
+            "secondary_embedding_region": self._config.secondary_embedding_region,
+            "load_balancing_enabled": self._config.load_balancing_enabled,
+            "controller_database": self._config.controller_database,
+            "endpoint_max_inflight": self._config.endpoint_max_inflight,
             "timeout": self._config.timeout,
         }
         try:

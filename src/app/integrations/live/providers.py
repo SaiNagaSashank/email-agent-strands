@@ -137,9 +137,12 @@ class Mem0MemoryProvider(_ProviderBase):
             close_conn = getattr(conn, "close", None)
             if close_conn:
                 await asyncio.to_thread(close_conn)
+        for client in getattr(self, "_routed_clients", []):
+            await asyncio.to_thread(client.close)
 
     @classmethod
-    def from_env(cls, *, timeout: float = 60) -> "Mem0MemoryProvider":
+    def from_env(cls, *, timeout: float = 60,
+                 bedrock_routing: dict[str, Any] | None = None) -> "Mem0MemoryProvider":
         path = os.environ.get("MEM0_QDRANT_PATH")
         if not path:
             raise RuntimeError("MEM0_QDRANT_PATH must point to a dedicated persistent local directory")
@@ -153,20 +156,52 @@ class Mem0MemoryProvider(_ProviderBase):
         # or contact a third-party service during local provider startup.
         os.environ["MEM0_TELEMETRY"] = "false"
         from mem0 import Memory
+        routing = bedrock_routing or {}
+        routing_enabled = bool(routing.get("enabled"))
+        extraction_model = str(routing.get("extraction_model") or "nvidia.nemotron-nano-3-30b")
+        embedding_model = str(routing.get("embedding_model") or os.getenv("TITAN_EMBEDDING_MODEL", "amazon.titan-embed-text-v2:0"))
         config = {
             "version": "v1.1", "vector_store": {"provider": "qdrant",
                 "config": {"collection_name": os.getenv("MEM0_COLLECTION", "email_memories"),
                            "path": path, "embedding_model_dims": 1024}},
             "embedder": {"provider": "aws_bedrock", "config": {
-                "model": os.getenv("TITAN_EMBEDDING_MODEL", "amazon.titan-embed-text-v2:0"),
+                "model": embedding_model,
                 "aws_region": os.getenv("TITAN_REGION", "ap-south-1"), "embedding_dims": 1024}},
             "llm": {"provider": "aws_bedrock", "config": {
-                "model": os.getenv("BEDROCK_MODEL_ID", "nvidia.nemotron-super-3-120b"),
+                "model": extraction_model if routing_enabled else os.getenv("BEDROCK_MODEL_ID", "nvidia.nemotron-super-3-120b"),
                 "aws_region": os.getenv("BEDROCK_REGION", "us-east-1"), "temperature": 0,
                 "max_tokens": 256, "provider_override": "anthropic"}},
             "history_db_path": os.getenv("MEM0_HISTORY_DB", str(Path(path) / "history.db")),
         }
         memory = Memory.from_config(config)
+        routed_clients: list[Any] = []
+        if routing_enabled:
+            from app.integrations.live.bedrock_control import (
+                BedrockEndpoint, BedrockRequestController, RoutedBotoBedrockClient,
+            )
+            controller = BedrockRequestController(
+                str(routing.get("controller_database") or Path(path) / "bedrock-controller.sqlite3"),
+                enabled=True,
+            )
+            max_inflight = int(routing.get("endpoint_max_inflight") or 4)
+            fallback_model = str(routing.get("fallback_model") or os.getenv("BEDROCK_MODEL_ID", "nvidia.nemotron-super-3-120b"))
+            fallback_region = str(routing.get("fallback_region") or os.getenv("BEDROCK_REGION", "us-east-1"))
+            llm_router = RoutedBotoBedrockClient(controller, [
+                BedrockEndpoint(extraction_model, str(routing.get("extraction_region") or "ap-south-1"),
+                                str(routing.get("extraction_api_key") or ""), max_inflight),
+                BedrockEndpoint(fallback_model, fallback_region,
+                                str(routing.get("fallback_api_key") or ""), max(1, max_inflight // 2)),
+            ], priority=1)
+            embed_router = RoutedBotoBedrockClient(controller, [
+                BedrockEndpoint(embedding_model, str(routing.get("embedding_region") or "ap-south-1"),
+                                str(routing.get("embedding_api_key") or ""), max_inflight),
+                BedrockEndpoint(str(routing.get("secondary_embedding_model") or embedding_model),
+                                str(routing.get("secondary_embedding_region") or "us-east-1"),
+                                str(routing.get("secondary_embedding_api_key") or ""), max_inflight),
+            ], priority=1)
+            memory.llm.client = llm_router
+            memory.embedding_model.client = embed_router
+            routed_clients.extend((llm_router, embed_router))
         # Mem0 2.2.1 requests JSON mode but silently converts malformed model
         # output into an empty extraction. Validate the contract at the LLM
         # boundary and retry only the extraction call, before any vector write.
@@ -203,6 +238,30 @@ class Mem0MemoryProvider(_ProviderBase):
                         retry_messages = [*messages, {"role": "user", "content":
                             "Your previous extraction response did not match the required JSON schema. "
                             "Return only a JSON object with a memory array; each item must have non-empty text."}]
+            if routing_enabled and routing.get("fallback_api_key"):
+                llm = memory.llm
+                previous = (llm.config.model, llm.model_config, llm.provider)
+                try:
+                    llm.config.model = str(routing.get("fallback_model"))
+                    llm.model_config = llm.config.get_model_config()
+                    llm.provider = "anthropic"
+                    response = original_generate(messages=messages, response_format=response_format, **kwargs)
+                    text = response if isinstance(response, str) else json.dumps(response)
+                    parsed = json.loads(text.strip(), strict=False)
+                    if not isinstance(parsed, dict) or not isinstance(parsed.get("memory"), list) or any(
+                        not isinstance(item, dict) or not isinstance(item.get("text"), str)
+                        or not item["text"].strip() for item in parsed["memory"]
+                    ):
+                        raise ValueError("fallback response did not match the memory schema")
+                    empty_state["value"] = len(parsed["memory"]) == 0
+                    return json.dumps(parsed)
+                except Exception as fallback_error:
+                    raise RetryableMemoryProviderError(
+                        "Mem0 extraction failed schema validation after bounded Nano retries and Super fallback ("
+                        + type(fallback_error).__name__ + ")."
+                    ) from fallback_error
+                finally:
+                    llm.config.model, llm.model_config, llm.provider = previous
             raise RetryableMemoryProviderError(
                 f"Mem0 Bedrock extraction returned invalid structured output after 3 attempts ({type(last_error).__name__})."
             ) from last_error
@@ -213,8 +272,15 @@ class Mem0MemoryProvider(_ProviderBase):
             orig_embed = embedder.embed
             def timed_embed(*args: Any, **kwargs: Any) -> Any:
                 t0 = time.perf_counter()
+                from app.integrations.live.bedrock_control import BEDROCK_REQUEST_PRIORITY
+                action = kwargs.get("memory_action")
+                if action is None and len(args) > 1:
+                    action = args[1]
+                token = BEDROCK_REQUEST_PRIORITY.set(0 if action in {"search", "update"} else 1)
                 try: return orig_embed(*args, **kwargs)
-                finally: add_stage_ms("titan_embedding_ms", (time.perf_counter() - t0) * 1000.0)
+                finally:
+                    BEDROCK_REQUEST_PRIORITY.reset(token)
+                    add_stage_ms("titan_embedding_ms", (time.perf_counter() - t0) * 1000.0)
             embedder.embed = timed_embed
         vstore = getattr(memory, "vector_store", None)
         if vstore is not None and hasattr(vstore, "insert"):
@@ -230,6 +296,7 @@ class Mem0MemoryProvider(_ProviderBase):
             tombstone_path=Path(path) / "memory-tombstones.sqlite3",
             operation_path=Path(path) / "memory-operations.sqlite3",
         )
+        provider._routed_clients = routed_clients  # type: ignore[attr-defined]
         provider._empty_state = empty_state  # type: ignore[attr-defined]
         return provider
 
@@ -534,7 +601,16 @@ class CogneeMemoryProvider(_ProviderBase):
                          llm_model: str = "nvidia.nemotron-super-3-120b",
                          llm_region: str = "us-east-1",
                          embedding_model: str = "amazon.titan-embed-text-v2:0",
-                         embedding_region: str = "ap-south-1") -> "CogneeMemoryProvider":
+                         embedding_region: str = "ap-south-1",
+                         extraction_api_key: str | None = None,
+                         extraction_model: str = "nvidia.nemotron-nano-3-30b",
+                         extraction_region: str = "ap-south-1",
+                         secondary_embedding_api_key: str | None = None,
+                         secondary_embedding_model: str = "amazon.titan-embed-text-v2:0",
+                         secondary_embedding_region: str = "us-east-1",
+                         load_balancing_enabled: bool = False,
+                         controller_database: str = "./data/native/bedrock-controller.sqlite3",
+                         endpoint_max_inflight: int = 4) -> "CogneeMemoryProvider":
         root = Path(data_root).expanduser().resolve()
         root.mkdir(parents=True, exist_ok=True)
         # Cognee otherwise reads the repository .env, which can override
@@ -591,25 +667,111 @@ class CogneeMemoryProvider(_ProviderBase):
         # (the LLM region), ignoring Cognee's embedding-specific region setting.
         # Mirror the verified standalone POC while leaving other models alone.
         import litellm
+        from app.integrations.live.bedrock_control import BedrockEndpoint, BedrockRequestController
         litellm._cognee_embedding_region = embedding_region
+        litellm._cognee_bedrock_config = {
+            "enabled": load_balancing_enabled,
+            "controller": BedrockRequestController(
+                controller_database, enabled=load_balancing_enabled,
+            ),
+            "llm_key": llm_api_key,
+            "llm_model": llm_model,
+            "llm_region": llm_region,
+            "embedding_model": embedding_model,
+            "embedding_region": embedding_region,
+            "embedding_key": embedding_api_key,
+            "extraction_model": extraction_model,
+            "extraction_region": extraction_region,
+            "extraction_key": extraction_api_key,
+            "secondary_embedding_model": secondary_embedding_model,
+            "secondary_embedding_region": secondary_embedding_region,
+            "secondary_embedding_key": secondary_embedding_api_key,
+            "max_inflight": endpoint_max_inflight,
+        }
         if not getattr(litellm, "_cognee_region_wrapper_installed", False):
             original_aembedding = litellm.aembedding
             original_acompletion = litellm.acompletion
 
             async def region_aware_aembedding(*args: Any, **kwargs: Any) -> Any:
-                model = str(kwargs.get("model", ""))
-                if model.startswith("bedrock/amazon.titan-embed-text-v2"):
-                    kwargs["aws_region_name"] = litellm._cognee_embedding_region
                 t0 = time.perf_counter()
                 try:
-                    return await original_aembedding(*args, **kwargs)
+                    cfg = litellm._cognee_bedrock_config
+                    model = str(kwargs.get("model", ""))
+                    if not model.startswith("bedrock/amazon.titan-embed-text-v2"):
+                        return await original_aembedding(*args, **kwargs)
+                    if not cfg["enabled"]:
+                        kwargs["aws_region_name"] = cfg["embedding_region"]
+                        if cfg["embedding_key"]:
+                            kwargs["api_key"] = cfg["embedding_key"]
+                        return await original_aembedding(*args, **kwargs)
+                    candidates = [BedrockEndpoint(cfg["embedding_model"], cfg["embedding_region"],
+                                                  cfg["embedding_key"] or "", cfg["max_inflight"])]
+                    if cfg["secondary_embedding_key"]:
+                        candidates.append(BedrockEndpoint(cfg["secondary_embedding_model"],
+                                                          cfg["secondary_embedding_region"],
+                                                          cfg["secondary_embedding_key"], cfg["max_inflight"]))
+                    async def request(endpoint: Any) -> Any:
+                        req = dict(kwargs)
+                        req["model"] = "bedrock/" + endpoint.model
+                        req["aws_region_name"] = endpoint.region
+                        req["api_key"] = endpoint.api_key
+                        req["num_retries"] = 0
+                        return await original_aembedding(*args, **req)
+                    from app.integrations.live.bedrock_control import BEDROCK_REQUEST_PRIORITY
+                    return await cfg["controller"].invoke(
+                        candidates, request, priority=BEDROCK_REQUEST_PRIORITY.get(),
+                        max_attempts=len(candidates) * 2,
+                    )
                 finally:
                     add_stage_ms("titan_embedding_ms", (time.perf_counter() - t0) * 1000.0)
 
             async def timed_acompletion(*args: Any, **kwargs: Any) -> Any:
                 t0 = time.perf_counter()
                 try:
-                    return await original_acompletion(*args, **kwargs)
+                    cfg = litellm._cognee_bedrock_config
+                    if not cfg["enabled"] or not str(kwargs.get("model", "")).startswith("bedrock/"):
+                        return await original_acompletion(*args, **kwargs)
+                    extraction = BedrockEndpoint(cfg["extraction_model"], cfg["extraction_region"],
+                                                 cfg["extraction_key"] or "", cfg["max_inflight"])
+                    async def nano_request(endpoint: Any) -> Any:
+                        req = dict(kwargs)
+                        req["model"] = "bedrock/" + endpoint.model
+                        req["aws_region_name"] = endpoint.region
+                        req["api_key"] = endpoint.api_key
+                        req["num_retries"] = 0
+                        response = await original_acompletion(*args, **req)
+                        choices = getattr(response, "choices", None) or []
+                        content = getattr(getattr(choices[0], "message", None), "content", None) if choices else None
+                        if not content:
+                            raise ValueError("extraction model returned an empty response")
+                        return response
+                    try:
+                        from app.integrations.live.bedrock_control import BEDROCK_REQUEST_PRIORITY
+                        return await cfg["controller"].invoke(
+                            [extraction], nano_request,
+                            priority=BEDROCK_REQUEST_PRIORITY.get(), max_attempts=1,
+                        )
+                    except Exception as exc:
+                        # A quota response is deferred by the controller; model
+                        # fallback is reserved for non-throttling extraction failure.
+                        from app.integrations.live.bedrock_control import BedrockDeferredError
+                        if (isinstance(exc, BedrockDeferredError)
+                                or cfg["controller"]._throttle_details(exc)[0]
+                                or not cfg["llm_key"]):
+                            raise
+                        fallback = BedrockEndpoint(cfg["llm_model"], cfg["llm_region"], cfg["llm_key"], 2)
+                        async def super_request(endpoint: Any) -> Any:
+                            req = dict(kwargs)
+                            req["model"] = "bedrock/" + endpoint.model
+                            req["aws_region_name"] = endpoint.region
+                            req["api_key"] = endpoint.api_key
+                            req["num_retries"] = 0
+                            return await original_acompletion(*args, **req)
+                        from app.integrations.live.bedrock_control import BEDROCK_REQUEST_PRIORITY
+                        return await cfg["controller"].invoke(
+                            [fallback], super_request,
+                            priority=BEDROCK_REQUEST_PRIORITY.get(), max_attempts=1,
+                        )
                 finally:
                     add_stage_ms("llm_extraction_ms", (time.perf_counter() - t0) * 1000.0)
 
