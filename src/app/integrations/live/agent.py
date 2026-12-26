@@ -362,7 +362,7 @@ class StrandsAgentService:
             )
 
         recalled: list[Any] = []
-        if wants_email_context or hits:
+        if wants_email_context and not hits:
             is_busy_fn = getattr(self._memory, "is_provider_busy", None)
             if callable(is_busy_fn) and is_busy_fn(scope.provider_name):
                 yield AgentEvent(
@@ -374,14 +374,13 @@ class StrandsAgentService:
                     event="status",
                     data={"stage": "memory_retrieval_started", "agent_provider": self.provider_name, "stream_mode": "upstream_bedrock"},
                 )
-                effective_mem_timeout = min(memory_timeout, 3.0) if hits else memory_timeout
                 try:
                     recalled = await asyncio.wait_for(
                         self._memory.search_memories(
                             user_id=user_id, account_id=account_id, session_id=session_id,
                             provider_name=scope.provider_name, query=user_input, top_k=top_k,
                         ),
-                        timeout=effective_mem_timeout,
+                        timeout=memory_timeout,
                     )
                 except asyncio.TimeoutError:
                     yield AgentEvent(

@@ -562,6 +562,7 @@ class CogneeSubprocessProvider(MemoryProvider):
             "search_memories",
             {"scope": scope.model_dump(mode="json"), "query": query, "top_k": top_k},
             scope=scope,
+            timeout=min(self._config.timeout, 8.0),
             priority=0,
         )
         return [MemorySearchResult.model_validate(item) for item in raw]
