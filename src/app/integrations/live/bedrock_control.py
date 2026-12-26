@@ -10,6 +10,7 @@ import contextvars
 import inspect
 import json
 import math
+import os
 import random
 import sqlite3
 import tempfile
@@ -75,12 +76,20 @@ class BedrockRequestController:
                 db.execute("ALTER TABLE bedrock_endpoint_state ADD COLUMN max_capacity INTEGER NOT NULL DEFAULT 4")
             db.execute("""CREATE TABLE IF NOT EXISTS bedrock_request_leases (
                 request_id TEXT PRIMARY KEY, endpoint TEXT NOT NULL, priority INTEGER NOT NULL,
-                created_at REAL NOT NULL)""")
+                created_at REAL NOT NULL, owner_pid INTEGER NOT NULL DEFAULT 0)""")
+            lease_columns = {row[1] for row in db.execute("PRAGMA table_info(bedrock_request_leases)")}
+            if "owner_pid" not in lease_columns:
+                db.execute("ALTER TABLE bedrock_request_leases ADD COLUMN owner_pid INTEGER NOT NULL DEFAULT 0")
             db.execute("""CREATE TABLE IF NOT EXISTS bedrock_request_waiters (
-                request_id TEXT PRIMARY KEY, priority INTEGER NOT NULL, created_at REAL NOT NULL)""")
+                request_id TEXT PRIMARY KEY, priority INTEGER NOT NULL, created_at REAL NOT NULL,
+                owner_pid INTEGER NOT NULL DEFAULT 0)""")
+            waiter_columns = {row[1] for row in db.execute("PRAGMA table_info(bedrock_request_waiters)")}
+            if "owner_pid" not in waiter_columns:
+                db.execute("ALTER TABLE bedrock_request_waiters ADD COLUMN owner_pid INTEGER NOT NULL DEFAULT 0")
             db.execute("""CREATE TABLE IF NOT EXISTS bedrock_throttle_events (
                 endpoint TEXT NOT NULL, occurred_at REAL NOT NULL)""")
             db.execute("CREATE INDEX IF NOT EXISTS ix_bedrock_throttle_time ON bedrock_throttle_events(endpoint,occurred_at)")
+        self.reap_stale_leases()
 
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.path, timeout=10.0, isolation_level=None)
@@ -96,13 +105,18 @@ class BedrockRequestController:
             db.execute("BEGIN IMMEDIATE")
             # Expire only very old leases. A normal request has a much shorter
             # SDK timeout; this prevents a dead process from reserving forever.
-            expired = db.execute("SELECT request_id, endpoint FROM bedrock_request_leases WHERE created_at < ?",
-                                 (now - self.lease_seconds,)).fetchall()
-            for req_id, endpoint in expired:
+            leases = db.execute("SELECT request_id, endpoint, owner_pid, created_at FROM bedrock_request_leases").fetchall()
+            for req_id, endpoint, owner_pid, created_at in leases:
+                if now - created_at <= self.lease_seconds and self._process_alive(owner_pid):
+                    continue
                 db.execute("DELETE FROM bedrock_request_leases WHERE request_id=?", (req_id,))
                 db.execute("UPDATE bedrock_endpoint_state SET inflight=MAX(0,inflight-1) WHERE endpoint=?", (endpoint,))
-            db.execute("INSERT OR IGNORE INTO bedrock_request_waiters VALUES(?,?,?)",
-                       (request_id, priority, now))
+            waiters = db.execute("SELECT request_id, owner_pid, created_at FROM bedrock_request_waiters").fetchall()
+            for waiting_id, owner_pid, created_at in waiters:
+                if now - created_at > self.lease_seconds or not self._process_alive(owner_pid):
+                    db.execute("DELETE FROM bedrock_request_waiters WHERE request_id=?", (waiting_id,))
+            db.execute("INSERT OR IGNORE INTO bedrock_request_waiters VALUES(?,?,?,?)",
+                       (request_id, priority, now, os.getpid()))
             higher_priority_waiting = db.execute(
                 "SELECT 1 FROM bedrock_request_waiters WHERE priority < ? AND request_id <> ? LIMIT 1",
                 (priority, request_id),
@@ -133,11 +147,63 @@ class BedrockRequestController:
                 return None
             _, chosen = min(candidates)
             db.execute("DELETE FROM bedrock_request_waiters WHERE request_id=?", (request_id,))
-            db.execute("INSERT INTO bedrock_request_leases VALUES(?,?,?,?)",
-                       (request_id, chosen, priority, now))
+            db.execute("INSERT INTO bedrock_request_leases VALUES(?,?,?,?,?)",
+                       (request_id, chosen, priority, now, os.getpid()))
             db.execute("UPDATE bedrock_endpoint_state SET inflight=inflight+1 WHERE endpoint=?", (chosen,))
             db.execute("COMMIT")
             return request_id, chosen
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+        finally:
+            db.close()
+
+    @staticmethod
+    def _process_alive(pid: int) -> bool:
+        if pid <= 0:
+            return False
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+            if not handle:
+                return ctypes.get_last_error() == 5  # access denied means the process exists
+            try:
+                return kernel32.WaitForSingleObject(handle, 0) == 0x00000102  # WAIT_TIMEOUT
+            finally:
+                kernel32.CloseHandle(handle)
+        try:
+            os.kill(pid, 0)
+            return True
+        except PermissionError:
+            return True
+        except (ProcessLookupError, OSError):
+            return False
+
+    def reap_stale_leases(self) -> int:
+        """Remove leases/waiters owned by dead processes or beyond their TTL."""
+        now = time.time()
+        db = self._connect()
+        removed = 0
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            leases = db.execute("SELECT request_id,endpoint,owner_pid,created_at FROM bedrock_request_leases").fetchall()
+            for request_id, endpoint, owner_pid, created_at in leases:
+                if now - created_at <= self.lease_seconds and self._process_alive(owner_pid):
+                    continue
+                db.execute("DELETE FROM bedrock_request_leases WHERE request_id=?", (request_id,))
+                db.execute("UPDATE bedrock_endpoint_state SET inflight=MAX(0,inflight-1) WHERE endpoint=?", (endpoint,))
+                removed += 1
+            waiters = db.execute("SELECT request_id,owner_pid,created_at FROM bedrock_request_waiters").fetchall()
+            for request_id, owner_pid, created_at in waiters:
+                if now - created_at <= self.lease_seconds and self._process_alive(owner_pid):
+                    continue
+                db.execute("DELETE FROM bedrock_request_waiters WHERE request_id=?", (request_id,))
+            db.execute("COMMIT")
+            return removed
         except BaseException:
             db.execute("ROLLBACK")
             raise
@@ -163,6 +229,33 @@ class BedrockRequestController:
                 db.execute("UPDATE bedrock_endpoint_state SET inflight=MAX(0,inflight-1),ewma_ms=CASE WHEN ewma_ms=0 THEN ? ELSE ewma_ms*0.8+?*0.2 END,success_streak=success_streak+1,capacity=CASE WHEN success_streak>=8 THEN MIN(capacity+1,max_capacity) ELSE capacity END,throttle_count=MAX(0,throttle_count-1),updated_at=?,request_count=request_count+1,success_count=success_count+1 WHERE endpoint=?",
                            (elapsed_ms, elapsed_ms, now, endpoint))
             db.execute("COMMIT")
+
+    def _record_uncontrolled(self, endpoint: BedrockEndpoint, elapsed_ms: float,
+                             *, throttled: bool, retry_after: float | None) -> None:
+        """Measure legacy calls without applying any admission or retry policy."""
+        now = time.time()
+        db = self._connect()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("INSERT OR IGNORE INTO bedrock_endpoint_state(endpoint,capacity,max_capacity,updated_at) VALUES(?,?,?,?)",
+                       (endpoint.key, max(1, endpoint.max_inflight), max(1, endpoint.max_inflight), now))
+            if throttled:
+                row = db.execute("SELECT throttle_count FROM bedrock_endpoint_state WHERE endpoint=?",
+                                 (endpoint.key,)).fetchone()
+                count = (row[0] if row else 0) + 1
+                db.execute("UPDATE bedrock_endpoint_state SET request_count=request_count+1,throttle_count=?,updated_at=? WHERE endpoint=?",
+                           (count, now, endpoint.key))
+                db.execute("INSERT INTO bedrock_throttle_events(endpoint,occurred_at) VALUES(?,?)",
+                           (endpoint.key, now))
+            else:
+                db.execute("UPDATE bedrock_endpoint_state SET request_count=request_count+1,success_count=success_count+1,ewma_ms=CASE WHEN ewma_ms=0 THEN ? ELSE ewma_ms*0.8+?*0.2 END,updated_at=? WHERE endpoint=?",
+                           (elapsed_ms, elapsed_ms, now, endpoint.key))
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+        finally:
+            db.close()
 
     def stats(self) -> list[dict[str, Any]]:
         """Sanitized per-endpoint counters suitable for local diagnostics."""
@@ -207,9 +300,22 @@ class BedrockRequestController:
         if not candidates:
             raise ValueError("At least one Bedrock endpoint is required")
         if not self.enabled:
-            if inspect.iscoroutinefunction(call):
-                return await call(candidates[0])
-            return await asyncio.to_thread(call, candidates[0])
+            started = time.perf_counter()
+            throttled = False
+            retry_after = None
+            try:
+                if inspect.iscoroutinefunction(call):
+                    return await call(candidates[0])
+                return await asyncio.to_thread(call, candidates[0])
+            except BaseException as exc:
+                throttled, retry_after = self._throttle_details(exc)
+                raise
+            finally:
+                await asyncio.to_thread(
+                    self._record_uncontrolled, candidates[0],
+                    (time.perf_counter() - started) * 1000,
+                    throttled=throttled, retry_after=retry_after,
+                )
         deadline = time.monotonic() + self.max_wait_seconds
         last_exc: BaseException | None = None
         attempts = min(max(1, max_attempts), max(1, len(candidates) * 2))
@@ -235,7 +341,14 @@ class BedrockRequestController:
             try:
                 if inspect.iscoroutinefunction(call):
                     return await call(endpoint)
-                return await asyncio.to_thread(call, endpoint)
+                call_task = asyncio.create_task(asyncio.to_thread(call, endpoint))
+                try:
+                    return await asyncio.shield(call_task)
+                except asyncio.CancelledError:
+                    # Cancelling the async wrapper cannot stop an SDK call in
+                    # its worker thread. Keep the lease until that call exits.
+                    await call_task
+                    raise
             except BaseException as exc:
                 last_exc = exc
                 throttled, retry_after = self._throttle_details(exc)
@@ -255,7 +368,32 @@ class BedrockRequestController:
                     priority: int = 0, max_wait_seconds: float = 12.0) -> T:
         """Synchronous SDK boundary for Strands' managed request threads."""
         if not self.enabled:
-            return call()
+            started = time.perf_counter()
+            throttled = False
+            retry_after = None
+            stream_tracked = False
+            try:
+                response = call()
+                if isinstance(response, dict) and "stream" in response:
+                    response = dict(response)
+                    response["stream"] = _TrackedStream(
+                        response["stream"],
+                        lambda: self._record_uncontrolled(
+                            endpoint, (time.perf_counter() - started) * 1000,
+                            throttled=False, retry_after=None,
+                        ),
+                    )
+                    stream_tracked = True
+                return response
+            except BaseException as exc:
+                throttled, retry_after = self._throttle_details(exc)
+                raise
+            finally:
+                if not stream_tracked:
+                    self._record_uncontrolled(
+                        endpoint, (time.perf_counter() - started) * 1000,
+                        throttled=throttled, retry_after=retry_after,
+                    )
         deadline = time.monotonic() + max_wait_seconds
         lease = None
         request_id = uuid4().hex
@@ -404,8 +542,8 @@ def verify_titan_region_compatibility(endpoints: list[BedrockEndpoint], *,
 
     Uses only fixed synthetic text. It does not access or persist account data.
     """
-    if len(endpoints) != 2 or endpoints[0].model != endpoints[1].model:
-        raise BedrockCompatibilityError("Exactly two matching Titan endpoints are required")
+    if len(endpoints) < 2 or any(endpoint.model != endpoints[0].model for endpoint in endpoints[1:]):
+        raise BedrockCompatibilityError("At least two matching Titan endpoints are required")
     scratch = tempfile.TemporaryDirectory(prefix="strands-titan-compat-")
     controller = BedrockRequestController(Path(scratch.name) / "controller.sqlite3", enabled=False)
     routers = [RoutedBotoBedrockClient(controller, [endpoint]) for endpoint in endpoints]
@@ -440,17 +578,19 @@ def verify_titan_region_compatibility(endpoints: list[BedrockEndpoint], *,
 
     try:
         vectors = [[embed(router, text) for text in corpus + queries] for router in routers]
-        min_cosine = min(cosine(vectors[0][i], vectors[1][i]) for i in range(len(corpus + queries)))
-        rankings_match = True
-        for query_index in range(len(corpus), len(corpus) + len(queries)):
-            rankings = [
+        min_cosine = min(cosine(vectors[0][i], matrix[i])
+                         for matrix in vectors[1:] for i in range(len(corpus + queries)))
+        regional_rankings = []
+        for matrix in vectors:
+            regional_rankings.append([
                 sorted(range(len(corpus)), key=lambda idx: -cosine(matrix[query_index], matrix[idx]))
-                for matrix in vectors
-            ]
-            rankings_match = rankings_match and rankings[0] == rankings[1]
+                for query_index in range(len(corpus), len(corpus) + len(queries))
+            ])
+        rankings_match = all(rankings == regional_rankings[0] for rankings in regional_rankings[1:])
         if min_cosine < 0.9999 or not rankings_match:
             raise BedrockCompatibilityError("Regional Titan vectors or synthetic retrieval ranking differ")
-        return {"model": endpoints[0].model, "dimensions": dimensions,
+        return {"model": endpoints[0].model, "regions": [endpoint.region for endpoint in endpoints],
+                "dimensions": dimensions,
                 "samples": len(corpus) + len(queries), "minimum_cross_region_cosine": round(min_cosine, 8),
                 "synthetic_rankings_match": rankings_match}
     except BedrockCompatibilityError:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from enum import StrEnum
 from functools import lru_cache
 from typing import Literal, Self
@@ -105,6 +106,9 @@ class Settings(BaseSettings):
     bedrock_secondary_embedding_api_key: SecretStr | None = Field(default=None)
     bedrock_secondary_embedding_model: str = Field(default="amazon.titan-embed-text-v2:0", min_length=1)
     bedrock_secondary_embedding_region: str = Field(default="us-east-1", min_length=1)
+    # JSON array of additional {model,region,api_key} endpoint definitions.
+    # SecretStr masks the complete value in repr/diagnostics.
+    bedrock_additional_embedding_endpoints: SecretStr | None = Field(default=None)
     bedrock_load_balancing_enabled: bool = Field(default=False)
     bedrock_controller_database: str = Field(default="./data/native/bedrock-controller.sqlite3", min_length=1)
     bedrock_endpoint_max_inflight: int = Field(default=4, ge=1, le=16)
@@ -183,6 +187,16 @@ class Settings(BaseSettings):
                 raise ValueError("Primary and secondary embedding model IDs must match")
             if self.bedrock_embedding_region == self.bedrock_secondary_embedding_region:
                 raise ValueError("Primary and secondary embedding regions must be distinct")
+        extra_endpoints = self._parse_additional_embedding_endpoints()
+        used_regions = {self.bedrock_embedding_region, self.bedrock_secondary_embedding_region}
+        for endpoint in extra_endpoints:
+            if endpoint["model"] != self.bedrock_embedding_model_id:
+                raise ValueError("All Titan embedding endpoints must use the configured embedding model")
+            if endpoint["region"] in used_regions:
+                raise ValueError("Each Titan embedding endpoint must use a distinct region")
+            used_regions.add(endpoint["region"])
+            if not endpoint["api_key"]:
+                raise ValueError("Each additional Titan embedding endpoint requires an API key")
 
         if self.object_storage_provider == "seaweedfs":
             missing_s3: list[str] = []
@@ -242,12 +256,47 @@ class Settings(BaseSettings):
             "bedrock_secondary_embedding_region": self.bedrock_secondary_embedding_region,
             "bedrock_secondary_embedding_model": self.bedrock_secondary_embedding_model,
             "bedrock_secondary_embedding_key_configured": _has_secret(self.bedrock_secondary_embedding_api_key),
+            "bedrock_additional_embedding_endpoint_count": len(self._parse_additional_embedding_endpoints()),
             "bedrock_load_balancing_enabled": self.bedrock_load_balancing_enabled,
             "bedrock_memory_batch_size": self.bedrock_memory_batch_size,
             "gmail_oauth_configured": bool(
                 self.gmail_client_id and _has_secret(self.gmail_client_secret)
             ),
         }
+
+    def _parse_additional_embedding_endpoints(self) -> list[dict[str, str]]:
+        if not _has_secret(self.bedrock_additional_embedding_endpoints):
+            return []
+        try:
+            payload = json.loads(self.bedrock_additional_embedding_endpoints.get_secret_value())
+        except Exception:
+            raise ValueError("BEDROCK_ADDITIONAL_EMBEDDING_ENDPOINTS must be a JSON array") from None
+        if not isinstance(payload, list):
+            raise ValueError("BEDROCK_ADDITIONAL_EMBEDDING_ENDPOINTS must be a JSON array")
+        endpoints: list[dict[str, str]] = []
+        for item in payload:
+            if not isinstance(item, dict):
+                raise ValueError("Each additional embedding endpoint must be an object")
+            model = str(item.get("model") or "").strip()
+            region = str(item.get("region") or "").strip()
+            api_key = str(item.get("api_key") or "").strip()
+            if not model or not region or not api_key or any(ch.isspace() for ch in region):
+                raise ValueError("Each additional embedding endpoint requires model, region and api_key")
+            endpoints.append({"model": model, "region": region, "api_key": api_key})
+        return endpoints
+
+    def embedding_endpoint_configs(self) -> list[dict[str, str]]:
+        """Return configured endpoints for adapters; callers must never log this value."""
+        endpoints = [
+            {"model": self.bedrock_embedding_model_id, "region": self.bedrock_embedding_region,
+             "api_key": self.bedrock_embedding_api_key.get_secret_value()
+             if self.bedrock_embedding_api_key else ""},
+            {"model": self.bedrock_secondary_embedding_model,
+             "region": self.bedrock_secondary_embedding_region,
+             "api_key": self.bedrock_secondary_embedding_api_key.get_secret_value()
+             if self.bedrock_secondary_embedding_api_key else ""},
+        ]
+        return endpoints + self._parse_additional_embedding_endpoints()
 
 
 def _has_secret(secret: SecretStr | None) -> bool:

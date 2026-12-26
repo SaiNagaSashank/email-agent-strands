@@ -124,22 +124,9 @@ class AppContainer:
             )
             compatibility = await asyncio.to_thread(
                 verify_titan_region_compatibility,
-                [
-                    BedrockEndpoint(
-                        self.settings.bedrock_embedding_model_id,
-                        self.settings.bedrock_embedding_region,
-                        self.settings.bedrock_embedding_api_key.get_secret_value()
-                        if self.settings.bedrock_embedding_api_key else "",
-                        self.settings.bedrock_endpoint_max_inflight,
-                    ),
-                    BedrockEndpoint(
-                        self.settings.bedrock_secondary_embedding_model,
-                        self.settings.bedrock_secondary_embedding_region,
-                        self.settings.bedrock_secondary_embedding_api_key.get_secret_value()
-                        if self.settings.bedrock_secondary_embedding_api_key else "",
-                        self.settings.bedrock_endpoint_max_inflight,
-                    ),
-                ],
+                [BedrockEndpoint(item["model"], item["region"], item["api_key"],
+                                 self.settings.bedrock_endpoint_max_inflight)
+                 for item in self.settings.embedding_endpoint_configs()],
                 dimensions=self.settings.embedding_dimensions,
             )
             self.provider_observations = {
@@ -201,6 +188,10 @@ class AppContainer:
                     load_balancing_enabled=self.settings.bedrock_load_balancing_enabled,
                     controller_database=self.settings.bedrock_controller_database,
                     endpoint_max_inflight=self.settings.bedrock_endpoint_max_inflight,
+                    additional_embedding_endpoints=tuple(
+                        (item["model"], item["region"], item["api_key"])
+                        for item in self.settings.embedding_endpoint_configs()[2:]
+                    ),
                     timeout=180.0,
                 ),
                 generation_fn=_generation_for,
@@ -234,6 +225,7 @@ class AppContainer:
                                              if self.settings.bedrock_secondary_embedding_api_key else None),
             "secondary_embedding_model": self.settings.bedrock_secondary_embedding_model,
             "secondary_embedding_region": self.settings.bedrock_secondary_embedding_region,
+            "additional_embedding_endpoints": self.settings.embedding_endpoint_configs()[2:],
             "fallback_api_key": (self.settings.aws_bearer_token_bedrock.get_secret_value()
                                  if self.settings.aws_bearer_token_bedrock else None),
             "fallback_model": self.settings.bedrock_llm_model_id,
@@ -407,17 +399,21 @@ def build_container(settings: Settings) -> AppContainer:
             allow_live_llm_for_gmail=settings.allow_live_llm_for_gmail,
         )
         if settings.bedrock_load_balancing_enabled and inner._model is not None:
-            from app.integrations.live.bedrock_control import (
-                BedrockEndpoint, BedrockRequestController, ControlledBotoClientProxy,
-            )
-            controller = BedrockRequestController(
-                settings.bedrock_controller_database, enabled=True,
-            )
-            endpoint = BedrockEndpoint(settings.bedrock_llm_model_id,
-                                       settings.aws_default_region, "", 2)
-            inner._model.client = ControlledBotoClientProxy(
-                inner._model.client, controller, endpoint,
-            )
+            model_client = getattr(inner._model, "client", None)
+            if model_client is not None:
+                from app.integrations.live.bedrock_control import (
+                    BedrockEndpoint, BedrockRequestController, ControlledBotoClientProxy,
+                )
+                controller = BedrockRequestController(
+                    settings.bedrock_controller_database, enabled=True,
+                )
+                endpoint = BedrockEndpoint(settings.bedrock_llm_model_id,
+                                           settings.aws_default_region, "", 2)
+                inner._model.client = ControlledBotoClientProxy(
+                    model_client, controller, endpoint,
+                )
+            elif inner._factory is None:
+                raise RuntimeError("Configured Bedrock model does not expose an SDK client for request control")
         agent_service = LiveStrandsAgentAdapter(
             inner=inner,
             workspace=workspace,

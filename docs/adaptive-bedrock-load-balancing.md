@@ -32,54 +32,84 @@ capacity gradually. If no endpoint is ready, the request returns a retryable
 deferred failure; the ingestion ledger remains responsible for resuming work.
 Interactive waiters take precedence over queued background work.
 
-## Synthetic benchmark on the development Windows host
+Additional Titan regions can be supplied without code changes using
+`BEDROCK_ADDITIONAL_EMBEDDING_ENDPOINTS`, a JSON array of objects with the same
+model ID and distinct region/key pairs, for example:
 
-Executed against real Cognee 1.6.14, Ladybug, LanceDB, Bedrock Nano and Titan,
-using isolated temporary directories and synthetic email-like records. Each
-size was run once. Startup is shown separately and is excluded from indexed
-throughput.
+```dotenv
+BEDROCK_ADDITIONAL_EMBEDDING_ENDPOINTS=[{"model":"amazon.titan-embed-text-v2:0","region":"eu-west-1","api_key":"<regional-key>"}]
+```
 
-| Batch | Startup (s) | Batch (s) | Emails/min | Records | Retrieval |
-| ---: | ---: | ---: | ---: | ---: | --- |
-| 3 | 59.59 | 53.01 | 3.40 | 3 | Confirmed |
-| 5 | 28.72 | 26.85 | 11.17 | 5 | Confirmed |
-| 10 | 32.44 | 78.58 | 7.64 | 10 | Confirmed |
+The full value is stored as a secret setting. Health summaries expose only the
+endpoint count. Startup's synthetic compatibility probe covers the configured
+regions before vector writes.
 
-The observed 5-email batch was fastest in this single sample. A 429 occurred
-during the 5/10-email runs and the live Cognee workflow completed using the
-other region. These three observations are not repeated or load-test evidence;
-they do not establish sustainable throughput or a 2x improvement over the
-previous implementation. Batch size 5 is selected only when adaptive routing
-is enabled; the prior batch size 3 remains selected when it is disabled.
+## Matched live synthetic benchmark
+
+Executed on Windows with the project's Python 3.11 environment, Cognee 1.6.14,
+Ladybug, LanceDB and real Bedrock endpoints. Each mode received two matched
+five-record synthetic batches in alternating ABBA order. Provider startup was
+excluded from ingestion duration. The controller recorded request attempts,
+successes and throttling; `request_attempts - successes` is the number of
+controller-observed throttles for these runs.
+
+| Mode | Batch durations (s) | Mean (s) | Aggregate emails/min | Requests | Throttled attempts | Retrieval |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Legacy, one embedding region and Super | 89.222, 78.368 | 83.795 | 3.57 | 238 | 124 (52.1%) | 2/2 confirmed |
+| Adaptive, Nano extraction and two Titan regions | 35.995, 38.675 | 37.335 | 8.04 | 128 | 9 (7.0%) | 2/2 confirmed |
+
+In this run adaptive throughput was about 2.25x the legacy rate (about 125%
+higher), with about 55% lower mean batch duration. Adaptive routing still saw
+429s. Excluding the one post-batch retrieval embedding per repetition, its
+Titan ingestion requests distributed 50 attempts to Mumbai and 68 to Virginia;
+legacy sent all 228 Titan ingestion attempts to Mumbai. Adaptive made 10 Nano extraction
+requests; legacy made 10 Super extraction requests. Cognee's own bounded retry
+decorators remain visible in end-to-end latency after the controller has
+deferred a throttled request. These four batches are too small to estimate
+sustainable capacity or tail latency, and service quota or warm-up changes
+could materially change the result.
 
 Four additional live routed Titan requests completed across both actual
 regions: three in Mumbai and one in Virginia, all returning 1024-dimensional
 vectors. A separate seven-text compatibility run measured minimum
 cross-region cosine 1.0 with identical synthetic nearest-neighbor rankings.
 An actual Mem0 synthetic add/search run succeeded using the routed Nano/Titan
-clients; its controller recorded two Mumbai embedding requests, one Virginia
-embedding request, and one Nano extraction request, all successful. On a
-separate five-email synthetic extraction set, Nano and Super each emitted valid
-JSON and contained all 18 labeled facts; a second five-case deadline/owner
-check was 5/5 for both. The five-call fact run used 429 input / 409 output
-tokens with Nano and 429 input / 368 output tokens with Super. This small
-synthetic sample found no fact or task-score regression, but it is not broad
-quality evidence and token counts are not cost estimates. No real Gmail content
-was processed.
+clients. In the expanded five-case extraction check, both models returned valid
+JSON for all five synthetic emails. Nano matched 23/26 labeled terms (88.5%),
+mean model latency 858 ms, and mean input-plus-output usage 280 tokens. Super
+matched 22/26 (84.6%) at 1,598 ms and 269 tokens. The samples covered separate
+deadlines, commitments, named entities and ownership, dependencies, technical
+details, and a meeting/action. This keyword-based score is a narrow indicator;
+it does not establish semantic equivalence or production quality. No actual
+Gmail content was used.
+
+## Interactive work during indexing
+
+An isolated live run used actual Cognee 1.6.14/LanceDB/Ladybug, embedded
+Qdrant through Mem0, Strands, Titan and Bedrock with two synthetic email
+records. Cognee indexed both records while a Strands assistant request streamed
+and a Mem0 retrieval ran concurrently. The assistant produced one text chunk
+with first delta at 1,975 ms; the Mem0 retrieval returned one result in 410 ms.
+The controller recorded no throttling in this small run across routed Nano,
+Super and Titan calls in Mumbai and Virginia. This shows the exercised path
+remained responsive for this tiny batch, not an application-level p95 guarantee
+under sustained load. The provider worker closed cleanly at the end.
 
 ## Limitations
 
-- The benchmark has one run per batch size and no before/after baseline under
-  an identical workload. No 2x throughput claim is made.
-- Token consumption, model cost and assistant latency under concurrent indexing
-  were not measured here.
-- Extraction quality comparison against Super 120B needs a larger labeled
-  synthetic corpus. The feature flag must remain off for existing Gmail
-  accounts until that acceptance is complete.
+- The matched benchmark has two repetitions per mode only. The observed
+  throughput improvement is not a sustainable or tail-latency guarantee.
+- Token consumption and assistant latency need a larger, sustained concurrent
+  application workload before p95 responsiveness can be accepted.
+- Extraction quality was measured on five synthetic cases with a simple
+  expected-term metric; a broader labeled corpus is still required.
 - Bedrock quotas remain account-level external limits. The controller reduces
   retries and routes around observed throttling but cannot guarantee capacity.
 - Task extraction in the current application is deterministic and local, so it
   has no LLM call to route to Nano.
+- The original configuration remains immediately available by setting
+  `BEDROCK_LOAD_BALANCING_ENABLED=false`; adaptive routing stays disabled by
+  default until deployment acceptance.
 
 ## Verification command
 
@@ -87,7 +117,9 @@ From the feature worktree, with the authorized development `.env` available:
 
 ```powershell
 $env:PYTHONPATH = (Get-Location).Path + '\src'
-python experiments\adaptive_bedrock\benchmark_synthetic_batches.py F:\mark\strands\.env
+python experiments\adaptive_bedrock\benchmark_synthetic_batches.py F:\mark\strands\.env $env:TEMP\adaptive-benchmark.json
+python experiments\adaptive_bedrock\compare_extraction_quality.py F:\mark\strands\.env $env:TEMP\adaptive-quality.json
+python experiments\adaptive_bedrock\verify_interactive_during_indexing.py F:\mark\strands\.env
 Remove-Item Env:PYTHONPATH
 ```
 

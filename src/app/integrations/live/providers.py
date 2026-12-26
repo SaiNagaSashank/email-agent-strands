@@ -192,13 +192,18 @@ class Mem0MemoryProvider(_ProviderBase):
                 BedrockEndpoint(fallback_model, fallback_region,
                                 str(routing.get("fallback_api_key") or ""), max(1, max_inflight // 2)),
             ], priority=1)
-            embed_router = RoutedBotoBedrockClient(controller, [
+            embedding_endpoints = [
                 BedrockEndpoint(embedding_model, str(routing.get("embedding_region") or "ap-south-1"),
                                 str(routing.get("embedding_api_key") or ""), max_inflight),
                 BedrockEndpoint(str(routing.get("secondary_embedding_model") or embedding_model),
                                 str(routing.get("secondary_embedding_region") or "us-east-1"),
                                 str(routing.get("secondary_embedding_api_key") or ""), max_inflight),
-            ], priority=1)
+            ]
+            embedding_endpoints.extend(
+                BedrockEndpoint(str(item["model"]), str(item["region"]), str(item["api_key"]), max_inflight)
+                for item in routing.get("additional_embedding_endpoints", [])
+            )
+            embed_router = RoutedBotoBedrockClient(controller, embedding_endpoints, priority=1)
             memory.llm.client = llm_router
             memory.embedding_model.client = embed_router
             routed_clients.extend((llm_router, embed_router))
@@ -387,10 +392,15 @@ class Mem0MemoryProvider(_ProviderBase):
 
     async def search_memories(self, scope: MemoryScope, query: str, *, top_k: int = 5) -> list[MemorySearchResult]:
         self._scope(scope)
-        data = await self._call(self._memory.search, query, top_k=top_k,
-            filters={"user_id": scope.user_id, "agent_id": "email-assistant",
-                "account_id": scope.account_id, "provider_name": self.provider_name,
-                "namespace_key": scope.namespace_key})
+        from app.integrations.live.bedrock_control import BEDROCK_REQUEST_PRIORITY
+        priority_token = BEDROCK_REQUEST_PRIORITY.set(0)
+        try:
+            data = await self._call(self._memory.search, query, top_k=top_k,
+                filters={"user_id": scope.user_id, "agent_id": "email-assistant",
+                    "account_id": scope.account_id, "provider_name": self.provider_name,
+                    "namespace_key": scope.namespace_key})
+        finally:
+            BEDROCK_REQUEST_PRIORITY.reset(priority_token)
         rows = data.get("results", []) if isinstance(data, dict) else data
         out = []
         for row in rows:
@@ -610,7 +620,8 @@ class CogneeMemoryProvider(_ProviderBase):
                          secondary_embedding_region: str = "us-east-1",
                          load_balancing_enabled: bool = False,
                          controller_database: str = "./data/native/bedrock-controller.sqlite3",
-                         endpoint_max_inflight: int = 4) -> "CogneeMemoryProvider":
+                         endpoint_max_inflight: int = 4,
+                         additional_embedding_endpoints: tuple[tuple[str, str, str], ...] = ()) -> "CogneeMemoryProvider":
         root = Path(data_root).expanduser().resolve()
         root.mkdir(parents=True, exist_ok=True)
         # Cognee otherwise reads the repository .env, which can override
@@ -686,6 +697,7 @@ class CogneeMemoryProvider(_ProviderBase):
             "secondary_embedding_model": secondary_embedding_model,
             "secondary_embedding_region": secondary_embedding_region,
             "secondary_embedding_key": secondary_embedding_api_key,
+            "additional_embedding_endpoints": additional_embedding_endpoints,
             "max_inflight": endpoint_max_inflight,
         }
         if not getattr(litellm, "_cognee_region_wrapper_installed", False):
@@ -700,16 +712,29 @@ class CogneeMemoryProvider(_ProviderBase):
                     if not model.startswith("bedrock/amazon.titan-embed-text-v2"):
                         return await original_aembedding(*args, **kwargs)
                     if not cfg["enabled"]:
-                        kwargs["aws_region_name"] = cfg["embedding_region"]
+                        endpoint = BedrockEndpoint(cfg["embedding_model"], cfg["embedding_region"],
+                                                   cfg["embedding_key"] or "", cfg["max_inflight"])
+                        legacy_kwargs = dict(kwargs)
+                        legacy_kwargs["aws_region_name"] = cfg["embedding_region"]
                         if cfg["embedding_key"]:
-                            kwargs["api_key"] = cfg["embedding_key"]
-                        return await original_aembedding(*args, **kwargs)
+                            legacy_kwargs["api_key"] = cfg["embedding_key"]
+                        async def legacy_request(_endpoint: Any) -> Any:
+                            return await original_aembedding(*args, **legacy_kwargs)
+                        from app.integrations.live.bedrock_control import BEDROCK_REQUEST_PRIORITY
+                        return await cfg["controller"].invoke(
+                            [endpoint], legacy_request,
+                            priority=BEDROCK_REQUEST_PRIORITY.get(), max_attempts=1,
+                        )
                     candidates = [BedrockEndpoint(cfg["embedding_model"], cfg["embedding_region"],
                                                   cfg["embedding_key"] or "", cfg["max_inflight"])]
                     if cfg["secondary_embedding_key"]:
                         candidates.append(BedrockEndpoint(cfg["secondary_embedding_model"],
                                                           cfg["secondary_embedding_region"],
                                                           cfg["secondary_embedding_key"], cfg["max_inflight"]))
+                    candidates.extend(
+                        BedrockEndpoint(model, region, api_key, cfg["max_inflight"])
+                        for model, region, api_key in cfg["additional_embedding_endpoints"]
+                    )
                     async def request(endpoint: Any) -> Any:
                         req = dict(kwargs)
                         req["model"] = "bedrock/" + endpoint.model
@@ -729,8 +754,18 @@ class CogneeMemoryProvider(_ProviderBase):
                 t0 = time.perf_counter()
                 try:
                     cfg = litellm._cognee_bedrock_config
-                    if not cfg["enabled"] or not str(kwargs.get("model", "")).startswith("bedrock/"):
+                    if not str(kwargs.get("model", "")).startswith("bedrock/"):
                         return await original_acompletion(*args, **kwargs)
+                    if not cfg["enabled"]:
+                        endpoint = BedrockEndpoint(cfg["llm_model"], cfg["llm_region"],
+                                                   cfg["llm_key"] or "", cfg["max_inflight"])
+                        async def legacy_request(_endpoint: Any) -> Any:
+                            return await original_acompletion(*args, **kwargs)
+                        from app.integrations.live.bedrock_control import BEDROCK_REQUEST_PRIORITY
+                        return await cfg["controller"].invoke(
+                            [endpoint], legacy_request,
+                            priority=BEDROCK_REQUEST_PRIORITY.get(), max_attempts=1,
+                        )
                     extraction = BedrockEndpoint(cfg["extraction_model"], cfg["extraction_region"],
                                                  cfg["extraction_key"] or "", cfg["max_inflight"])
                     async def nano_request(endpoint: Any) -> Any:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from app.config import AppEnvironment, load_settings
@@ -80,3 +82,29 @@ def test_secrets_are_masked_in_repr_and_summary() -> None:
     assert sentinel not in str(settings.safe_summary())
     assert settings.safe_summary()["bedrock_llm_token_configured"] is True
     assert settings.safe_summary()["bedrock_embedding_key_configured"] is True
+
+
+def test_additional_embedding_endpoints_are_configurable_and_secret_safe() -> None:
+    key = "additional-endpoint-secret-987"
+    settings = load_settings(
+        _env_file=None,
+        bedrock_additional_embedding_endpoints=json.dumps([
+            {"model": "amazon.titan-embed-text-v2:0", "region": "eu-west-1", "api_key": key},
+        ]),
+    )
+    endpoints = settings.embedding_endpoint_configs()
+    assert [(item["model"], item["region"]) for item in endpoints[-1:]] == [
+        ("amazon.titan-embed-text-v2:0", "eu-west-1"),
+    ]
+    assert settings.safe_summary()["bedrock_additional_embedding_endpoint_count"] == 1
+    assert key not in repr(settings)
+    assert key not in str(settings.safe_summary())
+
+
+@pytest.mark.parametrize("payload", [
+        json.dumps([{"model": "amazon.titan-embed-text-v2:0", "region": "ap-south-1", "api_key": "key"}]),
+    json.dumps([{"model": "other-model", "region": "eu-west-1", "api_key": "key"}]),
+])
+def test_additional_embedding_endpoint_rejects_duplicate_region_or_model(payload) -> None:
+    with pytest.raises(ConfigurationError):
+        load_settings(_env_file=None, bedrock_additional_embedding_endpoints=payload)

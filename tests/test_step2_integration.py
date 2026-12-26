@@ -117,6 +117,11 @@ async def test_bedrock_privacy_consent_endpoint_and_no_silent_fallback(
         app_env=AppEnvironment.TEST,
         database_url="sqlite:///:memory:",
         agent_provider_mode="live",
+        bedrock_load_balancing_enabled=True,
+        aws_bearer_token_bedrock="synthetic-test-token",
+        bedrock_embedding_api_key="synthetic-test-key",
+        bedrock_extraction_api_key="synthetic-test-key",
+        bedrock_secondary_embedding_api_key="synthetic-test-key",
         log_level="WARNING",
     )
     app = create_app(settings)

@@ -103,6 +103,7 @@ class CogneeWorkerConfig:
     load_balancing_enabled: bool = False
     controller_database: str = "./data/native/bedrock-controller.sqlite3"
     endpoint_max_inflight: int = 4
+    additional_embedding_endpoints: tuple[tuple[str, str, str], ...] = ()
     timeout: float = 180.0
     startup_timeout: float = 300.0
     shutdown_timeout: float = 15.0
@@ -300,6 +301,10 @@ class CogneeSubprocessProvider(MemoryProvider):
             "load_balancing_enabled": self._config.load_balancing_enabled,
             "controller_database": self._config.controller_database,
             "endpoint_max_inflight": self._config.endpoint_max_inflight,
+            "additional_embedding_endpoints": [
+                {"model": model, "region": region, "api_key": api_key}
+                for model, region, api_key in self._config.additional_embedding_endpoints
+            ],
             "timeout": self._config.timeout,
         }
         try:

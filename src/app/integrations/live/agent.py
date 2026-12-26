@@ -328,13 +328,16 @@ class StrandsAgentService:
         low_input = f" {user_input.strip().lower()} "
         wants_email_context = any(term in low_input for term in email_or_memory_terms)
 
-        hits = []
+        # Keep local source discovery consistent with run_turn. It is a bounded,
+        # deterministic SQLite search and does not invoke external providers.
+        # This also supplies citations when a message names an email topic but
+        # does not contain generic words such as "email" or "inbox".
+        hits = self._email_hits(user_id, account_id, user_input) if self._email_sync is not None else []
         if wants_email_context:
             yield AgentEvent(
                 event="status",
                 data={"stage": "local_email_search_started", "agent_provider": self.provider_name, "stream_mode": "upstream_bedrock"},
             )
-            hits = self._email_hits(user_id, account_id, user_input)
 
         recalled: list[Any] = []
         if wants_email_context or hits:

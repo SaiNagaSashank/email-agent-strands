@@ -66,6 +66,11 @@ async def _serve(proto_in: Any, proto_out: Any) -> int:
         load_balancing_enabled=bool(init_cfg.get("load_balancing_enabled", False)),
         controller_database=init_cfg.get("controller_database", "./data/native/bedrock-controller.sqlite3"),
         endpoint_max_inflight=int(init_cfg.get("endpoint_max_inflight", 4)),
+        additional_embedding_endpoints=tuple(
+            (str(item.get("model") or ""), str(item.get("region") or ""), str(item.get("api_key") or ""))
+            for item in init_cfg.get("additional_embedding_endpoints", [])
+            if isinstance(item, dict)
+        ),
     )
 
     proto_out.write(

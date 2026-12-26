@@ -963,7 +963,11 @@ class GmailOAuthConnector(EmailConnector):
         elif current_stage == "recent_30d":
             params["q"] = "newer_than:30d"
         elif current_stage == "historical":
-            older_cutoff = max(0, synced_window_days - 1) if synced_window_days is not None else 30
+            # Gmail's `older_than` is relative and overlapping the boundary by
+            # one day is safe because message upserts are idempotent. Subtracting
+            # a day here skipped the interval from day 29 to day 30 and left a
+            # real gap in progressive inbox coverage.
+            older_cutoff = synced_window_days if synced_window_days is not None else 30
             params["q"] = f"older_than:{older_cutoff}d"
 
         _, listed = await self._gmail_get(
