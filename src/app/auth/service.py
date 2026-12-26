@@ -328,6 +328,8 @@ class AccountService:
                 if lease_row is not None and lease_row.active_account_id == account_id:
                     lease_row.active_account_id = None
                     lease_row.bedrock_gmail_authorized = False
+                    lease_row.operation_stage = None
+                    lease_row.operation_error = None
                     lease_row.generation += 1
                     lease_row.updated_at = utc_now()
             logger.info("account_removed_and_cleared", user_id=user_id, account_id=account_id)

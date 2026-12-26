@@ -640,13 +640,26 @@ class CogneeSubprocessProvider(MemoryProvider):
                         shutil.rmtree(target_dir, ignore_errors=True)
                 await self.reopen()
                 return count
-        return int(
-            await self._call_worker(
-                "clear_namespace",
-                {"scope": scope.model_dump(mode="json")},
-                scope=scope,
+        try:
+            return int(
+                await self._call_worker(
+                    "clear_namespace",
+                    {"scope": scope.model_dump(mode="json")},
+                    scope=scope,
+                    timeout=min(self._config.timeout, 30.0),
+                )
             )
-        )
+        except RetryableMemoryProviderError:
+            # Ladybug dataset_forget can exceed 180s on large mailboxes. Fall back
+            # to clean worker shutdown + storage reset so account removal completes.
+            await self.close()
+            root = Path(self._config.data_root)
+            for sub in ("system/databases", "data_storage"):
+                target_dir = root / sub
+                if target_dir.exists():
+                    shutil.rmtree(target_dir, ignore_errors=True)
+            await self.reopen()
+            return 0
 
     async def health_check(self) -> MemoryHealthStatus:
         if self._quiesced or self._state in (
