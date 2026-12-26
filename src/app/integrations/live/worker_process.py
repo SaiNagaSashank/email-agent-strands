@@ -138,6 +138,9 @@ async def _serve(proto_in: Any, proto_out: Any) -> int:
                         scope, limit=int(req.get("limit", 100))
                     )
                     res = [r.model_dump(mode="json") for r in records]
+                elif op == "dataset_names":
+                    rows = await provider._call(provider._sdk.datasets.list_datasets)
+                    res = [str(getattr(d, "name", "")) for d in rows]
                 elif op == "clear_namespace":
                     scope = MemoryScope.model_validate(req["scope"])
                     res = await provider.clear_namespace(scope)

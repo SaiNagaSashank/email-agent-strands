@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import hashlib
 import json
 import os
+import shutil
 import sys
 import weakref
 from dataclasses import dataclass
@@ -616,6 +618,28 @@ class CogneeSubprocessProvider(MemoryProvider):
         return [MemoryRecord.model_validate(item) for item in raw]
 
     async def clear_namespace(self, scope: MemoryScope) -> int:
+        target_dataset = "email_" + hashlib.sha256(scope.namespace_key.encode("utf-8")).hexdigest()[:32]
+        try:
+            datasets = await self._call_worker("dataset_names", {}, scope=scope, priority=0)
+        except Exception:
+            datasets = None
+        if isinstance(datasets, list):
+            if target_dataset not in datasets:
+                return 0
+            if len(datasets) == 1 and datasets[0] == target_dataset:
+                try:
+                    existing = await self.list_memories(scope, limit=10000)
+                    count = len(existing)
+                except Exception:
+                    count = 0
+                await self.close()
+                root = Path(self._config.data_root)
+                for sub in ("system/databases", "data_storage"):
+                    target_dir = root / sub
+                    if target_dir.exists():
+                        shutil.rmtree(target_dir, ignore_errors=True)
+                await self.reopen()
+                return count
         return int(
             await self._call_worker(
                 "clear_namespace",
