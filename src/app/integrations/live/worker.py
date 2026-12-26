@@ -287,6 +287,7 @@ class CogneeSubprocessProvider(MemoryProvider):
             stdout=asyncio.subprocess.PIPE,
             stderr=None,
             env=env,
+            limit=16 * 1024 * 1024,
         )
         self._process = proc
         self._worker_pid = proc.pid
