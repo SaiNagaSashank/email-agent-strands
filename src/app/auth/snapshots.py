@@ -2604,34 +2604,37 @@ class WorkspaceSnapshotService:
             raise ConflictError(
                 "Explicit confirmation (confirm_delete=true) is required to permanently delete a snapshot."
             )
-        async with self._workspace.lifecycle_barrier():
-            with self._db.session() as db:
-                row = db.get(WorkspaceSnapshotORM, snapshot_id)
-                if row is None or row.status in {"deleted", "deleting"}:
-                    raise NotFoundError("Workspace snapshot not found")
-                if row.user_id != user_id:
-                    raise ScopeIsolationError("Workspace snapshot does not belong to the authenticated user")
-                row.status = "deleting"
-                row.progress_stage = "deleting_objects"
-                row.updated_at = utc_now()
-            try:
-                await self._delete_snapshot_objects(row.object_key, row.manifest_key)
-            except Exception as exc:
-                with self._db.session() as db:
-                    row = db.get(WorkspaceSnapshotORM, snapshot_id)
-                    if row is not None:
-                        row.error_message = f"Snapshot deletion pending ({type(exc).__name__})"
-                        row.updated_at = utc_now()
-                raise ConflictError("Snapshot is invalidated; object cleanup is pending recovery") from exc
-
+        with self._db.session() as db:
+            row = db.get(WorkspaceSnapshotORM, snapshot_id)
+            if row is None or row.status in {"deleted", "deleting"}:
+                raise NotFoundError("Workspace snapshot not found")
+            if row.status == "restoring":
+                raise ConflictError("Cannot delete a snapshot while restoration is in progress.")
+            if row.user_id != user_id:
+                raise ScopeIsolationError("Workspace snapshot does not belong to the authenticated user")
+            object_key = row.object_key
+            manifest_key = row.manifest_key
+            row.status = "deleting"
+            row.progress_stage = "deleting_objects"
+            row.updated_at = utc_now()
+        try:
+            await self._delete_snapshot_objects(object_key, manifest_key)
+        except Exception as exc:
             with self._db.session() as db:
                 row = db.get(WorkspaceSnapshotORM, snapshot_id)
                 if row is not None:
-                    row.status = "deleted"
-                    row.progress_stage = "deleted"
+                    row.error_message = f"Snapshot deletion pending ({type(exc).__name__})"
                     row.updated_at = utc_now()
+            raise ConflictError("Snapshot is invalidated; object cleanup is pending recovery") from exc
 
-            return {"snapshot_id": snapshot_id, "deleted": True}
+        with self._db.session() as db:
+            row = db.get(WorkspaceSnapshotORM, snapshot_id)
+            if row is not None:
+                row.status = "deleted"
+                row.progress_stage = "deleted"
+                row.updated_at = utc_now()
+
+        return {"snapshot_id": snapshot_id, "deleted": True}
 
     async def _delete_snapshot_objects(self, object_key: str, manifest_key: str) -> None:
         await self._storage.delete_snapshot_object(snapshot_key=object_key)

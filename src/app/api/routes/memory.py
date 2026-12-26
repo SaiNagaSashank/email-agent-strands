@@ -245,11 +245,20 @@ async def search_memory_items(
     container: AppContainer = Depends(get_container),
 ) -> list[dict[str, object]]:
     user_id, account_id = scope
-    hits = await container.memory_lifecycle.search_memories(
-        user_id=user_id,
-        account_id=account_id,
-        provider_name=payload.provider_name,
-        query=payload.query,
-        top_k=payload.top_k,
-    )
+    try:
+        hits = await asyncio.wait_for(
+            container.memory_lifecycle.search_memories(
+                user_id=user_id,
+                account_id=account_id,
+                provider_name=payload.provider_name,
+                query=payload.query,
+                top_k=payload.top_k,
+            ),
+            timeout=12.0,
+        )
+    except (ProviderUnavailableError, RetryableMemoryProviderError, asyncio.TimeoutError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Memory provider is temporarily busy; retry shortly. ({type(exc).__name__})",
+        ) from exc
     return [hit.model_dump(mode="json") for hit in hits]

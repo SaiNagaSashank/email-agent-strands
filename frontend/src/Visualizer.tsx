@@ -115,7 +115,7 @@ export default function Visualizer({
   const [mode, view] = useState(0),
     [full, expand] = useState(false),
     [rows, set] = useState<MemoryItem[]>(),
-    [error, fail] = useState(false),
+    [error, fail] = useState(""),
     [revision, reload] = useState(0),
     [key, group] = useState(""),
     [selected, choose] = useState<number>(),
@@ -132,7 +132,7 @@ export default function Visualizer({
   useEffect(() => {
     const request = new AbortController();
     if (!["cognee", "mem0"].includes(provider)) {
-      fail(true);
+      fail("No live memory provider is selected for this account. Choose Cognee or Mem0.");
       return () => request.abort();
     }
     const timer = setTimeout(async () => {
@@ -152,10 +152,11 @@ export default function Visualizer({
               m.provider_name !== provider,
           )
         )
-          throw Error();
+          throw Error("Unexpected memory scope in response.");
         set(result);
-      } catch {
-        if (!request.signal.aborted) fail(true);
+      } catch (e) {
+        if (!request.signal.aborted)
+          fail(e instanceof Error ? e.message : "Could not load scoped memories.");
       }
     }, 0);
     return () => {
@@ -182,7 +183,7 @@ export default function Visualizer({
   };
   const refresh = () => {
     back();
-    fail(false);
+    fail("");
     set(undefined);
     group("");
     reload(revision + 1);
@@ -235,7 +236,7 @@ export default function Visualizer({
         </div>
       ) : error ? (
         <div role="alert" className="empty">
-          {!["cognee", "mem0"].includes(provider) ? "No live memory provider is selected for this account. Choose Cognee or Mem0." : "Could not load scoped memories."}
+          {error}
           <button onClick={refresh}>Retry</button>
         </div>
       ) : !rows ? (

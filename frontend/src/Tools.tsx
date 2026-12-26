@@ -208,36 +208,67 @@ function TasksPanel({ w, page }: { w: Workspace; page: string }) {
     }>
   >([]);
   const [loading, setLoading] = useState(true);
+  const [extracting, setExtracting] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
-  useEffect(() => {
-    let alive = true;
+  const loadTasks = async (aliveCheck?: () => boolean) => {
     if (!w.accessToken || !w.activeAccountId) {
       setLoading(false);
       return;
     }
     setLoading(true);
     setErr(null);
-    api
-      .listTasks(w.accessToken, w.activeAccountId)
-      .then((rows) => {
-        if (alive) setTasks(rows);
-      })
-      .catch((e) => {
-        if (alive) setErr(e instanceof Error ? e.message : "Failed to load tasks");
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
-      });
+    try {
+      const rows = await api.listTasks(w.accessToken, w.activeAccountId);
+      if (!aliveCheck || aliveCheck()) setTasks(rows);
+    } catch (e) {
+      if (!aliveCheck || aliveCheck()) setErr(e instanceof Error ? e.message : "Failed to load tasks");
+    } finally {
+      if (!aliveCheck || aliveCheck()) setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    let alive = true;
+    void loadTasks(() => alive);
     return () => {
       alive = false;
     };
   }, [w.accessToken, w.activeAccountId]);
 
+  const handleExtract = async () => {
+    if (!w.accessToken || !w.activeAccountId || extracting) return;
+    setExtracting(true);
+    setErr(null);
+    try {
+      await api.extractTasks(w.accessToken, w.activeAccountId);
+      await new Promise((r) => setTimeout(r, 1200));
+      await loadTasks();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Task extraction failed");
+    } finally {
+      setExtracting(false);
+    }
+  };
+
   const shown = page === "Calendar" ? tasks.filter((t) => Boolean(t.due_at)) : tasks;
   return (
     <section>
-      <h2>{page}</h2>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", marginBottom: "12px" }}>
+        <h2 style={{ margin: 0 }}>{page}</h2>
+        <button
+          type="button"
+          className="btn-primary"
+          disabled={extracting || !w.activeAccountId}
+          onClick={() => void handleExtract()}
+        >
+          {extracting
+            ? "Scanning emails…"
+            : page === "Calendar"
+              ? "Scan Emails for Deadlines"
+              : "Extract Tasks from Emails"}
+        </button>
+      </div>
       {loading && <p>Loading…</p>}
       {err && <p>{err}</p>}
       {!loading && !err && shown.length === 0 && (

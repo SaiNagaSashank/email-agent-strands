@@ -286,16 +286,8 @@ class SyncScheduler:
                             checkpoint.error_summary = None
                             self._repo.upsert_checkpoint(db, checkpoint)
 
-                    # Step 2: Low-priority incremental task extraction (local deterministic, no LLM required).
-                    if self._task_service is not None:
-                        try:
-                            await self._task_service.extract_incremental(user_id=user_id, account_id=account_id)
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as task_exc:
-                            logger.warning("scheduler_task_extraction_error", account_id=account_id, error=type(task_exc).__name__)
-
-                    # Step 3: Schedule memory indexing separately so slow LLM/Cognee batches
+                    # Task extraction is user-triggered via POST /api/v1/tasks/extract.
+                    # Step 2: Schedule memory indexing separately so slow LLM/Cognee batches
                     # never block raw Gmail sync or interactive email search.
                     self._schedule_indexing_task(user_id=user_id, account_id=account_id)
 

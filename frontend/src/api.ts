@@ -100,6 +100,13 @@ export const api = {
         priority: string;
       }>
     >("/api/v1/tasks", {}, { accessToken, accountId }),
+  extractTasks: (accessToken: string, accountId: string) =>
+    request<{ job_id?: string; status?: string }>(
+      "/api/v1/tasks/extract",
+      { method: "POST" },
+      { accessToken, accountId },
+      30_000,
+    ),
   getBedrockConsent: (accessToken: string) =>
     request<{ bedrock_gmail_authorized: boolean; notice: string }>(
       "/api/v1/auth/bedrock-consent",
@@ -194,6 +201,7 @@ export const api = {
       `/api/v1/accounts/snapshots/${snapshotId}`,
       { method: "DELETE", body: JSON.stringify({ confirm_delete: confirmDelete }) },
       { accessToken },
+      30_000,
     ),
   listConnectors: () =>
     request<{ connectors: Record<string, unknown>[]; gmail_oauth_configured: boolean }>(
@@ -338,6 +346,7 @@ export const api = {
       `/api/v1/memory/items${providerName ? `?provider_name=${encodeURIComponent(providerName)}` : ""}`,
       {signal},
       { accessToken, accountId },
+      25_000,
     ),
   searchMemoryItems: (accessToken: string, accountId: string, query: string, providerName?: string) =>
     request<Array<{ record: import("./types").MemoryItem; score: number; rank: number }>>(
@@ -347,6 +356,7 @@ export const api = {
         body: JSON.stringify({ query, provider_name: providerName || null, top_k: 20 }),
       },
       { accessToken, accountId },
+      25_000,
     ),
   updateMemoryItem: (
     accessToken: string,

@@ -1119,10 +1119,21 @@ class CogneeMemoryProvider(_ProviderBase):
                             data_ids.append(str(data_id))
             matched = [by_data_id.get(data_id) for data_id in data_ids]
             matched = [row for row in matched if row is not None]
+            if not matched and content:
+                needle = content.strip()[:80]
+                if len(needle) >= 16:
+                    matched = [
+                        row for row in rows
+                        if needle in str(getattr(row, "content", "") or "")
+                    ][:1]
             if not matched:
                 content = content or str(payload)
+                unresolved_id = "unresolved:" + hashlib.sha256(content.encode()).hexdigest()[:24]
+                if unresolved_id in seen:
+                    continue
+                seen.add(unresolved_id)
                 rec = self._record(
-                    scope, "unresolved:" + hashlib.sha256(content.encode()).hexdigest()[:24],
+                    scope, unresolved_id,
                     content, {"source": "cognee", "provenance_available": False}, [],
                 )
                 results.append(MemorySearchResult(record=rec, score=1.0 / (len(results) + 1), rank=len(results) + 1))
