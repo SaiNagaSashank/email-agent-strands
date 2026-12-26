@@ -1783,8 +1783,10 @@ class WorkspaceSnapshotService:
                                 listed_records = None
                             if listed_records is not None:
                                 present_ids = {r.memory_id for r in listed_records}
+                                allow_pending_discard = not bool(getattr(prov, "rpc_busy", False))
                                 for op_row in unresolved:
-                                    if op_row.get("status") != "uncertain":
+                                    op_status = op_row.get("status")
+                                    if op_status != "uncertain" and not (allow_pending_discard and op_status == "pending"):
                                         continue
                                     op_kind = op_row.get("kind")
                                     op_mem_id = op_row.get("memory_id")
