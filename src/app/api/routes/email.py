@@ -6,11 +6,12 @@ from dataclasses import asdict
 
 from fastapi import APIRouter, Depends, Query
 
-from app.api.deps import AppContainer, get_container, require_account_scope, require_user_id
+from app.api.deps import AppContainer, get_container, read_account_scope, require_account_scope, require_user_id
 from app.api.schemas import (
     ConfirmGmailSwitchRequest,
     GmailAuthorizeRequest,
     GmailCallbackRequest,
+    SyncWindowRequest,
 )
 from app.db.orm import PendingAccountSwitchORM
 from app.errors import ConflictError, NotFoundError, ScopeIsolationError
@@ -73,19 +74,24 @@ async def gmail_callback(
         code=payload.code,
         state=payload.state,
     )
-    email_address = str(oauth_result["email_address"])
+    email_address = str(oauth_result["email_address"]).strip().lower()
+    target_account_id = oauth_result.get("target_account_id")
+    if target_account_id is not None:
+        target = container.accounts.get_account(user_id=user_id, account_id=target_account_id)
+        if target.provider != "gmail" or (target.external_account_id or "").casefold() != email_address:
+            raise ScopeIsolationError("Reconnect must use the same verified Gmail account.")
     gmail_accounts = [
         a for a in container.accounts.list_accounts(user_id=user_id) if a.provider == "gmail"
     ]
     same_account = next(
-        (a for a in gmail_accounts if a.external_account_id == email_address),
+        (a for a in gmail_accounts if (a.external_account_id or "").casefold() == email_address),
         None,
     )
     other_existing = next(
         (
             a
             for a in gmail_accounts
-            if a.external_account_id != email_address
+            if (a.external_account_id or "").casefold() != email_address
             and a.status in (AccountStatus.ACTIVE, AccountStatus.DISCONNECTED, AccountStatus.CLEARING)
         ),
         None,
@@ -124,20 +130,22 @@ async def gmail_callback(
 
     if same_account is not None:
         if same_account.status == AccountStatus.ARCHIVED:
-            # Previously removed account starts fresh synchronization
-            await container.accounts.remove_account(
-                user_id=user_id,
-                account_id=same_account.account_id,
-                retention_action=RetentionAction.CLEAR,
-                confirm_clear=True,
+            target_snapshot = container.snapshots.get_latest_snapshot_for_email(
+                user_id=user_id, email=email_address
             )
-            account = container.accounts.connect_account(
-                user_id=user_id,
-                display_label=payload.display_label or f"Gmail ({email_address})",
-                provider="gmail",
-                external_account_id=email_address,
-                email=email_address,
-            )
+            if target_snapshot is not None:
+                await container.snapshots.restore_workspace(
+                    user_id=user_id, snapshot_id=target_snapshot.snapshot_id
+                )
+                account = container.accounts.get_account(
+                    user_id=user_id, account_id=target_snapshot.account_id
+                )
+            else:
+                account, _ = await container.accounts.reconnect_account(
+                    user_id=user_id,
+                    account_id=same_account.account_id,
+                    retention_action=RetentionAction.RETAIN,
+                )
         elif same_account.status != AccountStatus.ACTIVE:
             account, _ = await container.accounts.reconnect_account(
                 user_id=user_id,
@@ -164,10 +172,47 @@ async def gmail_callback(
         scope=str(oauth_result["scope"]),
         expires_at=oauth_result.get("expires_at"),
     )
+    ai_authorized = container.workspace.is_bedrock_gmail_authorized(user_id=user_id)
+    existing_chk = container.email_sync.get_sync_checkpoint(
+        user_id=user_id, account_id=account.account_id
+    )
+    if existing_chk is None:
+        from app.models.email import EmailSyncCheckpoint
+
+        with container.db.session() as db:
+            container.email_sync._repo.upsert_checkpoint(
+                db,
+                EmailSyncCheckpoint(
+                    user_id=user_id,
+                    account_id=account.account_id,
+                    provider="gmail",
+                    stage="latest_100",
+                    status="awaiting_setup",
+                    paused=True,
+                    sync_window_days=10,
+                    memory_window_days=10,
+                    setup_completed=False,
+                    coverage_label="Choose sync & Cognee day window to begin",
+                ),
+            )
+    else:
+        if existing_chk.status == "reauth_required" or (
+            existing_chk.paused and existing_chk.setup_completed
+        ):
+            with container.db.session() as db:
+                existing_chk.paused = False
+                existing_chk.status = "resumed"
+                existing_chk.consecutive_failures = 0
+                existing_chk.next_retry_at = None
+                existing_chk.error_summary = None
+                container.email_sync._repo.upsert_checkpoint(db, existing_chk)
+        if existing_chk.setup_completed:
+            container.sync_scheduler.ensure_started(user_id=user_id, account_id=account.account_id)
     return {
         "status": "connected",
         "account": account.model_dump(mode="json"),
         "verified_email": email_address,
+        "bedrock_gmail_authorized": ai_authorized,
         "authorization_status": container.gmail_connector.get_token_status(
             user_id=user_id, account_id=account.account_id
         ),
@@ -278,11 +323,13 @@ async def confirm_gmail_switch(
         scope=scope,
         expires_at=expires_at,
     )
+    ai_authorized = container.workspace.is_bedrock_gmail_authorized(user_id=user_id)
     with container.db.session() as db:
         row = db.get(PendingAccountSwitchORM, payload.pending_switch_id)
         if row is not None:
             db.delete(row)
 
+    container.sync_scheduler.ensure_started(user_id=user_id, account_id=new_account.account_id)
     return {
         "status": "connected",
         "account": new_account.model_dump(mode="json"),
@@ -310,7 +357,7 @@ async def confirm_gmail_switch(
 
 
 @router.get("/gmail/status")
-async def gmail_auth_status(
+def gmail_auth_status(
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
@@ -333,6 +380,14 @@ async def sync_account_emails(
 ) -> dict[str, object]:
     user_id, account_id = scope
 
+    if background:
+        checkpoint = await container.sync_scheduler.trigger_now(user_id=user_id, account_id=account_id)
+        return {
+            "scheduler_started": container.sync_scheduler.is_running(user_id=user_id, account_id=account_id),
+            "scheduler": container.sync_scheduler.get_scheduler_status(user_id=user_id, account_id=account_id),
+            "checkpoint": checkpoint.model_dump(mode="json") if checkpoint else None,
+        }
+
     async def _run() -> dict[str, object]:
         checkpoint = await container.email_sync.sync_account(
             user_id=user_id, account_id=account_id, batch_size=batch_size
@@ -350,41 +405,84 @@ async def sync_account_emails(
         task_fn=_run,
     )
     checkpoint = container.email_sync.get_sync_checkpoint(user_id=user_id, account_id=account_id)
-    background_job = None
-    if background and checkpoint is not None and checkpoint.stage != "completed":
-        async def _continue_historical(bg_job_id: str) -> dict[str, object]:
-            last_chk = checkpoint
-            while last_chk is not None and last_chk.stage != "completed":
-                if container.jobs.is_cancelled(user_id=user_id, account_id=account_id, job_id=bg_job_id):
-                    break
-                last_chk = await container.email_sync.sync_account(
-                    user_id=user_id,
-                    account_id=account_id,
-                    batch_size=batch_size,
-                    job_id=bg_job_id,
-                )
-            return {
-                "checkpoint_id": last_chk.checkpoint_id if last_chk else None,
-                "emails_synced": last_chk.emails_synced if last_chk else 0,
-                "stage": last_chk.stage if last_chk else "unknown",
-            }
-
-        background_job = container.jobs.enqueue_scoped_task(
-            user_id=user_id,
-            account_id=account_id,
-            job_type="email_historical_sync",
-            task_fn=_continue_historical,
-        ).model_dump(mode="json")
-
     return {
         "job": job.model_dump(mode="json"),
-        "background_job": background_job,
+        "scheduler_started": False,
+        "scheduler": container.sync_scheduler.get_scheduler_status(user_id=user_id, account_id=account_id),
         "checkpoint": checkpoint.model_dump(mode="json") if checkpoint else None,
     }
 
 
+@router.post("/sync/pause")
+async def pause_account_sync(
+    scope: tuple[str, str] = Depends(require_account_scope),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    user_id, account_id = scope
+    checkpoint = container.sync_scheduler.request_pause(user_id=user_id, account_id=account_id)
+    return {
+        "account_id": account_id,
+        "checkpoint": checkpoint.model_dump(mode="json") if checkpoint else None,
+        "scheduler": container.sync_scheduler.get_scheduler_status(user_id=user_id, account_id=account_id),
+    }
+
+
+@router.post("/sync/resume")
+async def resume_account_sync(
+    scope: tuple[str, str] = Depends(require_account_scope),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    user_id, account_id = scope
+    checkpoint = await container.sync_scheduler.resume(user_id=user_id, account_id=account_id)
+    return {
+        "account_id": account_id,
+        "checkpoint": checkpoint.model_dump(mode="json") if checkpoint else None,
+        "scheduler": container.sync_scheduler.get_scheduler_status(user_id=user_id, account_id=account_id),
+    }
+
+
+@router.post("/sync/retry")
+async def retry_account_sync(
+    scope: tuple[str, str] = Depends(require_account_scope),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    user_id, account_id = scope
+    checkpoint = await container.sync_scheduler.retry_failures(user_id=user_id, account_id=account_id)
+    return {
+        "account_id": account_id,
+        "checkpoint": checkpoint.model_dump(mode="json") if checkpoint else None,
+        "scheduler": container.sync_scheduler.get_scheduler_status(user_id=user_id, account_id=account_id),
+    }
+
+
+@router.put("/sync/window")
+async def set_sync_window(
+    payload: SyncWindowRequest,
+    scope: tuple[str, str] = Depends(require_account_scope),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    user_id, account_id = scope
+    update_mem = "memory_window_days" in payload.model_fields_set
+    checkpoint = container.email_sync.set_sync_window(
+        user_id=user_id,
+        account_id=account_id,
+        window_days=payload.window_days,
+        memory_window_days=payload.memory_window_days,
+        update_memory_window=update_mem,
+        setup_completed=payload.setup_completed,
+    )
+    if checkpoint.stage != "completed" and not checkpoint.paused:
+        container.sync_scheduler.ensure_started(user_id=user_id, account_id=account_id)
+        await container.sync_scheduler.trigger_now(user_id=user_id, account_id=account_id)
+    return {
+        "account_id": account_id,
+        "checkpoint": checkpoint.model_dump(mode="json"),
+        "scheduler": container.sync_scheduler.get_scheduler_status(user_id=user_id, account_id=account_id),
+    }
+
+
 @router.get("/sync-status")
-async def get_sync_status(
+def get_sync_status(
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
@@ -393,30 +491,36 @@ async def get_sync_status(
     return {
         "account_id": account_id,
         "checkpoint": checkpoint.model_dump(mode="json") if checkpoint else None,
+        "scheduler": container.sync_scheduler.get_scheduler_status(user_id=user_id, account_id=account_id),
     }
 
 
 @router.get("/threads")
-async def list_threads(
+def list_threads(
+    limit: int = Query(default=200, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
 ) -> list[dict[str, object]]:
     user_id, account_id = scope
-    return [
-        t.model_dump(mode="json")
-        for t in container.email_sync.list_threads(user_id=user_id, account_id=account_id)
-    ]
+    return read_account_scope(container, scope, lambda: [
+        thread.model_dump(mode="json") for thread in container.email_sync.list_threads(
+            user_id=user_id, account_id=account_id, limit=limit, offset=offset,
+        )
+    ])
 
 
 @router.get("/threads/{thread_id}")
-async def get_thread_detail(
+def get_thread_detail(
     thread_id: str,
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
     user_id, account_id = scope
-    thread, messages, attachments_by_email = container.email_sync.get_thread_detail(
-        user_id=user_id, account_id=account_id, thread_id=thread_id
+    thread, messages, attachments_by_email = read_account_scope(
+        container, scope, lambda: container.email_sync.get_thread_detail(
+            user_id=user_id, account_id=account_id, thread_id=thread_id,
+        ),
     )
     return {
         "thread": thread.model_dump(mode="json"),
@@ -434,28 +538,35 @@ async def get_thread_detail(
 
 
 @router.get("/messages")
-async def list_messages(
-    q: str | None = Query(default=None),
+def list_messages(
+    q: str | None = Query(default=None, max_length=500),
+    limit: int = Query(default=200, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+    unread: bool = False,
+    with_attachments: bool = False,
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
 ) -> list[dict[str, object]]:
     user_id, account_id = scope
-    return [
-        m.model_dump(mode="json")
-        for m in container.email_sync.list_messages(user_id=user_id, account_id=account_id, query=q)
-    ]
+    return read_account_scope(container, scope, lambda: [
+        m.model_dump(mode="json", exclude={"body_html", "body_text"})
+        for m in container.email_sync.list_messages(
+            user_id=user_id, account_id=account_id, query=q, limit=limit, offset=offset,
+            unread=unread, with_attachments=with_attachments, include_body=False,
+        )
+    ])
 
 
 @router.get("/messages/{email_id}")
-async def get_message_detail(
+def get_message_detail(
     email_id: str,
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
     user_id, account_id = scope
-    msg, attachments = container.email_sync.get_message_detail(
-        user_id=user_id, account_id=account_id, email_id=email_id
-    )
+    msg, attachments = read_account_scope(container, scope, lambda: container.email_sync.get_message_detail(
+        user_id=user_id, account_id=account_id, email_id=email_id,
+    ))
     return {
         "message": msg.model_dump(mode="json"),
         "attachments": [a.model_dump(mode="json") for a in attachments],

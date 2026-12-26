@@ -19,7 +19,14 @@ export interface ConnectedAccount {
   provider: string;
   display_label: string;
   email: string | null;
-  status: "active" | "archiving" | "archived" | "restoring" | "disconnected" | "clearing" | "failed";
+  status:
+    | "active"
+    | "archiving"
+    | "archived"
+    | "restoring"
+    | "disconnected"
+    | "clearing"
+    | "failed";
   retention_policy: string;
   active_memory_provider: string;
   last_connected_at: string;
@@ -61,6 +68,7 @@ export interface WorkspaceStatus {
 }
 
 export interface EmailThread {
+  external_thread_id?: string;
   thread_id: string;
   account_id: string;
   provider: string;
@@ -80,12 +88,14 @@ export interface EmailAttachment {
 }
 
 export interface EmailMessage {
+  external_message_id?: string;
   email_id: string;
   thread_id: string;
   sender: string;
   recipients: string[];
   subject: string;
   body_text: string;
+  body_html?: string | null;
   snippet: string;
   is_unread: boolean;
   has_attachments: boolean;
@@ -105,7 +115,23 @@ export interface EmailSyncCheckpoint {
   coverage_label: string;
   status: string;
   emails_synced: number;
+  sync_window_days?: number | null;
+  synced_window_days?: number | null;
+  memory_window_days?: number | null;
+  setup_completed?: boolean;
   last_synced_at: string | null;
+  paused?: boolean;
+  consecutive_failures?: number;
+  next_retry_at?: string | null;
+  error_summary?: string | null;
+}
+
+export interface SyncSchedulerStatus {
+  scheduler_running: boolean;
+  paused: boolean;
+  consecutive_failures: number;
+  next_retry_at: string | null;
+  last_error: string | null;
 }
 
 export interface BackgroundJob {
@@ -114,7 +140,9 @@ export interface BackgroundJob {
   job_type: string;
   status: string;
   progress: number;
+  error_summary?: string | null;
   created_at: string;
+  updated_at?: string;
 }
 
 export interface AgentSession {
@@ -123,6 +151,7 @@ export interface AgentSession {
   title: string;
   active_memory_provider: string;
   created_at: string;
+  updated_at?: string;
 }
 
 export interface SourceReference {

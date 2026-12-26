@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from app.api.deps import AppContainer, get_container, require_account_scope
 from app.api.schemas import SearchMemoryRequest, SwitchProviderRequest
+from app.errors import ProviderUnavailableError
+from app.integrations.live.providers import RetryableMemoryProviderError
 from app.models.memory import MemoryCreateRequest, MemoryUpdateRequest
 
 router = APIRouter(prefix="/api/v1/memory", tags=["memory"])
@@ -22,8 +26,7 @@ async def list_providers(
 async def provider_health(
     container: AppContainer = Depends(get_container),
 ) -> dict[str, dict[str, object]]:
-    statuses = await container.memory_registry.health_checks()
-    return {name: item.model_dump(mode="json") for name, item in statuses.items()}
+    return container.provider_observations.payload()["memory"]
 
 
 @router.post("/switch")
@@ -43,7 +46,7 @@ async def switch_provider(
 
 
 @router.get("/namespaces")
-async def list_namespaces(
+def list_namespaces(
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
 ) -> list[dict[str, object]]:
@@ -58,7 +61,7 @@ async def list_namespaces(
 
 
 @router.get("/sync-status")
-async def list_sync_statuses(
+def list_sync_statuses(
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
 ) -> list[dict[str, object]]:
@@ -84,7 +87,7 @@ async def get_ingestion_coverage(
 
 
 @router.get("/metrics")
-async def get_ingestion_metrics(
+def get_ingestion_metrics(
     scope: tuple[str, str] = Depends(require_account_scope),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
@@ -217,12 +220,21 @@ async def list_memory_items(
     container: AppContainer = Depends(get_container),
 ) -> list[dict[str, object]]:
     user_id, account_id = scope
-    records = await container.memory_lifecycle.list_memories(
-        user_id=user_id,
-        account_id=account_id,
-        provider_name=provider_name,
-        limit=limit,
-    )
+    try:
+        records = await asyncio.wait_for(
+            container.memory_lifecycle.list_memories(
+                user_id=user_id,
+                account_id=account_id,
+                provider_name=provider_name,
+                limit=limit,
+            ),
+            timeout=8.0,
+        )
+    except (ProviderUnavailableError, RetryableMemoryProviderError, asyncio.TimeoutError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Memory provider is temporarily busy; retry shortly. ({type(exc).__name__})",
+        ) from exc
     return [rec.model_dump(mode="json") for rec in records]
 
 
@@ -233,11 +245,20 @@ async def search_memory_items(
     container: AppContainer = Depends(get_container),
 ) -> list[dict[str, object]]:
     user_id, account_id = scope
-    hits = await container.memory_lifecycle.search_memories(
-        user_id=user_id,
-        account_id=account_id,
-        provider_name=payload.provider_name,
-        query=payload.query,
-        top_k=payload.top_k,
-    )
+    try:
+        hits = await asyncio.wait_for(
+            container.memory_lifecycle.search_memories(
+                user_id=user_id,
+                account_id=account_id,
+                provider_name=payload.provider_name,
+                query=payload.query,
+                top_k=payload.top_k,
+            ),
+            timeout=12.0,
+        )
+    except (ProviderUnavailableError, RetryableMemoryProviderError, asyncio.TimeoutError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Memory provider is temporarily busy; retry shortly. ({type(exc).__name__})",
+        ) from exc
     return [hit.model_dump(mode="json") for hit in hits]

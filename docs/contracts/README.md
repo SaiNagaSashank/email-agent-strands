@@ -25,3 +25,5 @@ When replacing an active Gmail account with a different account, the backend enf
 - [Memory Service Contract](memory-service.md)
 - [Object Storage Service Contract](object-storage-service.md)
 - [Email Connector Service Contract](email-connector-service.md)
+- [Provider Lifecycle Barrier Contract](provider-lifecycle.md)
+- [Tasks, MIME Content & Automatic Sync Contract](tasks-and-sync.md)

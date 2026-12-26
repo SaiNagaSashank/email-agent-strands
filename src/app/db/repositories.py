@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import delete, select
-from sqlalchemy.orm import Session
+from sqlalchemy import delete, or_, select, text
+from sqlalchemy.orm import Session, defer
 
 from app.db.orm import (
     AgentSessionORM,
@@ -15,7 +15,9 @@ from app.db.orm import (
     EmailAttachmentORM,
     EmailMessageORM,
     EmailSyncCheckpointORM,
+    EmailTaskORM,
     EmailThreadORM,
+    TaskExtractionCheckpointORM,
     MemoryNamespaceORM,
     MemoryProviderConfigORM,
     MessageORM,
@@ -307,6 +309,16 @@ class SessionRepository:
         if row is None:
             return None
         row.active_memory_provider = active_memory_provider
+        row.updated_at = utc_now()
+        db.flush()
+        return _to_session(row)
+
+    def update_title(self, db: Session, *, user_id: str, account_id: str, session_id: str, title: str) -> AgentSession | None:
+        stmt = select(AgentSessionORM).where(AgentSessionORM.user_id == user_id, AgentSessionORM.account_id == account_id, AgentSessionORM.session_id == session_id)
+        row = db.execute(stmt).scalar_one_or_none()
+        if row is None:
+            return None
+        row.title = title
         row.updated_at = utc_now()
         db.flush()
         return _to_session(row)
@@ -625,7 +637,9 @@ def _to_email_thread(row: EmailThreadORM) -> EmailThread:
     )
 
 
-def _to_email_message(row: EmailMessageORM) -> EmailMessage:
+def _to_email_message(
+    row: EmailMessageORM, *, include_html: bool = True, include_body: bool = True,
+) -> EmailMessage:
     return EmailMessage(
         email_id=row.email_id,
         thread_id=row.thread_id,
@@ -636,7 +650,8 @@ def _to_email_message(row: EmailMessageORM) -> EmailMessage:
         sender=row.sender,
         recipients=list(row.recipients_json or []),
         subject=row.subject,
-        body_text=row.body_text,
+        body_text=row.body_text if include_body else "",
+        body_html=row.body_html if include_html else None,
         snippet=row.snippet,
         labels=list(row.labels_json or []),
         is_unread=row.is_unread,
@@ -676,7 +691,14 @@ def _to_checkpoint(row: EmailSyncCheckpointORM) -> EmailSyncCheckpoint:
         failed_count=row.failed_count,
         coverage_label=row.coverage_label,
         status=row.status,
+        paused=row.paused,
+        consecutive_failures=row.consecutive_failures,
+        next_retry_at=row.next_retry_at,
         emails_synced=row.emails_synced,
+        sync_window_days=row.sync_window_days,
+        synced_window_days=row.synced_window_days,
+        memory_window_days=row.memory_window_days,
+        setup_completed=row.setup_completed,
         last_synced_at=row.last_synced_at,
         error_summary=row.error_summary,
         updated_at=row.updated_at,
@@ -734,7 +756,13 @@ class EmailRepository:
         return _to_email_thread(row)
 
     def list_threads_scoped(
-        self, db: Session, *, user_id: str, account_id: str
+        self,
+        db: Session,
+        *,
+        user_id: str,
+        account_id: str,
+        limit: int | None = 200,
+        offset: int = 0,
     ) -> list[EmailThread]:
         stmt = (
             select(EmailThreadORM)
@@ -742,8 +770,12 @@ class EmailRepository:
                 EmailThreadORM.user_id == user_id,
                 EmailThreadORM.account_id == account_id,
             )
-            .order_by(EmailThreadORM.last_message_at.desc())
+            .order_by(EmailThreadORM.last_message_at.desc(), EmailThreadORM.thread_id.desc())
         )
+        if offset > 0:
+            stmt = stmt.offset(offset)
+        if limit is not None:
+            stmt = stmt.limit(limit)
         return [_to_email_thread(row) for row in db.execute(stmt).scalars().all()]
 
     def get_thread_scoped(
@@ -776,6 +808,7 @@ class EmailRepository:
                 recipients_json=msg.recipients,
                 subject=msg.subject,
                 body_text=msg.body_text,
+                body_html=msg.body_html,
                 snippet=msg.snippet,
                 labels_json=msg.labels,
                 is_unread=msg.is_unread,
@@ -788,6 +821,8 @@ class EmailRepository:
             row.thread_id = msg.thread_id
             row.subject = msg.subject
             row.body_text = msg.body_text
+            if msg.body_html is not None:
+                row.body_html = msg.body_html
             row.snippet = msg.snippet
             row.labels_json = msg.labels
             row.is_unread = msg.is_unread
@@ -803,6 +838,13 @@ class EmailRepository:
         account_id: str,
         thread_id: str | None = None,
         query: str | None = None,
+        include_html: bool = True,
+        include_body: bool = True,
+        limit: int | None = None,
+        offset: int = 0,
+        unread: bool = False,
+        with_attachments: bool = False,
+        email_ids: list[str] | None = None,
     ) -> list[EmailMessage]:
         stmt = select(EmailMessageORM).where(
             EmailMessageORM.user_id == user_id,
@@ -810,18 +852,51 @@ class EmailRepository:
         )
         if thread_id is not None:
             stmt = stmt.where(EmailMessageORM.thread_id == thread_id)
-        stmt = stmt.order_by(EmailMessageORM.sent_at.desc())
-        items = [_to_email_message(row) for row in db.execute(stmt).scalars().all()]
+        if email_ids is not None:
+            stmt = stmt.where(EmailMessageORM.email_id.in_(email_ids))
         if query and query.strip():
-            q = query.strip().lower()
-            items = [
-                m
-                for m in items
-                if q in m.subject.lower()
-                or q in m.body_text.lower()
-                or q in m.sender.lower()
-            ]
-        return items
+            q = query.strip()
+            used_fts = False
+            bind = db.get_bind()
+            if bind.dialect.name == "sqlite" and len(q) >= 3:
+                has_fts = (
+                    db.execute(
+                        text(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='email_messages_fts'"
+                        )
+                    ).fetchone()
+                    is not None
+                )
+                if has_fts:
+                    # Quote phrase for trigram MATCH so punctuation/operators match literally.
+                    fts_query = '"' + q.replace('"', '""') + '"'
+                    stmt = stmt.where(
+                        text(
+                            "email_messages.rowid IN ("
+                            "SELECT rowid FROM email_messages_fts WHERE email_messages_fts MATCH :fts_q"
+                            ")"
+                        ).bindparams(fts_q=fts_query)
+                    )
+                    used_fts = True
+            if not used_fts:
+                stmt = stmt.where(or_(
+                    EmailMessageORM.subject.icontains(q, autoescape=True),
+                    EmailMessageORM.sender.icontains(q, autoescape=True),
+                    EmailMessageORM.body_text.icontains(q, autoescape=True),
+                ))
+        if unread:
+            stmt = stmt.where(EmailMessageORM.is_unread.is_(True))
+        if with_attachments:
+            stmt = stmt.where(EmailMessageORM.has_attachments.is_(True))
+        stmt = stmt.order_by(EmailMessageORM.sent_at.desc(), EmailMessageORM.email_id.desc())
+        if limit is not None:
+            stmt = stmt.limit(limit).offset(offset)
+        if not include_html:
+            stmt = stmt.options(defer(EmailMessageORM.body_html, raiseload=True))
+        if not include_body:
+            stmt = stmt.options(defer(EmailMessageORM.body_text, raiseload=True))
+        return [_to_email_message(row, include_html=include_html, include_body=include_body)
+                for row in db.scalars(stmt)]
 
     def get_message_scoped(
         self, db: Session, *, user_id: str, account_id: str, email_id: str
@@ -881,7 +956,7 @@ class EmailRepository:
         return _to_email_attachment(row) if row else None
 
     def upsert_checkpoint(
-        self, db: Session, checkpoint: EmailSyncCheckpoint
+        self, db: Session, checkpoint: EmailSyncCheckpoint, *, preserve_pause: bool = False,
     ) -> EmailSyncCheckpoint:
         stmt = select(EmailSyncCheckpointORM).where(
             EmailSyncCheckpointORM.user_id == checkpoint.user_id,
@@ -903,7 +978,14 @@ class EmailRepository:
                 failed_count=checkpoint.failed_count,
                 coverage_label=checkpoint.coverage_label,
                 status=checkpoint.status,
+                paused=checkpoint.paused,
+                consecutive_failures=checkpoint.consecutive_failures,
+                next_retry_at=checkpoint.next_retry_at,
                 emails_synced=checkpoint.emails_synced,
+                sync_window_days=checkpoint.sync_window_days,
+                synced_window_days=checkpoint.synced_window_days,
+                memory_window_days=checkpoint.memory_window_days,
+                setup_completed=checkpoint.setup_completed,
                 last_synced_at=checkpoint.last_synced_at,
                 error_summary=checkpoint.error_summary,
                 updated_at=checkpoint.updated_at,
@@ -917,12 +999,23 @@ class EmailRepository:
             row.pending_emails = checkpoint.pending_emails
             row.failed_count = checkpoint.failed_count
             row.coverage_label = checkpoint.coverage_label
-            row.status = checkpoint.status
+            if not preserve_pause or not row.paused:
+                row.status = checkpoint.status
+            if not preserve_pause:
+                row.paused = checkpoint.paused
+            row.consecutive_failures = checkpoint.consecutive_failures
+            row.next_retry_at = checkpoint.next_retry_at
             row.emails_synced = checkpoint.emails_synced
+            row.sync_window_days = checkpoint.sync_window_days
+            row.synced_window_days = checkpoint.synced_window_days
+            row.memory_window_days = checkpoint.memory_window_days
+            row.setup_completed = checkpoint.setup_completed
             row.last_synced_at = checkpoint.last_synced_at
             row.error_summary = checkpoint.error_summary
             row.updated_at = utc_now()
         db.flush()
+        if preserve_pause:
+            db.refresh(row)
         return _to_checkpoint(row)
 
     def get_checkpoint_scoped(
@@ -963,11 +1056,25 @@ class EmailRepository:
                 EmailSyncCheckpointORM.account_id == account_id,
             )
         )
+        tsk = db.execute(
+            delete(EmailTaskORM).where(
+                EmailTaskORM.user_id == user_id,
+                EmailTaskORM.account_id == account_id,
+            )
+        )
+        tchk = db.execute(
+            delete(TaskExtractionCheckpointORM).where(
+                TaskExtractionCheckpointORM.user_id == user_id,
+                TaskExtractionCheckpointORM.account_id == account_id,
+            )
+        )
         return {
             "attachments": int(att.rowcount or 0),
             "emails": int(msg.rowcount or 0),
             "threads": int(thr.rowcount or 0),
             "checkpoints": int(chk.rowcount or 0),
+            "tasks": int(tsk.rowcount or 0),
+            "task_checkpoints": int(tchk.rowcount or 0),
         }
 
 

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from time import perf_counter
 from uuid import uuid4
 
 import structlog
@@ -12,7 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.deps import build_container
-from app.api.routes import accounts, email, health, jobs, memory, providers, sessions
+from app.api.routes import accounts, email, health, jobs, memory, providers, sessions, tasks
 from app.config import Settings, get_settings
 from app.errors import (
     AccountInactiveError,
@@ -38,9 +40,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         container = build_container(app_settings)
-        await container.initialize_live_providers()
-        await container.snapshots.recover_interrupted_operations()
+        # A process may have died between individual provider-file moves. Restore
+        # or finish committed tree transactions before opening Cognee/Qdrant files.
+        await container.snapshots.recover_provider_install_transactions()
+        container.provider_observations = providers.ProviderObservations(container)
         app.state.container = container
+        app.state.startup_pending = True
+        app.state.startup_recovery_complete = False
+
+        async def initialize() -> None:
+            # Reconcile durable archive/restore state before opening providers.
+            # Once this barrier is complete, account and conversation metadata
+            # can be used while provider startup continues in the background.
+            await container.snapshots.recover_interrupted_operations()
+            app.state.startup_recovery_complete = True
+            await container.initialize_live_providers()
+            await container.provider_observations.start()
+            container.sync_scheduler.start()
+            app.state.startup_pending = False
+
+        async def initialize_live() -> None:
+            try:
+                await initialize()
+            except Exception as exc:
+                container.provider_observations.startup_error = type(exc).__name__
+                logger.error("live_startup_blocked", error_type=type(exc).__name__)
+
+        startup_task = None
+        if app_settings.memory_provider_mode == "live":
+            startup_task = asyncio.create_task(initialize_live())
+        else:
+            await initialize()
         logger.info(
             "application_started",
             app_name=app_settings.app_name,
@@ -51,6 +81,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
+            if startup_task is not None:
+                startup_task.cancel()
+                await asyncio.gather(startup_task, return_exceptions=True)
+            await container.provider_observations.stop()
             await container.aclose()
             logger.info("application_stopped", app_name=app_settings.app_name)
 
@@ -66,11 +100,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request_id = request.headers.get("X-Request-Id") or f"req_{uuid4().hex}"
         structlog.contextvars.clear_contextvars()
         structlog.contextvars.bind_contextvars(request_id=request_id)
+        started = perf_counter()
         try:
-            response = await call_next(request)
+            identity_write = request.url.path in {"/api/v1/users", "/api/v1/auth/resume-demo"}
+            metadata_write = (
+                request.method == "POST"
+                and request.url.path in {"/api/v1/accounts", "/api/v1/sessions"}
+                and getattr(app.state, "startup_recovery_complete", False)
+            )
+            if (getattr(app.state, "startup_pending", False) and not identity_write
+                    and not metadata_write
+                    and request.method in {"POST", "PUT", "PATCH", "DELETE"}):
+                response = JSONResponse(status_code=503, content={
+                    "error": "WorkspaceStarting",
+                    "detail": "Workspace recovery or provider initialization is still pending. Check Settings & Health.",
+                })
+            else:
+                response = await call_next(request)
             response.headers["X-Request-Id"] = request_id
             return response
         finally:
+            elapsed = perf_counter() - started
+            if elapsed > 1:
+                logger.warning("slow_api_request", method=request.method,
+                               route=getattr(request.scope.get("route"), "path", "unmatched"),
+                               elapsed_ms=round(elapsed * 1000))
             structlog.contextvars.clear_contextvars()
 
     app.add_middleware(
@@ -93,6 +147,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(email.router)
     app.include_router(jobs.router)
     app.include_router(providers.router)
+    app.include_router(tasks.router)
 
     return app
 

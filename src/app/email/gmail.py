@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -49,6 +50,76 @@ def _as_utc(dt: datetime) -> datetime:
     return dt
 
 
+_RATE_LIMIT_REASONS = {
+    "ratelimitexceeded",
+    "userratelimitexceeded",
+    "quotaexceeded",
+    "dailylimitexceeded",
+    "toomanyrequests",
+    "backenderror",
+    "internalerror",
+}
+
+
+def _classify_gmail_error_response(resp: httpx.Response) -> tuple[bool, bool, float | None, str]:
+    """Return ``(is_rate_limit_or_transient, is_auth_revoked, retry_after, reason)``."""
+    retry_after: float | None = None
+    ra_hdr = resp.headers.get("Retry-After")
+    if ra_hdr:
+        try:
+            retry_after = max(0.5, float(ra_hdr))
+        except ValueError:
+            retry_after = None
+
+    reasons: list[str] = []
+    message = ""
+    try:
+        body = resp.json()
+        err = body.get("error") if isinstance(body, dict) else None
+        if isinstance(err, dict):
+            message = str(err.get("message") or "")
+            for item in err.get("errors") or []:
+                if isinstance(item, dict) and item.get("reason"):
+                    reasons.append(str(item["reason"]).lower())
+            if err.get("status"):
+                reasons.append(str(err["status"]).lower())
+        elif isinstance(err, str):
+            message = err
+            reasons.append(err.lower())
+    except Exception:
+        message = (resp.text or "")[:200]
+
+    reason_text = ", ".join(reasons) if reasons else message[:120]
+    msg_lower = message.lower()
+
+    if resp.status_code == 429:
+        return True, False, retry_after, reason_text or "rateLimitExceeded"
+
+    if resp.status_code == 403:
+        if (
+            any(r in _RATE_LIMIT_REASONS for r in reasons)
+            or "resource_exhausted" in reasons
+            or "rate limit" in msg_lower
+            or "quota" in msg_lower
+            or "too many" in msg_lower
+            or "concurrent" in msg_lower
+        ):
+            return True, False, retry_after, reason_text or "rateLimitExceeded"
+        revoked = any(reason in {
+            "autherror", "invalidcredentials", "insufficientpermissions",
+            "access_token_scope_insufficient",
+        } for reason in reasons)
+        return False, revoked, None, reason_text or "forbidden"
+
+    if resp.status_code == 401:
+        return False, True, None, reason_text or "unauthorized"
+
+    if resp.status_code >= 500:
+        return True, False, retry_after, reason_text or f"http_{resp.status_code}"
+
+    return False, False, None, reason_text
+
+
 def _b64url_decode(data: str) -> bytes:
     padded = data + "=" * (-len(data) % 4)
     return base64.urlsafe_b64decode(padded.encode("ascii"))
@@ -62,16 +133,44 @@ def _header_map(headers: list[dict[str, Any]]) -> dict[str, str]:
     }
 
 
+def _tidy_tracking_urls(text: str) -> str:
+    """Shorten huge raw tracking URLs (>120 chars) in plain-text display without losing domain."""
+    def _repl(match: re.Match[str]) -> str:
+        url = match.group(0)
+        if len(url) <= 120:
+            return url
+        domain = url.split("://", 1)[-1].split("/", 1)[0]
+        return f"[{domain} link]"
+
+    return re.sub(r"https?://[^\s<>()\"']+", _repl, text)
+
+
+def _html_to_readable_text(raw_html: str) -> str:
+    """Convert MIME HTML into clean, readable plain text when text/plain is absent or flattened."""
+    import html as _html
+
+    cleaned = re.sub(r"(?is)<(script|style)\b[^>]*>.*?</\1>", " ", raw_html)
+    cleaned = re.sub(r"(?i)<br\s*/?>", "\n", cleaned)
+    cleaned = re.sub(r"(?i)</?(?:p|div|li|tr|h[1-6]|blockquote|section|article)\b[^>]*>", "\n", cleaned)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    cleaned = _html.unescape(cleaned)
+    cleaned = re.sub(r"[ \t\r\f\v]+", " ", cleaned)
+    cleaned = re.sub(r" *\n *", "\n", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return _tidy_tracking_urls(cleaned)
+
+
 def _extract_body_and_attachments(
     payload: dict[str, Any],
-) -> tuple[str, list[ConnectorAttachmentPayload]]:
+) -> tuple[str, str | None, list[ConnectorAttachmentPayload]]:
     text_parts: list[str] = []
+    html_parts: list[str] = []
     attachments: list[ConnectorAttachmentPayload] = []
 
     def _walk(part: dict[str, Any]) -> None:
         filename = str(part.get("filename") or "")
         body = part.get("body") or {}
-        mime_type = str(part.get("mimeType") or "application/octet-stream")
+        mime_type = str(part.get("mimeType") or "application/octet-stream").lower()
         if filename and body.get("attachmentId"):
             attachments.append(
                 ConnectorAttachmentPayload(
@@ -86,17 +185,30 @@ def _extract_body_and_attachments(
                 text_parts.append(_b64url_decode(str(body["data"])).decode("utf-8", errors="replace"))
             except Exception:
                 pass
+        elif mime_type == "text/html" and body.get("data"):
+            try:
+                html_parts.append(_b64url_decode(str(body["data"])).decode("utf-8", errors="replace"))
+            except Exception:
+                pass
         for sub in part.get("parts") or []:
             _walk(sub)
 
     _walk(payload)
-    return ("\n".join(text_parts).strip(), attachments)
+    body_html = "\n".join(html_parts).strip() or None
+    raw_plain = "\n".join(text_parts).strip()
+    if raw_plain:
+        body_text = _tidy_tracking_urls(raw_plain)
+    elif body_html:
+        body_text = _html_to_readable_text(body_html)
+    else:
+        body_text = ""
+    return (body_text, body_html, attachments)
 
 
 def _parse_gmail_message(raw: dict[str, Any]) -> ConnectorEmailPayload:
     payload = raw.get("payload") or {}
     headers = _header_map(payload.get("headers") or [])
-    body_text, attachments = _extract_body_and_attachments(payload)
+    body_text, body_html, attachments = _extract_body_and_attachments(payload)
     sent_at = utc_now()
     if raw.get("internalDate"):
         try:
@@ -122,8 +234,9 @@ def _parse_gmail_message(raw: dict[str, Any]) -> ConnectorEmailPayload:
         external_thread_id=str(raw.get("threadId") or raw["id"]),
         sender=headers.get("from", "unknown@unknown"),
         recipients=recipients,
-        subject=headers.get("subject", "(No Subject)"),
+        subject=(headers.get("subject") or "").strip() or "(No Subject)",
         body_text=body_text or str(raw.get("snippet") or ""),
+        body_html=body_html,
         snippet=str(raw.get("snippet") or "")[:900],
         sent_at=sent_at,
         labels=labels,
@@ -154,6 +267,7 @@ class GmailOAuthConnector(EmailConnector):
         self._redirect_uri = redirect_uri
         self._http_client = http_client
         self._owned_client: httpx.AsyncClient | None = None
+        self._refresh_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._capabilities = EmailConnectorCapabilities(
             provider="gmail",
             is_mock=False,
@@ -260,7 +374,7 @@ class GmailOAuthConnector(EmailConnector):
                 err_code = str(resp.json().get("error") or "")
             except Exception:
                 pass
-            if err_code in {"invalid_grant", "unauthorized_client"} or resp.status_code in {401, 403}:
+            if err_code == "invalid_grant":
                 raise AuthenticationError("Gmail authorization expired or revoked; reconnect required")
             raise ProviderUnavailableError(f"Gmail OAuth token request failed ({resp.status_code})")
         return dict(resp.json())
@@ -293,17 +407,58 @@ class GmailOAuthConnector(EmailConnector):
 
         resp = await _do_get(headers)
         if resp.status_code == 401:
-            access_token = await self._refresh_access_token(user_id=user_id, account_id=account_id)
+            access_token = await self._refresh_access_token(
+                user_id=user_id,
+                account_id=account_id,
+                rejected_access_token=access_token,
+            )
             resp = await _do_get({"Authorization": f"Bearer {access_token}"})
 
-        if resp.status_code in {401, 403}:
-            self._mark_token_reauth_required(user_id=user_id, account_id=account_id)
-            raise AuthenticationError("Gmail access unauthorized or revoked; reconnect required")
+        # Retry transient 429 / 403 rate-limit responses with bounded backoff.
+        is_transient, is_auth_revoked, retry_after, reason = _classify_gmail_error_response(resp)
+        for backoff_attempt in range(2):
+            if not is_transient or resp.status_code < 400 or resp.status_code == 404:
+                break
+            wait_s = min(5.0, retry_after if retry_after is not None else 0.75 * (2 ** backoff_attempt))
+            await asyncio.sleep(wait_s)
+            resp = await _do_get({"Authorization": f"Bearer {access_token}"})
+            if resp.status_code == 401:
+                access_token = await self._refresh_access_token(
+                    user_id=user_id,
+                    account_id=account_id,
+                    rejected_access_token=access_token,
+                )
+                resp = await _do_get({"Authorization": f"Bearer {access_token}"})
+            is_transient, is_auth_revoked, retry_after, reason = _classify_gmail_error_response(resp)
+
         if resp.status_code == 404:
             return 404, {}
+        if is_transient and resp.status_code >= 400:
+            err = ProviderUnavailableError(
+                f"Gmail API temporarily unavailable ({resp.status_code}: {reason}); will retry automatically."
+            )
+            err.retry_after = retry_after or 30.0  # type: ignore[attr-defined]
+            logger.warning(
+                "gmail_api_rate_limited",
+                user_id=user_id,
+                account_id=account_id,
+                status_code=resp.status_code,
+                reason=reason[:120],
+            )
+            raise err
+        if is_auth_revoked:
+            self._mark_token_reauth_required(user_id=user_id, account_id=account_id)
+            logger.warning(
+                "gmail_api_reauth_required",
+                user_id=user_id,
+                account_id=account_id,
+                status_code=resp.status_code,
+                reason=reason[:120],
+            )
+            raise AuthenticationError("Gmail access unauthorized or revoked; reconnect required")
         if resp.status_code >= 400:
-            raise ProviderUnavailableError(f"Gmail API error ({resp.status_code})")
-        return resp.status_code, dict(resp.json())
+            raise ProviderUnavailableError(f"Gmail API error ({resp.status_code}: {reason})")
+        return resp.status_code, await asyncio.to_thread(resp.json)
 
     async def complete_oauth_callback(
         self,
@@ -466,58 +621,96 @@ class GmailOAuthConnector(EmailConnector):
             enc_access = row.encrypted_access_token
 
         if needs_refresh:
-            return await self._refresh_access_token(user_id=user_id, account_id=account_id)
+            return await self._refresh_access_token(
+                user_id=user_id,
+                account_id=account_id,
+                only_if_expired=True,
+            )
         return self._cipher.decrypt(enc_access)
 
-    async def _refresh_access_token(self, *, user_id: str, account_id: str) -> str:
+    def _get_refresh_lock(self, *, user_id: str, account_id: str) -> asyncio.Lock:
+        key = (user_id, account_id)
+        lock = self._refresh_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._refresh_locks[key] = lock
+        return lock
+
+    async def _refresh_access_token(
+        self,
+        *,
+        user_id: str,
+        account_id: str,
+        only_if_expired: bool = False,
+        rejected_access_token: str | None = None,
+    ) -> str:
         client_id, client_secret, _ = self._require_oauth_config()
-        with self._db.session() as db:
-            row = db.execute(
-                select(OAuthTokenORM).where(
-                    OAuthTokenORM.user_id == user_id,
-                    OAuthTokenORM.account_id == account_id,
-                    OAuthTokenORM.provider == self.provider_name,
+        lock = self._get_refresh_lock(user_id=user_id, account_id=account_id)
+        async with lock:
+            with self._db.session() as db:
+                row = db.execute(
+                    select(OAuthTokenORM).where(
+                        OAuthTokenORM.user_id == user_id,
+                        OAuthTokenORM.account_id == account_id,
+                        OAuthTokenORM.provider == self.provider_name,
+                    )
+                ).scalar_one_or_none()
+                if row is None or not row.encrypted_refresh_token:
+                    if row is not None:
+                        row.status = "reauth_required"
+                    raise AuthenticationError("Gmail refresh token missing; reconnect required")
+                # If another concurrent caller already refreshed while we waited on the lock, reuse it.
+                current_access = self._cipher.decrypt(row.encrypted_access_token)
+                is_still_valid = (
+                    row.status == "active"
+                    and row.expires_at is not None
+                    and _as_utc(row.expires_at) > (utc_now() + timedelta(seconds=60))
                 )
-            ).scalar_one_or_none()
-            if row is None or not row.encrypted_refresh_token:
-                if row is not None:
-                    row.status = "reauth_required"
-                raise AuthenticationError("Gmail refresh token missing; reconnect required")
-            refresh_token = self._cipher.decrypt(row.encrypted_refresh_token)
+                if only_if_expired and is_still_valid:
+                    return current_access
+                if rejected_access_token is not None and is_still_valid and current_access != rejected_access_token:
+                    return current_access
+                refresh_token = self._cipher.decrypt(row.encrypted_refresh_token)
 
-        try:
-            payload = await self._post_token_endpoint(
-                {
-                    "client_id": client_id,
-                    "client_secret": client_secret,
-                    "refresh_token": refresh_token,
-                    "grant_type": "refresh_token",
-                }
-            )
-        except AuthenticationError:
-            self._mark_token_reauth_required(user_id=user_id, account_id=account_id)
-            raise
-
-        new_access = str(payload.get("access_token") or "")
-        if not new_access:
-            self._mark_token_reauth_required(user_id=user_id, account_id=account_id)
-            raise AuthenticationError("Gmail token refresh failed; reconnect required")
-
-        expires_in = int(payload.get("expires_in") or 3600)
-        with self._db.session() as db:
-            row = db.execute(
-                select(OAuthTokenORM).where(
-                    OAuthTokenORM.user_id == user_id,
-                    OAuthTokenORM.account_id == account_id,
-                    OAuthTokenORM.provider == self.provider_name,
+            try:
+                payload = await self._post_token_endpoint(
+                    {
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                        "refresh_token": refresh_token,
+                        "grant_type": "refresh_token",
+                    }
                 )
-            ).scalar_one()
-            row.encrypted_access_token = self._cipher.encrypt(new_access)
-            row.expires_at = utc_now() + timedelta(seconds=expires_in)
-            row.status = "active"
-            row.updated_at = utc_now()
-        logger.info("gmail_token_refreshed", user_id=user_id, account_id=account_id)
-        return new_access
+            except AuthenticationError:
+                self._mark_token_reauth_required(user_id=user_id, account_id=account_id)
+                raise
+
+            new_access = str(payload.get("access_token") or "")
+            if not new_access:
+                raise ProviderUnavailableError("Gmail returned no access token during refresh; retry later")
+
+            rotated_refresh = payload.get("refresh_token")
+            expires_in = int(payload.get("expires_in") or 3600)
+            with self._db.session() as db:
+                row = db.execute(
+                    select(OAuthTokenORM).where(
+                        OAuthTokenORM.user_id == user_id,
+                        OAuthTokenORM.account_id == account_id,
+                        OAuthTokenORM.provider == self.provider_name,
+                    )
+                ).scalar_one_or_none()
+                if row is None or row.status != "active":
+                    raise ScopeIsolationError("Gmail credential changed while refresh was running")
+                if self._cipher.decrypt(row.encrypted_access_token) != current_access:
+                    return self._cipher.decrypt(row.encrypted_access_token)
+                row.encrypted_access_token = self._cipher.encrypt(new_access)
+                if rotated_refresh:
+                    row.encrypted_refresh_token = self._cipher.encrypt(str(rotated_refresh))
+                row.expires_at = utc_now() + timedelta(seconds=expires_in)
+                row.status = "active"
+                row.updated_at = utc_now()
+            logger.info("gmail_token_refreshed", user_id=user_id, account_id=account_id)
+            return new_access
 
     async def authorize_account(
         self,
@@ -590,7 +783,7 @@ class GmailOAuthConnector(EmailConnector):
         )
         if status_code == 404 or not raw:
             raise ProviderUnavailableError(f"Gmail message not found: {external_message_id}")
-        return _parse_gmail_message(raw)
+        return await asyncio.to_thread(_parse_gmail_message, raw)
 
     async def get_thread(
         self,
@@ -607,14 +800,14 @@ class GmailOAuthConnector(EmailConnector):
         )
         if status_code == 404 or not raw:
             raise ProviderUnavailableError(f"Gmail thread not found: {external_thread_id}")
-        msgs = [_parse_gmail_message(m) for m in (raw.get("messages") or [])]
+        msgs = await asyncio.to_thread(lambda: [_parse_gmail_message(m) for m in (raw.get("messages") or [])])
         msgs.sort(key=lambda m: m.sent_at)
         participants = sorted({m.sender for m in msgs} | {r for m in msgs for r in m.recipients})
         first = msgs[0] if msgs else None
         last = msgs[-1] if msgs else None
         return ConnectorThreadPayload(
             external_thread_id=str(raw.get("id") or external_thread_id),
-            subject=first.subject if first else "(No Subject)",
+            subject=((first.subject or "").strip() or "(No Subject)") if first else "(No Subject)",
             snippet=last.snippet if last else "",
             participants=participants,
             last_message_at=last.sent_at if last else utc_now(),
@@ -703,11 +896,21 @@ class GmailOAuthConnector(EmailConnector):
 
         threads: list[ConnectorThreadPayload] = []
         for tid in thread_ids:
-            threads.append(
-                await self.get_thread(
-                    user_id=user_id, account_id=account_id, external_thread_id=tid
+            try:
+                threads.append(
+                    await self.get_thread(
+                        user_id=user_id, account_id=account_id, external_thread_id=tid
+                    )
                 )
-            )
+            except ProviderUnavailableError as exc:
+                if "Gmail thread not found" in str(exc):
+                    logger.warning(
+                        "gmail_incremental_missing_thread_skipped",
+                        account_id=account_id,
+                        thread_id=tid,
+                    )
+                    continue
+                raise
         return ConnectorSyncBatch(threads=threads, next_cursor=latest_history_id or None)
 
     async def sync_progressive_stage(
@@ -719,20 +922,29 @@ class GmailOAuthConnector(EmailConnector):
         page_token: str | None = None,
         cursor: str | None = None,
         batch_size: int = 25,
+        sync_window_days: int | None = None,
+        synced_window_days: int | None = None,
     ) -> dict[str, Any]:
         """Execute one resumable progressive sync batch.
 
-        Stages: ``latest_100`` -> ``recent_30d`` -> ``historical`` -> ``completed`` (``incremental``).
+        Supports optional rolling day windows (``sync_window_days``) that expand
+        by fetching only missing older days without restarting from zero.
         """
         _, profile = await self._gmail_get(
             user_id=user_id, account_id=account_id, path="/users/me/profile"
         )
         latest_history_id = str(profile.get("historyId") or cursor or "")
         current_stage = "latest_100" if stage in ("", "idle") else stage
+        next_synced_window_days = synced_window_days
 
         if current_stage in ("completed", "incremental") and cursor:
             batch = await self.sync_incremental(
                 user_id=user_id, account_id=account_id, cursor=cursor
+            )
+            label = (
+                f"Last {sync_window_days} days synced (incremental active)"
+                if sync_window_days is not None
+                else "Full history synced (incremental active)"
             )
             return {
                 "threads": batch.threads,
@@ -742,16 +954,31 @@ class GmailOAuthConnector(EmailConnector):
                 "progress_percent": 100,
                 "pending_emails": 0,
                 "failed_count": 0,
-                "coverage_label": "Full history synced (incremental active)",
+                "coverage_label": label,
+                "next_synced_window_days": synced_window_days,
             }
 
         params: dict[str, Any] = {"maxResults": min(batch_size, 100)}
         if page_token:
             params["pageToken"] = page_token
-        if current_stage == "recent_30d":
+        if current_stage == "window_sync" and sync_window_days is not None:
+            params["q"] = f"newer_than:{sync_window_days}d"
+        elif current_stage == "window_expand" and sync_window_days is not None:
+            old_days = max(0, (synced_window_days or 0) - 1)
+            new_days = sync_window_days + 1
+            if old_days > 0:
+                params["q"] = f"older_than:{old_days}d newer_than:{new_days}d"
+            else:
+                params["q"] = f"newer_than:{new_days}d"
+        elif current_stage == "recent_30d":
             params["q"] = "newer_than:30d"
         elif current_stage == "historical":
-            params["q"] = "older_than:30d"
+            # Gmail's `older_than` is relative and overlapping the boundary by
+            # one day is safe because message upserts are idempotent. Subtracting
+            # a day here skipped the interval from day 29 to day 30 and left a
+            # real gap in progressive inbox coverage.
+            older_cutoff = synced_window_days if synced_window_days is not None else 30
+            params["q"] = f"older_than:{older_cutoff}d"
 
         _, listed = await self._gmail_get(
             user_id=user_id,
@@ -772,15 +999,43 @@ class GmailOAuthConnector(EmailConnector):
                         user_id=user_id, account_id=account_id, external_thread_id=tid
                     )
                 )
+            except (AuthenticationError, ProviderUnavailableError):
+                raise
             except Exception:
                 failed_count += 1
 
         if current_stage == "latest_100":
-            next_stage = "recent_30d"
-            next_page_token = None
-            progress = 35
-            pending = max(0, est_total - len(thread_ids))
-            coverage = "Latest batch synced; recent 30 days & historical pending"
+            if sync_window_days is not None:
+                next_stage = "window_sync"
+                next_page_token = None
+                progress = 35
+                pending = max(0, est_total - len(thread_ids))
+                coverage = f"Latest batch synced; syncing last {sync_window_days} days..."
+            else:
+                next_stage = "recent_30d"
+                next_page_token = None
+                progress = 35
+                pending = max(0, est_total - len(thread_ids))
+                coverage = "Latest batch synced; recent 30 days & historical pending"
+        elif current_stage in ("window_sync", "window_expand"):
+            win = sync_window_days or 30
+            if next_page:
+                next_stage = current_stage
+                next_page_token = next_page
+                progress = 70 if current_stage == "window_sync" else 85
+                pending = max(1, est_total - len(thread_ids))
+                coverage = (
+                    f"Syncing last {win} days..."
+                    if current_stage == "window_sync"
+                    else f"Expanding window: fetching missing days up to {win} days..."
+                )
+            else:
+                next_stage = "completed"
+                next_page_token = None
+                next_synced_window_days = win
+                progress = 100
+                pending = 0
+                coverage = f"Last {win} days synced (incremental active)"
         elif current_stage == "recent_30d":
             if next_page:
                 next_stage = "recent_30d"
@@ -789,11 +1044,19 @@ class GmailOAuthConnector(EmailConnector):
                 pending = max(1, est_total - len(thread_ids))
                 coverage = "Syncing recent 30 days..."
             else:
-                next_stage = "historical"
-                next_page_token = None
-                progress = 70
-                pending = 1
-                coverage = "Recent 30 days synced; historical emails pending"
+                next_synced_window_days = max(synced_window_days or 0, 30)
+                if sync_window_days is not None and sync_window_days <= 30:
+                    next_stage = "completed"
+                    next_page_token = None
+                    progress = 100
+                    pending = 0
+                    coverage = f"Last {sync_window_days} days synced (incremental active)"
+                else:
+                    next_stage = "historical"
+                    next_page_token = None
+                    progress = 70
+                    pending = 1
+                    coverage = "Recent 30 days synced; historical emails pending"
         else:  # historical
             if next_page:
                 next_stage = "historical"
@@ -804,6 +1067,7 @@ class GmailOAuthConnector(EmailConnector):
             else:
                 next_stage = "completed"
                 next_page_token = None
+                next_synced_window_days = None
                 progress = 100
                 pending = 0
                 coverage = "Full history synced (incremental active)"
@@ -817,4 +1081,5 @@ class GmailOAuthConnector(EmailConnector):
             "pending_emails": pending,
             "failed_count": failed_count,
             "coverage_label": coverage,
+            "next_synced_window_days": next_synced_window_days,
         }

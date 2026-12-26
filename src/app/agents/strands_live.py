@@ -161,7 +161,7 @@ class LiveStrandsAgentAdapter(AgentService):
                 )
 
             fenced_stream = (
-                self._workspace.stream_fenced_write(lease, source) if lease is not None else source()
+                self._workspace.stream_fenced_interactive(lease, source) if lease is not None else source()
             )
             async for evt in fenced_stream:
                 data = dict(evt.data)

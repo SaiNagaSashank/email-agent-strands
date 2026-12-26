@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
 
 
 class MemoryTombstones:
@@ -19,7 +21,7 @@ class MemoryTombstones:
         self._memory_db = sqlite3.connect(":memory:", timeout=10, check_same_thread=False) if self._path == ":memory:" else None
         if self._path != ":memory:":
             Path(self._path).parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as db:
+        with self._session() as db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS memory_tombstones ("
                 "namespace_key TEXT NOT NULL, source_id TEXT NOT NULL, "
@@ -27,22 +29,29 @@ class MemoryTombstones:
                 "PRIMARY KEY(namespace_key, source_id))"
             )
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _session(self) -> Iterator[sqlite3.Connection]:
         if self._memory_db is not None:
-            return self._memory_db
+            with self._memory_db:
+                yield self._memory_db
+            return
         db = sqlite3.connect(self._path, timeout=10)
-        db.execute("PRAGMA busy_timeout=10000")
-        return db
+        try:
+            db.execute("PRAGMA busy_timeout=10000")
+            with db:
+                yield db
+        finally:
+            db.close()
 
     def contains(self, namespace_key: str, source_id: str) -> bool:
-        with self._connect() as db:
+        with self._session() as db:
             return db.execute(
                 "SELECT 1 FROM memory_tombstones WHERE namespace_key=? AND source_id=?",
                 (namespace_key, source_id),
             ).fetchone() is not None
 
     def begin(self, namespace_key: str, source_id: str) -> None:
-        with self._connect() as db:
+        with self._session() as db:
             db.execute(
                 "INSERT INTO memory_tombstones(namespace_key, source_id, state) VALUES(?,?, 'pending') "
                 "ON CONFLICT(namespace_key, source_id) DO NOTHING",
@@ -50,18 +59,18 @@ class MemoryTombstones:
             )
 
     def finish(self, namespace_key: str, source_id: str) -> None:
-        with self._connect() as db:
+        with self._session() as db:
             db.execute(
                 "UPDATE memory_tombstones SET state='deleted' WHERE namespace_key=? AND source_id=?",
                 (namespace_key, source_id),
             )
 
     def clear_namespace(self, namespace_key: str) -> None:
-        with self._connect() as db:
+        with self._session() as db:
             db.execute("DELETE FROM memory_tombstones WHERE namespace_key=?", (namespace_key,))
 
     def list_deleted(self, namespace_key: str) -> list[str]:
-        with self._connect() as db:
+        with self._session() as db:
             rows = db.execute(
                 "SELECT source_id FROM memory_tombstones WHERE namespace_key=?",
                 (namespace_key,),

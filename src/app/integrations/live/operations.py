@@ -5,8 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 
 def content_digest(content: str) -> str:
@@ -30,7 +31,7 @@ class MemoryOperationJournal:
         self._memory_db = sqlite3.connect(":memory:", timeout=10, check_same_thread=False) if self._path == ":memory:" else None
         if self._path != ":memory:":
             Path(self._path).parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as db:
+        with self._session() as db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS memory_operations ("
                 "namespace_key TEXT NOT NULL, operation_id TEXT NOT NULL, "
@@ -41,15 +42,22 @@ class MemoryOperationJournal:
                 "PRIMARY KEY(namespace_key, operation_id))"
             )
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _session(self) -> Iterator[sqlite3.Connection]:
         if self._memory_db is not None:
-            return self._memory_db
+            with self._memory_db:
+                yield self._memory_db
+            return
         db = sqlite3.connect(self._path, timeout=10)
-        db.execute("PRAGMA busy_timeout=10000")
-        return db
+        try:
+            db.execute("PRAGMA busy_timeout=10000")
+            with db:
+                yield db
+        finally:
+            db.close()
 
     def get(self, namespace_key: str, op_id: str) -> dict[str, Any] | None:
-        with self._connect() as db:
+        with self._session() as db:
             db.row_factory = sqlite3.Row
             row = db.execute(
                 "SELECT operation_id, kind, source_id, memory_id, version, "
@@ -60,7 +68,7 @@ class MemoryOperationJournal:
 
     def find_memory_operation(self, namespace_key: str, kind: str,
                               memory_id: str) -> dict[str, Any] | None:
-        with self._connect() as db:
+        with self._session() as db:
             db.row_factory = sqlite3.Row
             row = db.execute(
                 "SELECT operation_id, kind, source_id, memory_id, version, content_digest, "
@@ -71,7 +79,7 @@ class MemoryOperationJournal:
             return dict(row) if row else None
 
     def list_unresolved(self, namespace_key: str) -> list[dict[str, Any]]:
-        with self._connect() as db:
+        with self._session() as db:
             db.row_factory = sqlite3.Row
             return [dict(row) for row in db.execute(
                 "SELECT operation_id, kind, source_id, memory_id, version, status "
@@ -83,7 +91,7 @@ class MemoryOperationJournal:
     def begin(self, namespace_key: str, op_id: str, *, kind: str, source_id: str,
               memory_id: str | None = None, version: int | None = None,
               digest: str | None = None) -> dict[str, Any]:
-        with self._connect() as db:
+        with self._session() as db:
             db.execute(
                 "INSERT INTO memory_operations(namespace_key, operation_id, kind, source_id, "
                 "memory_id, version, content_digest, status) VALUES(?,?,?,?,?,?,?,'pending') "
@@ -98,7 +106,7 @@ class MemoryOperationJournal:
                    memory_id: str | None = None, error_type: str | None = None) -> None:
         if status not in self.STATES:
             raise ValueError(f"Invalid memory operation status: {status}")
-        with self._connect() as db:
+        with self._session() as db:
             db.execute(
                 "UPDATE memory_operations SET status=?, memory_id=COALESCE(?,memory_id), "
                 "error_type=?, updated_at=CURRENT_TIMESTAMP "

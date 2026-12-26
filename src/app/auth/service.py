@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from collections.abc import Awaitable, Callable
 
@@ -205,6 +206,8 @@ class AccountService:
         """Switch the user's active account context without touching retained data."""
         account = self.get_account(user_id=user_id, account_id=account_id)
         self._active_account_by_user[user_id] = account.account_id
+        if account.provider == "gmail" and account.status == AccountStatus.ACTIVE and self._workspace is not None:
+            self._workspace.mark_active_account(user_id=user_id, account_id=account.account_id)
         logger.info(
             "account_switched",
             user_id=user_id,
@@ -279,6 +282,8 @@ class AccountService:
             provider_name=account.active_memory_provider,
         )
         self._active_account_by_user[user_id] = account_id
+        if account.provider == "gmail" and self._workspace is not None:
+            self._workspace.mark_active_account(user_id=user_id, account_id=account_id)
         logger.info(
             "account_reconnected",
             user_id=user_id,
@@ -327,12 +332,16 @@ class AccountService:
                 if lease_row is not None and lease_row.active_account_id == account_id:
                     lease_row.active_account_id = None
                     lease_row.bedrock_gmail_authorized = False
+                    lease_row.operation_stage = None
+                    lease_row.operation_error = None
                     lease_row.generation += 1
                     lease_row.updated_at = utc_now()
             logger.info("account_removed_and_cleared", user_id=user_id, account_id=account_id)
             return ("cleared_and_deleted", summary)
 
         with self._db.session() as db:
+            from app.db.orm import WorkspaceLeaseORM
+
             self._accounts.update_state(
                 db,
                 user_id=user_id,
@@ -346,6 +355,12 @@ class AccountService:
                     OAuthTokenORM.account_id == account_id,
                 )
             )
+            lease_row = db.get(WorkspaceLeaseORM, user_id)
+            if lease_row is not None and lease_row.active_account_id == account_id:
+                lease_row.active_account_id = None
+                lease_row.bedrock_gmail_authorized = False
+                lease_row.generation += 1
+                lease_row.updated_at = utc_now()
         logger.info("account_removed_retained_data", user_id=user_id, account_id=account_id)
         return ("archived_data_retained", None)
 
@@ -460,40 +475,61 @@ class AccountService:
         )
         if self._ingestor is not None:
             await self._ingestor.clear_account(user_id, account_id)
-        with self._db.session() as db:
-            messages_deleted = self._messages.delete_all_for_account(
-                db, user_id=user_id, account_id=account_id
-            )
-            sessions_deleted = self._sessions.delete_all_for_account(
-                db, user_id=user_id, account_id=account_id
-            )
-            artifacts_deleted = self._artifacts.delete_all_for_account(
-                db, user_id=user_id, account_id=account_id
-            )
-            configs_deleted = self._provider_configs.delete_all_for_account(
-                db, user_id=user_id, account_id=account_id
-            )
-            syncs_deleted = self._sync_statuses.delete_all_for_account(
-                db, user_id=user_id, account_id=account_id
-            )
-            email_counts = self._emails.delete_all_for_account(
-                db, user_id=user_id, account_id=account_id
-            )
-            jobs_deleted = self._jobs.delete_all_for_account(
-                db, user_id=user_id, account_id=account_id
-            )
-            db.execute(
-                delete(OAuthTokenORM).where(
-                    OAuthTokenORM.user_id == user_id,
-                    OAuthTokenORM.account_id == account_id,
+
+        def _delete_sql_records() -> tuple[int, int, int, int, int, dict[str, int], int]:
+            with self._db.session() as db:
+                messages_deleted = self._messages.delete_all_for_account(
+                    db, user_id=user_id, account_id=account_id
                 )
-            )
-            db.execute(
-                delete(OAuthStateORM).where(
-                    OAuthStateORM.user_id == user_id,
-                    OAuthStateORM.account_id == account_id,
+                sessions_deleted = self._sessions.delete_all_for_account(
+                    db, user_id=user_id, account_id=account_id
                 )
-            )
+                artifacts_deleted = self._artifacts.delete_all_for_account(
+                    db, user_id=user_id, account_id=account_id
+                )
+                configs_deleted = self._provider_configs.delete_all_for_account(
+                    db, user_id=user_id, account_id=account_id
+                )
+                syncs_deleted = self._sync_statuses.delete_all_for_account(
+                    db, user_id=user_id, account_id=account_id
+                )
+                email_counts = self._emails.delete_all_for_account(
+                    db, user_id=user_id, account_id=account_id
+                )
+                jobs_deleted = self._jobs.delete_all_for_account(
+                    db, user_id=user_id, account_id=account_id
+                )
+                db.execute(
+                    delete(OAuthTokenORM).where(
+                        OAuthTokenORM.user_id == user_id,
+                        OAuthTokenORM.account_id == account_id,
+                    )
+                )
+                db.execute(
+                    delete(OAuthStateORM).where(
+                        OAuthStateORM.user_id == user_id,
+                        OAuthStateORM.account_id == account_id,
+                    )
+                )
+                return (
+                    messages_deleted,
+                    sessions_deleted,
+                    artifacts_deleted,
+                    configs_deleted,
+                    syncs_deleted,
+                    email_counts,
+                    jobs_deleted,
+                )
+
+        (
+            messages_deleted,
+            sessions_deleted,
+            artifacts_deleted,
+            configs_deleted,
+            syncs_deleted,
+            email_counts,
+            jobs_deleted,
+        ) = await asyncio.to_thread(_delete_sql_records)
 
         summary = AccountClearSummary(
             user_id=user_id,

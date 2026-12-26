@@ -37,8 +37,22 @@ async def create_user(
     }
 
 
+@router.post("/auth/resume-demo")
+def resume_demo_session(
+    user_id: str = Depends(require_user_id),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    """Renew a local session only after authenticating its existing identity."""
+    user = container.accounts.get_user(user_id)
+    return {
+        **user.model_dump(mode="json"),
+        "access_token": container.auth_sessions.issue_token(user_id),
+        "token_type": "bearer",
+    }
+
+
 @router.get("/auth/me")
-async def auth_me(
+def auth_me(
     user_id: str = Depends(require_user_id),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
@@ -46,7 +60,7 @@ async def auth_me(
 
 
 @router.get("/auth/bedrock-consent")
-async def get_bedrock_consent(
+def get_bedrock_consent(
     user_id: str = Depends(require_user_id),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
@@ -62,13 +76,13 @@ async def get_bedrock_consent(
 
 
 @router.post("/auth/bedrock-consent")
-async def set_bedrock_consent(
+def set_bedrock_consent(
     payload: BedrockConsentRequest,
     user_id: str = Depends(require_user_id),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
     authorized = container.workspace.set_bedrock_gmail_authorized(
-        user_id=user_id, authorized=payload.authorized
+        user_id=user_id, authorized=payload.authorized, account_id=payload.account_id
     )
     return {
         "bedrock_gmail_authorized": authorized,
@@ -99,7 +113,7 @@ async def connect_account(
 
 
 @router.get("/accounts")
-async def list_accounts(
+def list_accounts(
     user_id: str = Depends(require_user_id),
     container: AppContainer = Depends(get_container),
 ) -> list[dict[str, object]]:
@@ -125,6 +139,7 @@ async def disconnect_account(
     user_id: str = Depends(require_user_id),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
+    await container.sync_scheduler.pause(user_id=user_id, account_id=account_id)
     account = container.accounts.disconnect_account(user_id=user_id, account_id=account_id)
     return account.model_dump(mode="json")
 
@@ -136,6 +151,7 @@ async def reconnect_account(
     user_id: str = Depends(require_user_id),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
+    await container.sync_scheduler.pause(user_id=user_id, account_id=account_id, timeout_s=5.0)
     account, summary = await container.accounts.reconnect_account(
         user_id=user_id,
         account_id=account_id,
@@ -156,6 +172,10 @@ async def remove_account(
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
     req = payload or RemoveAccountRequest()
+    # Stop active sync and background indexing tasks BEFORE acquiring workspace gate
+    # so removal never deadlocks behind an in-flight batch for this account.
+    await container.sync_scheduler.pause(user_id=user_id, account_id=account_id, timeout_s=5.0)
+    container.jobs.cancel_all_for_account(user_id=user_id, account_id=account_id)
     async with container.workspace._gate:
         outcome, summary = await container.accounts.remove_account(
             user_id=user_id,
@@ -184,7 +204,7 @@ async def clear_account_data(
 
 
 @router.get("/accounts/workspace-status")
-async def get_workspace_status(
+def get_workspace_status(
     user_id: str = Depends(require_user_id),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
@@ -192,7 +212,7 @@ async def get_workspace_status(
 
 
 @router.get("/accounts/snapshots")
-async def list_workspace_snapshots(
+def list_workspace_snapshots(
     account_id: str | None = Query(default=None),
     user_id: str = Depends(require_user_id),
     container: AppContainer = Depends(get_container),

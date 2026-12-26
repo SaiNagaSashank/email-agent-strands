@@ -8,6 +8,8 @@ import sqlite3
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from app.db.base import finish_db_operation
 from typing import Any
 
 from app.memory.base import MemoryProvider
@@ -114,7 +116,9 @@ class EmailMemoryIngestor:
         self.metrics = metrics or IngestionMetricsRecorder()
         self._storage_sem = asyncio.Semaphore(4)
         self._provider_sems: dict[str, asyncio.Semaphore] = {}
-        with sqlite3.connect(self._path) as db:
+        with sqlite3.connect(self._path, timeout=15.0) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA busy_timeout=5000")
             db.execute(
                 """CREATE TABLE IF NOT EXISTS ingestion (
                 user_id TEXT NOT NULL, account_id TEXT NOT NULL, provider TEXT NOT NULL,
@@ -157,6 +161,16 @@ class EmailMemoryIngestor:
                 (user, account, provider, source),
             ).fetchone()
         return tuple(row) if row else None
+
+    def indexed_sources(self, user: str, account: str, provider: str) -> set[str]:
+        with sqlite3.connect(self._path) as db:
+            return {row[0] for row in db.execute(
+                "SELECT source_id FROM ingestion WHERE user_id=? AND account_id=? AND provider=?",
+                (user, account, provider),
+            )}
+
+    def is_message_ingested(self, *, user_id: str, account_id: str, provider_name: str, message_id: str) -> bool:
+        return self._get(user_id, account_id, provider_name, message_id) is not None
 
     async def _upload_with_limit(self, coro_factory: Any) -> Any:
         async with self._storage_sem:
@@ -245,7 +259,7 @@ class EmailMemoryIngestor:
                             "sha256": hashlib.sha256(attachment.data).hexdigest(),
                         }
                     )
-                await asyncio.to_thread(
+                await finish_db_operation(
                     self._record_artifact, user_id, scope.account_id, mail.message_id, artifact.object_key
                 )
 
@@ -275,7 +289,7 @@ class EmailMemoryIngestor:
                         )
                     t_ckpt = time.perf_counter()
                     for mail, digest, obj_key, _req in pending_items:
-                        await asyncio.to_thread(
+                        await finish_db_operation(
                             self._commit, user_id, scope.account_id, scope.provider_name, mail.message_id, digest, obj_key
                         )
                         processed += 1
@@ -283,9 +297,14 @@ class EmailMemoryIngestor:
                     pending_items = []
                 except asyncio.CancelledError:
                     raise
-                except Exception:
-                    # Fall back to per-item bounded retry ingestion for partial recovery.
-                    pass
+                except Exception as exc:
+                    # A timed-out batch can already have written source rows. Leave
+                    # its ledger uncommitted and let the provider reconcile on replay.
+                    await finish_db_operation(
+                        self._bump_stats, user_id, scope.account_id, scope.provider_name,
+                        failed_delta=1, retried_delta=0, last_error=type(exc).__name__,
+                    )
+                    raise
 
             for mail, digest, obj_key, req in pending_items:
                 for attempt in range(self._max_retries + 1):
@@ -300,7 +319,7 @@ class EmailMemoryIngestor:
                     except Exception as exc:
                         if "intentionally deleted" in str(exc).casefold():
                             skipped += 1
-                            await asyncio.to_thread(
+                            await finish_db_operation(
                                 self._commit,
                                 user_id,
                                 scope.account_id,
@@ -312,7 +331,7 @@ class EmailMemoryIngestor:
                             break
                         if _is_permanent_error(exc) or attempt >= self._max_retries:
                             failures_in_batch += 1
-                            await asyncio.to_thread(
+                            await finish_db_operation(
                                 self._bump_stats,
                                 user_id,
                                 scope.account_id,
@@ -323,7 +342,7 @@ class EmailMemoryIngestor:
                             )
                             raise
                         retries_in_batch += 1
-                        await asyncio.to_thread(
+                        await finish_db_operation(
                             self._bump_stats,
                             user_id,
                             scope.account_id,
@@ -335,14 +354,14 @@ class EmailMemoryIngestor:
                         await asyncio.sleep(self._backoff_base * (2**attempt))
 
                 t_ckpt = time.perf_counter()
-                await asyncio.to_thread(
+                await finish_db_operation(
                     self._commit, user_id, scope.account_id, scope.provider_name, mail.message_id, digest, obj_key
                 )
                 add_stage_ms("checkpoint_persist_ms", (time.perf_counter() - t_ckpt) * 1000.0)
                 processed += 1
 
             t_ckpt = time.perf_counter()
-            await asyncio.to_thread(
+            await finish_db_operation(
                 self._set_cursor, user_id, scope.account_id, scope.provider_name, batch.next_cursor, batch.complete
             )
             add_stage_ms("checkpoint_persist_ms", (time.perf_counter() - t_ckpt) * 1000.0)
@@ -406,7 +425,8 @@ class EmailMemoryIngestor:
 
     async def coverage(self, *, user_id: str, account_id: str, provider_name: str, available: int) -> IngestionCoverage:
         def read() -> tuple[int, str | None, bool, int, int, int]:
-            with sqlite3.connect(self._path) as db:
+            with sqlite3.connect(self._path, timeout=15.0) as db:
+                db.execute("PRAGMA busy_timeout=5000")
                 count = db.execute(
                     "SELECT COUNT(*) FROM ingestion WHERE user_id=? AND account_id=? AND provider=?",
                     (user_id, account_id, provider_name),

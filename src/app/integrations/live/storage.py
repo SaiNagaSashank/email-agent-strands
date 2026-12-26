@@ -152,4 +152,14 @@ class SeaweedFSObjectStorage(ObjectStorageProvider):
             await self._call("head_bucket", Bucket=self.bucket)
             return {"provider": self.provider_name, "healthy": True, "status": "ready", "bucket": self.bucket}
         except Exception as exc:
+            response = getattr(exc, "response", None) or {}
+            code = str((response.get("Error") or {}).get("Code") or "")
+            status_code = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+            if code in {"404", "NoSuchBucket"} or status_code == 404:
+                try:
+                    await self._call("create_bucket", Bucket=self.bucket)
+                    await self._call("head_bucket", Bucket=self.bucket)
+                    return {"provider": self.provider_name, "healthy": True, "status": "ready", "bucket": self.bucket}
+                except Exception as retry_exc:
+                    exc = retry_exc
             return {"provider": self.provider_name, "healthy": False, "status": "unavailable", "error_type": type(exc).__name__}

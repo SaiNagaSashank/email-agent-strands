@@ -235,6 +235,7 @@ class EmailThreadORM(Base):
     __table_args__ = (
         UniqueConstraint("account_id", "external_thread_id", name="uq_email_threads_acct_ext"),
         Index("ix_email_threads_scope", "user_id", "account_id"),
+        Index("ix_email_threads_scope_last_msg", "user_id", "account_id", "last_message_at"),
     )
 
     thread_id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -262,6 +263,7 @@ class EmailMessageORM(Base):
     __table_args__ = (
         UniqueConstraint("account_id", "external_message_id", name="uq_email_messages_acct_ext"),
         Index("ix_email_messages_scope_thread", "user_id", "account_id", "thread_id"),
+        Index("ix_email_messages_scope_sent_at", "user_id", "account_id", "sent_at"),
     )
 
     email_id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -280,6 +282,7 @@ class EmailMessageORM(Base):
     recipients_json: Mapped[list[str]] = mapped_column("recipients", JSON, nullable=False, default=list)
     subject: Mapped[str] = mapped_column(String(500), nullable=False)
     body_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    body_html: Mapped[str | None] = mapped_column(Text, nullable=True)
     snippet: Mapped[str] = mapped_column(String(1000), nullable=False, default="")
     labels_json: Mapped[list[str]] = mapped_column("labels", JSON, nullable=False, default=list)
     is_unread: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
@@ -307,7 +310,7 @@ class EmailAttachmentORM(Base):
     account_id: Mapped[str] = mapped_column(
         String(64), ForeignKey("connected_accounts.account_id", ondelete="CASCADE"), nullable=False
     )
-    external_attachment_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    external_attachment_id: Mapped[str] = mapped_column(Text, nullable=False)
     filename: Mapped[str] = mapped_column(String(255), nullable=False)
     content_type: Mapped[str] = mapped_column(String(128), nullable=False)
     size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -339,7 +342,14 @@ class EmailSyncCheckpointORM(Base):
     failed_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     coverage_label: Mapped[str] = mapped_column(String(255), nullable=False, default="Not synced yet")
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="idle")
+    paused: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    consecutive_failures: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     emails_synced: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    sync_window_days: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    synced_window_days: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    memory_window_days: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    setup_completed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error_summary: Mapped[str | None] = mapped_column(String(500), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
@@ -517,3 +527,57 @@ class AuthoritativeMemoryDeletionORM(Base):
     provider_name: Mapped[str] = mapped_column(String(64), nullable=False)
     source_id: Mapped[str] = mapped_column(Text, nullable=False)
     deleted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+
+class EmailTaskORM(Base):
+    __tablename__ = "email_tasks"
+    __table_args__ = (
+        Index("ix_email_tasks_scope_status", "user_id", "account_id", "status"),
+        Index("ix_email_tasks_scope_dedupe", "user_id", "account_id", "dedupe_key"),
+    )
+
+    task_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False
+    )
+    account_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("connected_accounts.account_id", ondelete="CASCADE"), nullable=False
+    )
+    title: Mapped[str] = mapped_column(String(500), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    due_timezone: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="open")
+    priority: Mapped[str] = mapped_column(String(32), nullable=False, default="medium")
+    source_email_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    source_thread_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    source_evidence: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    confidence: Mapped[float] = mapped_column(nullable=False, default=0.8)
+    uncertainty_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    dedupe_key: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+
+class TaskExtractionCheckpointORM(Base):
+    __tablename__ = "task_extraction_checkpoints"
+    __table_args__ = (
+        UniqueConstraint("user_id", "account_id", name="uq_task_extract_ckpt_scope"),
+    )
+
+    checkpoint_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False
+    )
+    account_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("connected_accounts.account_id", ondelete="CASCADE"), nullable=False
+    )
+    last_processed_email_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_email_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    processed_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    extracted_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    skipped_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    failed_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="idle")
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+from contextlib import asynccontextmanager
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -39,11 +40,47 @@ class WorkspaceCoordinator:
     def __init__(self, db: DatabaseManager) -> None:
         self._db = db
         self._gate = asyncio.Lock()
+        self.lifecycle_epoch = 0
+        self.lifecycle_active = False
+        self._lifecycle_waiters = 0
+        self._active_streams = 0
+        self._streams_drained: asyncio.Event | None = None
         self._owner_task: asyncio.Task[Any] | None = None
         self._owner_lease: tuple[str, str, int] | None = None
         self._held_owner: contextvars.ContextVar[
             tuple[asyncio.Task[Any], tuple[str, str, int]] | None
         ] = contextvars.ContextVar("workspace_held_owner", default=None)
+
+    def provider_recovery_required(self) -> bool:
+        from sqlalchemy import select
+
+        with self._db.session() as db:
+            return db.execute(select(WorkspaceLeaseORM.user_id).where(
+                (WorkspaceLeaseORM.workspace_state.in_(("archiving", "restoring", "failed")))
+                | (WorkspaceLeaseORM.pending_reset_account_id.is_not(None))
+            ).limit(1)).first() is not None
+
+    def _drained_event(self) -> asyncio.Event:
+        if self._streams_drained is None:
+            self._streams_drained = asyncio.Event()
+            if self._active_streams == 0:
+                self._streams_drained.set()
+        return self._streams_drained
+
+    @asynccontextmanager
+    async def lifecycle_barrier(self):
+        self._lifecycle_waiters += 1
+        self.lifecycle_active = True
+        try:
+            async with self._gate:
+                self.lifecycle_epoch += 1
+                if self._active_streams > 0:
+                    await self._drained_event().wait()
+                yield
+        finally:
+            self._lifecycle_waiters = max(0, self._lifecycle_waiters - 1)
+            self.lifecycle_active = self._lifecycle_waiters > 0
+            self.lifecycle_epoch += 1
 
     def _get_or_create_row(self, db: object, user_id: str) -> WorkspaceLeaseORM:
         row = db.get(WorkspaceLeaseORM, user_id)  # type: ignore[attr-defined]
@@ -73,6 +110,8 @@ class WorkspaceCoordinator:
                     "workspace_state": "active",
                     "operation_stage": None,
                     "operation_error": None,
+                    "recovery_status": None,
+                    "recovery_cause": None,
                 }
             return {
                 "user_id": user_id,
@@ -83,6 +122,23 @@ class WorkspaceCoordinator:
                 "workspace_state": row.workspace_state,
                 "operation_stage": row.operation_stage,
                 "operation_error": row.operation_error,
+                "recovery_status": (
+                    row.operation_stage
+                    if row.operation_stage in {
+                        "provider_shutdown_failed", "file_lock_detected", "installation_failed",
+                        "rollback_pending", "recovery_completed", "provider_readiness_failed",
+                        "restore_recovery_required",
+                    }
+                    else None
+                ),
+                "recovery_cause": (
+                    row.operation_error
+                    if row.operation_stage in {
+                        "provider_shutdown_failed", "file_lock_detected", "installation_failed",
+                        "rollback_pending", "provider_readiness_failed", "restore_recovery_required",
+                    }
+                    else None
+                ),
             }
 
     def set_workspace_operation(
@@ -134,18 +190,43 @@ class WorkspaceCoordinator:
             if acct.provider != "gmail":
                 return
             row = db.get(WorkspaceLeaseORM, user_id)
-            consented = bool(row and row.bedrock_gmail_authorized)
-            if not (allow_live_llm_for_gmail or consented):
+            consented = bool(
+                row and row.active_account_id == account_id
+                and row.workspace_state == "active" and row.pending_reset_account_id is None
+                and row.bedrock_gmail_authorized and acct.status == "active"
+            )
+            if not consented:
                 raise ScopeIsolationError(
                     f"External AI processing ({operation}) for real Gmail accounts is disabled "
                     "until explicit user authorization is granted."
                 )
 
-    def set_bedrock_gmail_authorized(self, *, user_id: str, authorized: bool) -> bool:
+    def set_bedrock_gmail_authorized(
+        self, *, user_id: str, authorized: bool, account_id: str | None = None,
+    ) -> bool:
+        from sqlalchemy import exists, update
+        from app.db.orm import ConnectedAccountORM
+
         with self._db.session() as db:
-            row = self._get_or_create_row(db, user_id)
-            row.bedrock_gmail_authorized = authorized
-            row.updated_at = utc_now()
+            row = db.get(WorkspaceLeaseORM, user_id)
+            target = account_id or (row.active_account_id if row else None)
+            if target is None:
+                raise ConflictError("Select an active Gmail account before changing consent.")
+            account_active = exists().where(
+                ConnectedAccountORM.account_id == target,
+                ConnectedAccountORM.user_id == user_id,
+                ConnectedAccountORM.provider == "gmail",
+                ConnectedAccountORM.status == "active",
+            )
+            result = db.execute(update(WorkspaceLeaseORM).where(
+                WorkspaceLeaseORM.user_id == user_id,
+                WorkspaceLeaseORM.active_account_id == target,
+                WorkspaceLeaseORM.workspace_state == "active",
+                WorkspaceLeaseORM.pending_reset_account_id.is_(None),
+                account_active,
+            ).values(bedrock_gmail_authorized=authorized, updated_at=utc_now()))
+            if result.rowcount != 1:
+                raise ConflictError("The active Gmail account changed. Reload before changing consent.")
         logger.info("bedrock_gmail_consent_updated", user_id=user_id, authorized=authorized)
         return authorized
 
@@ -161,7 +242,7 @@ class WorkspaceCoordinator:
         cleanup_fn: Callable[[str], Awaitable[None]],
     ) -> str | None:
         """Recover an incomplete reset left in ``pending_reset_account_id`` (fail closed)."""
-        async with self._gate:
+        async with self.lifecycle_barrier():
             with self._db.session() as db:
                 row = db.get(WorkspaceLeaseORM, user_id)
                 pending = row.pending_reset_account_id if row else None
@@ -183,6 +264,11 @@ class WorkspaceCoordinator:
                 raise ConflictError(
                     "Previous workspace cleanup is incomplete; resolve cleanup before activating."
                 )
+            if row.workspace_state in ("archiving", "restoring", "failed"):
+                raise ConflictError("Workspace recovery must complete before activation.")
+            if row.active_account_id != account_id:
+                row.bedrock_gmail_authorized = False
+            row.workspace_state = "active"
             row.active_account_id = account_id
             row.pending_reset_account_id = None
             row.generation += 1
@@ -198,11 +284,12 @@ class WorkspaceCoordinator:
         cleanup_fn: Callable[[], Awaitable[None]],
     ) -> WorkspaceLease | None:
         """Hold serialized barrier, mark pending reset, run cleanup, and activate new account."""
-        async with self._gate:
+        async with self.lifecycle_barrier():
             with self._db.session() as db:
                 row = self._get_or_create_row(db, user_id)
                 row.generation += 1
                 row.active_account_id = None
+                row.bedrock_gmail_authorized = False
                 row.pending_reset_account_id = previous_account_id
                 row.updated_at = utc_now()
 
@@ -329,3 +416,24 @@ class WorkspaceCoordinator:
             self._owner_task = None
             self._owner_lease = None
             self._gate.release()
+
+    async def stream_fenced_interactive(
+        self,
+        lease: WorkspaceLease,
+        stream_fn: Callable[[], Any],
+    ):
+        """Fence an interactive read/stream against lifecycle resets without blocking on background ingestion."""
+        if self.lifecycle_active:
+            raise ScopeIsolationError("Workspace lifecycle operation in progress.")
+        self._assert_lease_active(lease)
+        self._active_streams += 1
+        self._drained_event().clear()
+        try:
+            async for item in stream_fn():
+                if self.lifecycle_active:
+                    raise ScopeIsolationError("Workspace lifecycle operation started during stream.")
+                yield item
+        finally:
+            self._active_streams = max(0, self._active_streams - 1)
+            if self._active_streams == 0:
+                self._drained_event().set()

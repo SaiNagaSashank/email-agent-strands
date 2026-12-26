@@ -77,6 +77,10 @@ class BackgroundJobService:
             for j in self.list_jobs(user_id=user_id, account_id=account_id)
             if j.status in {JobStatus.QUEUED, JobStatus.RUNNING}
         ]
+        existing = next((job for job in active_for_account
+                         if job.job_type == job_type and job.job_id in self._tasks), None)
+        if existing is not None and job_type.startswith("memory_backfill:"):
+            return existing
         if len(active_for_account) >= max_queued_per_account:
             raise ConflictError(
                 f"Backpressure limit reached ({max_queued_per_account} active/queued jobs for this account)."

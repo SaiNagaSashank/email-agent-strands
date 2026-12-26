@@ -12,17 +12,27 @@ import type {
   SessionMessage,
   SourceReference,
   SyncStatusItem,
+  SyncSchedulerStatus,
   User,
   WorkspaceSnapshot,
   WorkspaceStatus,
 } from "./types";
 
 const API_BASE = "";
+const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
 
 async function request<T>(
   path: string,
   options: RequestInit = {},
   scope?: { accessToken?: string; accountId?: string },
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
 ): Promise<T> {
   const headers = new Headers(options.headers || {});
   if (!headers.has("Content-Type") && options.body) {
@@ -34,7 +44,27 @@ async function request<T>(
   if (scope?.accountId) {
     headers.set("X-Account-Id", scope.accountId);
   }
-  const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  const controller = new AbortController();
+  const callerSignal = options.signal;
+  const abortFromCaller = () => controller.abort(callerSignal?.reason);
+  if (callerSignal?.aborted) abortFromCaller();
+  else callerSignal?.addEventListener("abort", abortFromCaller, { once: true });
+  const timer = window.setTimeout(
+    () => controller.abort(new DOMException(`Request timed out after ${timeoutMs} ms: ${path}`, "TimeoutError")),
+    timeoutMs,
+  );
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, { ...options, headers, signal: controller.signal });
+  } catch (error) {
+    if (controller.signal.reason instanceof DOMException && controller.signal.reason.name === "TimeoutError") {
+      throw new Error(controller.signal.reason.message);
+    }
+    throw error;
+  } finally {
+    window.clearTimeout(timer);
+    callerSignal?.removeEventListener("abort", abortFromCaller);
+  }
   if (!res.ok) {
     let detail = res.statusText || `Request failed (${res.status})`;
     try {
@@ -44,28 +74,49 @@ async function request<T>(
       const text = await res.text().catch(() => "");
       if (text) detail = text.slice(0, 300);
     }
-    throw new Error(detail);
+    throw new ApiError(detail, res.status);
   }
   return res.json() as Promise<T>;
 }
 
 export const api = {
+  health: () => request<Record<string, unknown>>("/health"),
   healthReady: () => request<Record<string, unknown>>("/health/ready"),
   createUser: (displayName: string, email?: string) =>
     request<User>("/api/v1/users", {
       method: "POST",
       body: JSON.stringify({ display_name: displayName, email }),
     }),
+  resumeDemoSession: (accessToken: string) =>
+    request<User>("/api/v1/auth/resume-demo", { method: "POST" }, { accessToken }),
+  listTasks: (accessToken: string, accountId: string) =>
+    request<
+      Array<{
+        task_id: string;
+        title: string;
+        description?: string | null;
+        due_at?: string | null;
+        status: string;
+        priority: string;
+      }>
+    >("/api/v1/tasks", {}, { accessToken, accountId }),
+  extractTasks: (accessToken: string, accountId: string) =>
+    request<{ job_id?: string; status?: string }>(
+      "/api/v1/tasks/extract",
+      { method: "POST" },
+      { accessToken, accountId },
+      30_000,
+    ),
   getBedrockConsent: (accessToken: string) =>
     request<{ bedrock_gmail_authorized: boolean; notice: string }>(
       "/api/v1/auth/bedrock-consent",
       {},
       { accessToken },
     ),
-  setBedrockConsent: (accessToken: string, authorized: boolean) =>
+  setBedrockConsent: (accessToken: string, accountId: string, authorized: boolean) =>
     request<{ bedrock_gmail_authorized: boolean; notice: string }>(
       "/api/v1/auth/bedrock-consent",
-      { method: "POST", body: JSON.stringify({ authorized }) },
+      { method: "POST", body: JSON.stringify({ account_id: accountId, authorized }) },
       { accessToken },
     ),
   listAccounts: (accessToken: string) =>
@@ -107,6 +158,7 @@ export const api = {
         }),
       },
       { accessToken },
+      300_000,
     ),
   removeAccount: (
     accessToken: string,
@@ -124,6 +176,7 @@ export const api = {
         }),
       },
       { accessToken },
+      300_000,
     ),
   getWorkspaceStatus: (accessToken: string) =>
     request<WorkspaceStatus>("/api/v1/accounts/workspace-status", {}, { accessToken }),
@@ -134,18 +187,21 @@ export const api = {
       `/api/v1/accounts/${accountId}/archive`,
       { method: "POST" },
       { accessToken },
+      300_000,
     ),
   restoreSnapshot: (accessToken: string, snapshotId: string) =>
     request<{ snapshot: WorkspaceSnapshot; account: ConnectedAccount; bedrock_gmail_authorized: boolean }>(
       `/api/v1/accounts/snapshots/${snapshotId}/restore`,
       { method: "POST" },
       { accessToken },
+      300_000,
     ),
   deleteSnapshot: (accessToken: string, snapshotId: string, confirmDelete: boolean) =>
     request<{ snapshot_id: string; deleted: boolean }>(
       `/api/v1/accounts/snapshots/${snapshotId}`,
       { method: "DELETE", body: JSON.stringify({ confirm_delete: confirmDelete }) },
       { accessToken },
+      30_000,
     ),
   listConnectors: () =>
     request<{ connectors: Record<string, unknown>[]; gmail_oauth_configured: boolean }>(
@@ -170,6 +226,7 @@ export const api = {
       "/api/v1/email/gmail/callback",
       { method: "POST", body: JSON.stringify({ code, state }) },
       { accessToken },
+      300_000,
     ),
   confirmGmailSwitch: (
     accessToken: string,
@@ -194,6 +251,7 @@ export const api = {
         }),
       },
       { accessToken },
+      300_000,
     ),
   getGmailStatus: (accessToken: string, accountId: string) =>
     request<{ account_id: string; gmail_oauth_configured: boolean; authorization_status: string }>(
@@ -202,7 +260,7 @@ export const api = {
       { accessToken, accountId },
     ),
   syncEmails: (accessToken: string, accountId: string, background = false) =>
-    request<{ job: BackgroundJob; background_job?: BackgroundJob | null; checkpoint: EmailSyncCheckpoint | null }>(
+    request<{ job: BackgroundJob; background_job?: BackgroundJob | null; scheduler?: SyncSchedulerStatus; checkpoint: EmailSyncCheckpoint | null }>(
       `/api/v1/email/sync${background ? "?background=true" : ""}`,
       { method: "POST" },
       { accessToken, accountId },
@@ -214,22 +272,44 @@ export const api = {
       { accessToken, accountId },
     ),
   getSyncStatus: (accessToken: string, accountId: string) =>
-    request<{ account_id: string; checkpoint: EmailSyncCheckpoint | null }>(
+    request<{ account_id: string; checkpoint: EmailSyncCheckpoint | null; scheduler?: SyncSchedulerStatus }>(
       "/api/v1/email/sync-status",
       {},
       { accessToken, accountId },
     ),
-  listThreads: (accessToken: string, accountId: string) =>
-    request<EmailThread[]>("/api/v1/email/threads", {}, { accessToken, accountId }),
+  pauseSync: (accessToken: string, accountId: string) => request<{ checkpoint: EmailSyncCheckpoint | null; scheduler: SyncSchedulerStatus }>("/api/v1/email/sync/pause", { method: "POST" }, { accessToken, accountId }),
+  resumeSync: (accessToken: string, accountId: string) => request<{ checkpoint: EmailSyncCheckpoint | null; scheduler: SyncSchedulerStatus }>("/api/v1/email/sync/resume", { method: "POST" }, { accessToken, accountId }),
+  retrySync: (accessToken: string, accountId: string) => request<{ checkpoint: EmailSyncCheckpoint | null; scheduler: SyncSchedulerStatus }>("/api/v1/email/sync/retry", { method: "POST" }, { accessToken, accountId }),
+  setSyncWindow: (
+    accessToken: string,
+    accountId: string,
+    windowDays: number | null,
+    memoryWindowDays?: number | null,
+    setupCompleted?: boolean,
+  ) =>
+    request<{ checkpoint: EmailSyncCheckpoint | null; scheduler: SyncSchedulerStatus }>(
+      "/api/v1/email/sync/window",
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          window_days: windowDays,
+          ...(memoryWindowDays !== undefined ? { memory_window_days: memoryWindowDays } : {}),
+          ...(setupCompleted !== undefined ? { setup_completed: setupCompleted } : {}),
+        }),
+      },
+      { accessToken, accountId },
+    ),
+  listThreads: (accessToken: string, accountId: string, offset = 0) =>
+    request<EmailThread[]>(`/api/v1/email/threads?limit=200&offset=${offset}`, {}, { accessToken, accountId }),
   getThreadDetail: (accessToken: string, accountId: string, threadId: string) =>
     request<{ thread: EmailThread; messages: EmailMessage[] }>(
       `/api/v1/email/threads/${threadId}`,
       {},
       { accessToken, accountId },
     ),
-  searchMessages: (accessToken: string, accountId: string, q: string) =>
+  searchMessages: (accessToken: string, accountId: string, q: string, filter: string, offset = 0) =>
     request<EmailMessage[]>(
-      `/api/v1/email/messages?q=${encodeURIComponent(q)}`,
+      `/api/v1/email/messages?q=${encodeURIComponent(q)}&unread=${filter === "Unread"}&with_attachments=${filter === "Attachments"}&offset=${offset}`,
       {},
       { accessToken, accountId },
     ),
@@ -261,11 +341,12 @@ export const api = {
     request<SyncStatusItem[]>("/api/v1/memory/sync-status", {}, { accessToken, accountId }),
   getMemoryCoverage: (accessToken: string, accountId: string) =>
     request<IngestionCoverageItem[]>("/api/v1/memory/coverage", {}, { accessToken, accountId }),
-  listMemoryItems: (accessToken: string, accountId: string, providerName?: string) =>
+  listMemoryItems: (accessToken: string, accountId: string, providerName?: string, signal?:AbortSignal) =>
     request<import("./types").MemoryItem[]>(
       `/api/v1/memory/items${providerName ? `?provider_name=${encodeURIComponent(providerName)}` : ""}`,
-      {},
+      {signal},
       { accessToken, accountId },
+      25_000,
     ),
   searchMemoryItems: (accessToken: string, accountId: string, query: string, providerName?: string) =>
     request<Array<{ record: import("./types").MemoryItem; score: number; rank: number }>>(
@@ -275,6 +356,7 @@ export const api = {
         body: JSON.stringify({ query, provider_name: providerName || null, top_k: 20 }),
       },
       { accessToken, accountId },
+      25_000,
     ),
   updateMemoryItem: (
     accessToken: string,
@@ -313,6 +395,10 @@ export const api = {
       { method: "POST", body: JSON.stringify({ title }) },
       { accessToken, accountId },
     ),
+  renameSession: (accessToken: string, accountId: string, sessionId: string, title: string) =>
+    request<AgentSession>(`/api/v1/sessions/${sessionId}`, { method: "PUT", body: JSON.stringify({ title }) }, { accessToken, accountId }),
+  deleteSession: (accessToken: string, accountId: string, sessionId: string) =>
+    request<{ deleted: boolean }>(`/api/v1/sessions/${sessionId}`, { method: "DELETE" }, { accessToken, accountId }),
   listSessionMessages: (accessToken: string, accountId: string, sessionId: string) =>
     request<SessionMessage[]>(
       `/api/v1/sessions/${sessionId}/messages`,

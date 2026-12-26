@@ -90,6 +90,7 @@ class DeleteSnapshotRequest(BaseModel):
 class BedrockConsentRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    account_id: str = Field(min_length=1)
     authorized: bool
 
 
@@ -99,6 +100,11 @@ class CreateSessionRequest(BaseModel):
     title: str = Field(default="New Session", min_length=1, max_length=240)
     memory_provider: str | None = Field(default=None, min_length=1, max_length=64)
     metadata: dict[str, object] = Field(default_factory=dict)
+
+
+class RenameSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(min_length=1, max_length=240)
 
 
 class AddMessageRequest(BaseModel):
@@ -122,3 +128,11 @@ class SearchMemoryRequest(BaseModel):
     query: str = Field(min_length=1)
     top_k: int = Field(default=5, ge=1, le=100)
     provider_name: str | None = Field(default=None, min_length=1)
+
+
+class SyncWindowRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    window_days: int | None = Field(default=None, ge=1, le=3650)
+    memory_window_days: int | None = Field(default=None, ge=0, le=3650)
+    setup_completed: bool | None = Field(default=None)
