@@ -67,6 +67,7 @@ class AppContainer:
     tasks: Any
     sync_scheduler: Any
     provider_observations: Any = None
+    bedrock_embedding_compatibility: dict[str, Any] | None = None
 
     async def memory_health_checks(self) -> dict[str, MemoryHealthStatus]:
         """Serialize provider probes behind workspace replacement and fail closed.
@@ -129,10 +130,7 @@ class AppContainer:
                  for item in self.settings.embedding_endpoint_configs()],
                 dimensions=self.settings.embedding_dimensions,
             )
-            self.provider_observations = {
-                **(self.provider_observations or {}),
-                "bedrock_embedding_compatibility": compatibility,
-            }
+            self.bedrock_embedding_compatibility = compatibility
         os.environ.update({
             "BEDROCK_MODEL_ID": self.settings.bedrock_llm_model_id,
             "BEDROCK_REGION": self.settings.aws_default_region,
