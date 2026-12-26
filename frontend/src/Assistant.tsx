@@ -208,8 +208,9 @@ export function Assistant({
                   margin: "0 1.25rem 0.5rem",
                   padding: "0.6rem 0.9rem",
                   borderRadius: "10px",
-                  border: "1px solid var(--border, #e2e0f0)",
-                  background: "var(--surface, #faf9ff)",
+                  border: "1px solid var(--line)",
+                  background: "var(--soft)",
+                  color: "var(--ink)",
                   fontSize: "0.85rem",
                   display: "flex",
                   flexDirection: "column",
@@ -224,14 +225,14 @@ export function Assistant({
                   </strong>
                   <span>You can keep chatting with existing emails while background work runs.</span>
                 </div>
-                {syncing && <progress aria-label="Sync progress" value={chk.progress_percent} max={100} style={{ width: "100%", height: "6px" }} />}
+                {syncing && <progress aria-label="Sync progress" value={chk.progress_percent} max={100} style={{ width: "100%", height: "6px", accentColor: "var(--accent)" }} />}
                 {indexing && cov && (
                   <>
-                    <div style={{ display: "flex", justifyContent: "space-between", gap: "0.5rem", flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", gap: "0.5rem", flexWrap: "wrap", color: "var(--muted)" }}>
                       <span>{activeProv} indexing: {cov.processed} / {cov.available} indexed ({cov.pending} pending)</span>
                       <span>{w.providersStatus?.memory[activeProv]?.status ?? "active"}</span>
                     </div>
-                    <progress aria-label="Indexing progress" value={cov.processed} max={Math.max(1, cov.available)} style={{ width: "100%", height: "6px" }} />
+                    <progress aria-label="Indexing progress" value={cov.processed} max={Math.max(1, cov.available)} style={{ width: "100%", height: "6px", accentColor: "var(--accent)" }} />
                   </>
                 )}
               </div>
