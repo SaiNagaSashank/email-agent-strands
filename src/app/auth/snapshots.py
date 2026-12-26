@@ -1772,17 +1772,53 @@ class WorkspaceSnapshotService:
                         user_id=user_id, account_id=account_id, provider_name=provider_name
                     )
                     operation_journal = getattr(prov, "_operations", None)
+                    items: list[dict[str, Any]] = []
+                    listed_records: list[Any] | None = None
                     if operation_journal is not None:
                         unresolved = operation_journal.list_unresolved(scope.namespace_key)
+                        if unresolved and prov.capabilities.supports_list:
+                            try:
+                                listed_records = await prov.list_memories(scope, limit=10000)
+                            except Exception:
+                                listed_records = None
+                            if listed_records is not None:
+                                present_ids = {r.memory_id for r in listed_records}
+                                for op_row in unresolved:
+                                    if op_row.get("status") != "uncertain":
+                                        continue
+                                    op_kind = op_row.get("kind")
+                                    op_mem_id = op_row.get("memory_id")
+                                    if op_kind == "create":
+                                        if op_mem_id and op_mem_id in present_ids:
+                                            operation_journal.set_status(
+                                                scope.namespace_key,
+                                                str(op_row["operation_id"]),
+                                                "succeeded",
+                                                memory_id=str(op_mem_id),
+                                            )
+                                        else:
+                                            operation_journal.set_status(
+                                                scope.namespace_key,
+                                                str(op_row["operation_id"]),
+                                                "failed",
+                                                error_type="reconciled_absent_before_snapshot",
+                                            )
+                                    elif op_kind == "delete" and op_mem_id and op_mem_id not in present_ids:
+                                        operation_journal.set_status(
+                                            scope.namespace_key,
+                                            str(op_row["operation_id"]),
+                                            "succeeded",
+                                            memory_id=str(op_mem_id),
+                                        )
+                                unresolved = operation_journal.list_unresolved(scope.namespace_key)
                         if unresolved:
                             ids = ", ".join(str(row["operation_id"]) for row in unresolved[:8])
                             raise ConflictError(
                                 f"Cannot snapshot provider {provider_name} with unresolved memory operations: {ids}"
                             )
-                    items: list[dict[str, Any]] = []
                     if prov.capabilities.supports_list:
                         try:
-                            records = await prov.list_memories(scope, limit=10000)
+                            records = listed_records if listed_records is not None else await prov.list_memories(scope, limit=10000)
                             for rec in records:
                                 items.append(rec.model_dump(mode="json"))
                         except Exception as exc:
