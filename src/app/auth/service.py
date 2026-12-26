@@ -206,6 +206,8 @@ class AccountService:
         """Switch the user's active account context without touching retained data."""
         account = self.get_account(user_id=user_id, account_id=account_id)
         self._active_account_by_user[user_id] = account.account_id
+        if account.provider == "gmail" and account.status == AccountStatus.ACTIVE and self._workspace is not None:
+            self._workspace.mark_active_account(user_id=user_id, account_id=account.account_id)
         logger.info(
             "account_switched",
             user_id=user_id,
@@ -280,6 +282,8 @@ class AccountService:
             provider_name=account.active_memory_provider,
         )
         self._active_account_by_user[user_id] = account_id
+        if account.provider == "gmail" and self._workspace is not None:
+            self._workspace.mark_active_account(user_id=user_id, account_id=account_id)
         logger.info(
             "account_reconnected",
             user_id=user_id,
