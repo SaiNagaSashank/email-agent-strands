@@ -209,7 +209,22 @@ async def test_fast_lookup_bypasses_ingestion_backlog_and_distinguishes_sender_v
         )
     ]
     stages = [e.data.get("stage") for e in events_llm if e.event == "status"]
-    assert "memory_retrieval_skipped_busy" in stages
+    assert any(s in stages for s in ("memory_retrieval_skipped_busy", "memory_retrieval_skipped_local_hits"))
+
+    # Explicit knowledge graph / memory query MUST invoke search_memories even when local hits exist
+    events_graph = [
+        ev
+        async for ev in llm_svc.stream_turn(
+            user_id=user.user_id,
+            account_id=acct_a.account_id,
+            session_id=sess_a.session_id,
+            user_input="What does my knowledge graph remember about Ollama?",
+            memory_timeout=0.05,
+        )
+    ]
+    graph_stages = [e.data.get("stage") for e in events_graph if e.event == "status"]
+    assert "memory_retrieval_started" in graph_stages
+    assert spy_mem.calls >= 1
     assert any(e.event == "done" for e in events_llm)
 
     # Cancellation latency check

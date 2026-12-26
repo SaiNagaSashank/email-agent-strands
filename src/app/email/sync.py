@@ -741,14 +741,26 @@ class EmailSyncService:
             return []
         def count_messages() -> int:
             with self._db.session() as db:
-                return int(
-                db.execute(
-                        select(func.count(EmailMessageORM.email_id)).where(
-                            EmailMessageORM.user_id == user_id,
-                            EmailMessageORM.account_id == account_id,
-                        )
-                    ).scalar_one() or 0
+                account = self._accounts.get_scoped(db, user_id=user_id, account_id=account_id)
+                ckpt = (
+                    self._repo.get_checkpoint_scoped(
+                        db, user_id=user_id, account_id=account_id, provider=account.provider
+                    )
+                    if account is not None
+                    else None
                 )
+                stmt = select(func.count(EmailMessageORM.email_id)).where(
+                    EmailMessageORM.user_id == user_id,
+                    EmailMessageORM.account_id == account_id,
+                )
+                mem_window = ckpt.memory_window_days if ckpt is not None else None
+                if mem_window is not None and mem_window > 0:
+                    from datetime import timedelta
+                    cutoff = utc_now() - timedelta(days=mem_window)
+                    stmt = stmt.where(EmailMessageORM.sent_at >= cutoff)
+                elif mem_window == 0:
+                    return 0
+                return int(db.execute(stmt).scalar_one() or 0)
         available = await asyncio.to_thread(count_messages)
         out: list[dict[str, object]] = []
         for name in self._memory_registry.list_names():
@@ -761,13 +773,15 @@ class EmailSyncService:
                 provider_name=name,
                 available=available,
             )
+            effective_available = max(cov.available, cov.processed)
+            pending = max(0, effective_available - cov.processed)
             out.append(
                 {
                     "provider_name": cov.provider_name,
                     "processed": cov.processed,
-                    "available": cov.available,
-                    "pending": max(0, cov.available - cov.processed),
-                    "complete": cov.complete,
+                    "available": effective_available,
+                    "pending": pending,
+                    "complete": pending == 0,
                     "next_cursor": cov.next_cursor,
                     "is_mock": prov.capabilities.is_mock,
                     "artifacts_stored": cov.artifacts_stored,

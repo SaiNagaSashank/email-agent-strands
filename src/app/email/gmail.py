@@ -896,11 +896,21 @@ class GmailOAuthConnector(EmailConnector):
 
         threads: list[ConnectorThreadPayload] = []
         for tid in thread_ids:
-            threads.append(
-                await self.get_thread(
-                    user_id=user_id, account_id=account_id, external_thread_id=tid
+            try:
+                threads.append(
+                    await self.get_thread(
+                        user_id=user_id, account_id=account_id, external_thread_id=tid
+                    )
                 )
-            )
+            except ProviderUnavailableError as exc:
+                if "Gmail thread not found" in str(exc):
+                    logger.warning(
+                        "gmail_incremental_missing_thread_skipped",
+                        account_id=account_id,
+                        thread_id=tid,
+                    )
+                    continue
+                raise
         return ConnectorSyncBatch(threads=threads, next_cursor=latest_history_id or None)
 
     async def sync_progressive_stage(

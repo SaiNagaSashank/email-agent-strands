@@ -345,6 +345,12 @@ class StrandsAgentService:
         )
         low_input = f" {user_input.strip().lower()} "
         wants_email_context = any(term in low_input for term in email_or_memory_terms)
+        explicit_memory_terms = (
+            "memory", "memories", "remember", "knowledge graph", "graph",
+            "cognee", "mem0", "relationship", "relationships", "entity",
+            "entities", "connected", "related to",
+        )
+        wants_explicit_memory = any(term in low_input for term in explicit_memory_terms)
 
         # Keep local source discovery consistent with run_turn. It is a bounded,
         # deterministic SQLite search and does not invoke external providers.
@@ -362,9 +368,9 @@ class StrandsAgentService:
             )
 
         recalled: list[Any] = []
-        if wants_email_context and not hits:
+        if wants_explicit_memory or (wants_email_context and not hits):
             is_busy_fn = getattr(self._memory, "is_provider_busy", None)
-            if callable(is_busy_fn) and is_busy_fn(scope.provider_name):
+            if not wants_explicit_memory and callable(is_busy_fn) and is_busy_fn(scope.provider_name):
                 yield AgentEvent(
                     event="status",
                     data={"stage": "memory_retrieval_skipped_busy", "agent_provider": self.provider_name, "stream_mode": "upstream_bedrock"},
@@ -387,6 +393,11 @@ class StrandsAgentService:
                         event="status",
                         data={"stage": "memory_retrieval_skipped_busy", "agent_provider": self.provider_name, "stream_mode": "upstream_bedrock"},
                     )
+        elif wants_email_context and hits:
+            yield AgentEvent(
+                event="status",
+                data={"stage": "memory_retrieval_skipped_local_hits", "agent_provider": self.provider_name, "stream_mode": "upstream_bedrock"},
+            )
 
         yield AgentEvent(
             event="status",
