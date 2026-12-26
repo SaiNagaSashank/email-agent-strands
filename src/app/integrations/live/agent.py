@@ -380,13 +380,14 @@ class StrandsAgentService:
                     event="status",
                     data={"stage": "memory_retrieval_started", "agent_provider": self.provider_name, "stream_mode": "upstream_bedrock"},
                 )
+                effective_mem_timeout = max(memory_timeout, 25.0) if wants_explicit_memory else memory_timeout
                 try:
                     recalled = await asyncio.wait_for(
                         self._memory.search_memories(
                             user_id=user_id, account_id=account_id, session_id=session_id,
                             provider_name=scope.provider_name, query=user_input, top_k=top_k,
                         ),
-                        timeout=memory_timeout,
+                        timeout=effective_mem_timeout,
                     )
                 except asyncio.TimeoutError:
                     yield AgentEvent(

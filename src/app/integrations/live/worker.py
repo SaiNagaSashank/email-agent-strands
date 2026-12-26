@@ -137,6 +137,10 @@ class _PriorityRpcGate:
         self._locked = False
         self._waiters: dict[int, int] = {0: 0, 1: 0}
 
+    @property
+    def has_priority_waiters(self) -> bool:
+        return self._waiters.get(0, 0) > 0
+
     def prioritized(self, priority: int = 1) -> "_PriorityRpcCtx":
         return _PriorityRpcCtx(self, priority)
 
@@ -232,6 +236,10 @@ class CogneeSubprocessProvider(MemoryProvider):
     @property
     def rpc_busy(self) -> bool:
         return self._inflight > 0
+
+    @property
+    def has_interactive_waiters(self) -> bool:
+        return self._rpc_lock.has_priority_waiters
 
     @property
     def worker_pid(self) -> int | None:
@@ -498,7 +506,13 @@ class CogneeSubprocessProvider(MemoryProvider):
                                 await self._force_stop_locked()
                                 raise
                             cancelled = True
-                except (asyncio.TimeoutError, OSError, ValueError, RetryableMemoryProviderError):
+                except asyncio.TimeoutError:
+                    if op not in {"search_memories", "list_memories", "health_check"} or proc.returncode is not None:
+                        self._state = ManagedProviderState.FAILED
+                        self._epoch += 1
+                        await self._force_stop_locked()
+                    raise
+                except (OSError, ValueError, RetryableMemoryProviderError):
                     self._state = ManagedProviderState.FAILED
                     self._epoch += 1
                     # The RPC gate owns the process currently executing this
@@ -562,7 +576,7 @@ class CogneeSubprocessProvider(MemoryProvider):
             "search_memories",
             {"scope": scope.model_dump(mode="json"), "query": query, "top_k": top_k},
             scope=scope,
-            timeout=min(self._config.timeout, 8.0),
+            timeout=min(self._config.timeout, 30.0),
             priority=0,
         )
         return [MemorySearchResult.model_validate(item) for item in raw]
@@ -595,6 +609,8 @@ class CogneeSubprocessProvider(MemoryProvider):
             "list_memories",
             {"scope": scope.model_dump(mode="json"), "limit": limit},
             scope=scope,
+            timeout=min(self._config.timeout, 25.0),
+            priority=0,
         )
         return [MemoryRecord.model_validate(item) for item in raw]
 

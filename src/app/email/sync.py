@@ -891,6 +891,8 @@ class EmailSyncService:
             for batch_index, start in enumerate(range(0, len(ids), batch_size)):
                 if max_batches is not None and batch_index >= max_batches:
                     break
+                if getattr(provider, "has_interactive_waiters", False):
+                    await asyncio.sleep(0.05)
                 inputs = []
                 for msg, thread, attachments in await asyncio.to_thread(load_batch, ids[start:start + batch_size]):
                     stored = []

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from app.api.deps import AppContainer, get_container, require_account_scope
 from app.api.schemas import SearchMemoryRequest, SwitchProviderRequest
+from app.errors import ProviderUnavailableError
+from app.integrations.live.providers import RetryableMemoryProviderError
 from app.models.memory import MemoryCreateRequest, MemoryUpdateRequest
 
 router = APIRouter(prefix="/api/v1/memory", tags=["memory"])
@@ -216,12 +220,21 @@ async def list_memory_items(
     container: AppContainer = Depends(get_container),
 ) -> list[dict[str, object]]:
     user_id, account_id = scope
-    records = await container.memory_lifecycle.list_memories(
-        user_id=user_id,
-        account_id=account_id,
-        provider_name=provider_name,
-        limit=limit,
-    )
+    try:
+        records = await asyncio.wait_for(
+            container.memory_lifecycle.list_memories(
+                user_id=user_id,
+                account_id=account_id,
+                provider_name=provider_name,
+                limit=limit,
+            ),
+            timeout=25.0,
+        )
+    except (ProviderUnavailableError, RetryableMemoryProviderError, asyncio.TimeoutError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Memory provider is temporarily busy; retry shortly. ({type(exc).__name__})",
+        ) from exc
     return [rec.model_dump(mode="json") for rec in records]
 
 
