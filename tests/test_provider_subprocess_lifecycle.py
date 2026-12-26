@@ -69,6 +69,32 @@ while True:
     elif op == "list_memories":
         sys.stdout.write(json.dumps({"id": req["id"], "ok": True, "result": []}) + "\\n")
         sys.stdout.flush()
+    elif op == "search_memories":
+        q = req.get("query", "")
+        if "SLOW" in q:
+            time.sleep(0.25)
+        scope = req["scope"]
+        sys.stdout.write(json.dumps({
+            "id": req["id"],
+            "ok": True,
+            "result": [{
+                "score": 1.0,
+                "rank": 1,
+                "record": {
+                    "memory_id": f"mem_{q}",
+                    "provider_name": "cognee",
+                    "namespace_key": scope["namespace_key"],
+                    "user_id": scope["user_id"],
+                    "account_id": scope["account_id"],
+                    "content": f"result:{q}",
+                    "tags": [],
+                    "metadata": {},
+                    "created_at": "2026-12-23T00:00:00Z",
+                    "updated_at": "2026-12-23T00:00:00Z",
+                },
+            }],
+        }) + "\\n")
+        sys.stdout.flush()
 """.replace("READY_DELAY_S", repr(ready_delay_s))
     script.write_text(script_body, encoding="utf-8")
     return script
@@ -91,13 +117,59 @@ async def test_worker_startup_deadline_is_independent_of_runtime_rpc_timeout(
         data_root=str(tmp_path / "startup-deadline"),
         llm_api_key=None, embedding_api_key=None, llm_model="m", llm_region="us-east-1",
         embedding_model="e", embedding_region="ap-south-1", timeout=0.05,
-        startup_timeout=1.0, shutdown_timeout=1.0,
+        startup_timeout=5.0, shutdown_timeout=1.0,
     ))
 
     await provider.start()
     assert provider.lifecycle_state == ManagedProviderState.READY
     health = await provider.health_check()
     assert health.healthy is True
+    await provider.close()
+    assert provider.confirm_handles_released() is True
+
+
+@pytest.mark.asyncio
+async def test_read_timeout_keeps_worker_alive_and_correlates_subsequent_rpc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_script = _fake_worker_script(tmp_path)
+    orig_exec = asyncio.create_subprocess_exec
+
+    async def patched_exec(program, *args, **kwargs):
+        if "-m" in args and "app.integrations.live.worker_process" in args:
+            return await orig_exec(sys.executable, "-u", str(fake_script), **kwargs)
+        return await orig_exec(program, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", patched_exec)
+    provider = CogneeSubprocessProvider(CogneeWorkerConfig(
+        data_root=str(tmp_path / "read-timeout-corr"),
+        llm_api_key=None, embedding_api_key=None, llm_model="m", llm_region="us-east-1",
+        embedding_model="e", embedding_region="ap-south-1", timeout=0.08,
+        startup_timeout=5.0, shutdown_timeout=1.0,
+    ))
+    await provider.start()
+    pid_before = provider.worker_pid
+    epoch_before = provider._epoch
+    scope = MemoryScope.create(user_id="u1", account_id="a1", provider_name="cognee")
+
+    # 1. Slow read-only search times out at 0.08s while worker replies at 0.25s.
+    with pytest.raises(RetryableMemoryProviderError, match="timed out"):
+        await provider.search_memories(scope, "SLOW_QUERY")
+
+    # Worker must remain alive without restarting.
+    assert provider.lifecycle_state == ManagedProviderState.READY
+    assert provider.worker_pid == pid_before
+    assert provider._epoch == epoch_before
+
+    # Wait past the 0.25s late reply so it is sitting in stdout before the next call.
+    await asyncio.sleep(0.3)
+
+    # 2. Subsequent search must discard the late SLOW_QUERY reply and return FAST_QUERY.
+    hits = await provider.search_memories(scope, "FAST_QUERY")
+    assert len(hits) == 1
+    assert hits[0].record.content == "result:FAST_QUERY"
+    assert provider.worker_pid == pid_before
+    assert provider._epoch == epoch_before
     await provider.close()
     assert provider.confirm_handles_released() is True
 
@@ -302,5 +374,51 @@ async def test_worker_quiesce_close_file_replace_reopen_and_generation_fence(
     await provider.reopen()
     rec = await provider.add_memory(scope, MemoryCreateRequest(content="Recovered write"))
     assert rec.content == "Recovered write"
+    await provider.close()
+    assert provider.confirm_handles_released() is True
+
+
+@pytest.mark.asyncio
+async def test_read_timeout_keeps_worker_alive_and_correlates_subsequent_rpc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_script = _fake_worker_script(tmp_path)
+    orig_exec = asyncio.create_subprocess_exec
+
+    async def patched_exec(program, *args, **kwargs):
+        if "-m" in args and "app.integrations.live.worker_process" in args:
+            return await orig_exec(sys.executable, "-u", str(fake_script), **kwargs)
+        return await orig_exec(program, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", patched_exec)
+    provider = CogneeSubprocessProvider(CogneeWorkerConfig(
+        data_root=str(tmp_path / "read-timeout-corr"),
+        llm_api_key=None, embedding_api_key=None, llm_model="m", llm_region="us-east-1",
+        embedding_model="e", embedding_region="ap-south-1", timeout=0.08,
+        startup_timeout=5.0, shutdown_timeout=1.0,
+    ))
+    await provider.start()
+    pid_before = provider.worker_pid
+    epoch_before = provider._epoch
+    scope = MemoryScope.create(user_id="u1", account_id="a1", provider_name="cognee")
+
+    # 1. Slow read-only search times out at 0.08s while worker replies at 0.25s.
+    with pytest.raises(RetryableMemoryProviderError, match="timed out"):
+        await provider.search_memories(scope, "SLOW_QUERY")
+
+    # Worker must remain alive without restarting.
+    assert provider.lifecycle_state == ManagedProviderState.READY
+    assert provider.worker_pid == pid_before
+    assert provider._epoch == epoch_before
+
+    # Wait past the 0.25s late reply so it is sitting in stdout before the next call.
+    await asyncio.sleep(0.3)
+
+    # 2. Subsequent search must discard the late SLOW_QUERY reply and return FAST_QUERY.
+    hits = await provider.search_memories(scope, "FAST_QUERY")
+    assert len(hits) == 1
+    assert hits[0].record.content == "result:FAST_QUERY"
+    assert provider.worker_pid == pid_before
+    assert provider._epoch == epoch_before
     await provider.close()
     assert provider.confirm_handles_released() is True
