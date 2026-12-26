@@ -144,6 +144,7 @@ class AppContainer:
             "MEM0_HISTORY_DB": os.path.join(self.settings.mem0_qdrant_path, "history.db"),
         })
 
+        from app.integrations.live.cognee_parallel import CogneeParallelCoordinator
         from app.integrations.live.providers import Mem0MemoryProvider
         from app.integrations.live.worker import CogneeSubprocessProvider, CogneeWorkerConfig
 
@@ -156,46 +157,69 @@ class AppContainer:
             if "cognee" in self.memory_registry.list_names()
             else None
         )
-        if isinstance(existing_cognee, CogneeSubprocessProvider):
+        if isinstance(existing_cognee, (CogneeSubprocessProvider, CogneeParallelCoordinator)):
             await existing_cognee.reopen()
             cognee = existing_cognee
         else:
-            cognee = CogneeSubprocessProvider(
-                CogneeWorkerConfig(
-                    data_root=self.settings.cognee_data_root,
-                    llm_api_key=(
-                        self.settings.aws_bearer_token_bedrock.get_secret_value()
-                        if self.settings.aws_bearer_token_bedrock
-                        else None
-                    ),
-                    embedding_api_key=(
-                        self.settings.bedrock_embedding_api_key.get_secret_value()
-                        if self.settings.bedrock_embedding_api_key
-                        else None
-                    ),
-                    llm_model=self.settings.bedrock_llm_model_id,
-                    llm_region=self.settings.aws_default_region,
-                    embedding_model=self.settings.bedrock_embedding_model_id,
-                    embedding_region=self.settings.bedrock_embedding_region,
-                    extraction_api_key=(self.settings.bedrock_extraction_api_key.get_secret_value()
-                                        if self.settings.bedrock_extraction_api_key else None),
-                    extraction_model=self.settings.bedrock_extraction_model,
-                    extraction_region=self.settings.bedrock_extraction_region,
-                    secondary_embedding_api_key=(self.settings.bedrock_secondary_embedding_api_key.get_secret_value()
-                                                 if self.settings.bedrock_secondary_embedding_api_key else None),
-                    secondary_embedding_model=self.settings.bedrock_secondary_embedding_model,
-                    secondary_embedding_region=self.settings.bedrock_secondary_embedding_region,
-                    load_balancing_enabled=self.settings.bedrock_load_balancing_enabled,
-                    controller_database=self.settings.bedrock_controller_database,
-                    endpoint_max_inflight=self.settings.bedrock_endpoint_max_inflight,
-                    additional_embedding_endpoints=tuple(
-                        (item["model"], item["region"], item["api_key"])
-                        for item in self.settings.embedding_endpoint_configs()[2:]
-                    ),
-                    timeout=180.0,
+            from dataclasses import replace as dc_replace
+            from app.integrations.live.cognee_parallel import BedrockPriorityHook
+
+            worker_cfg = CogneeWorkerConfig(
+                data_root=self.settings.cognee_data_root,
+                llm_api_key=(
+                    self.settings.aws_bearer_token_bedrock.get_secret_value()
+                    if self.settings.aws_bearer_token_bedrock
+                    else None
                 ),
-                generation_fn=_generation_for,
+                embedding_api_key=(
+                    self.settings.bedrock_embedding_api_key.get_secret_value()
+                    if self.settings.bedrock_embedding_api_key
+                    else None
+                ),
+                llm_model=self.settings.bedrock_llm_model_id,
+                llm_region=self.settings.aws_default_region,
+                embedding_model=self.settings.bedrock_embedding_model_id,
+                embedding_region=self.settings.bedrock_embedding_region,
+                extraction_api_key=(
+                    self.settings.bedrock_extraction_api_key.get_secret_value()
+                    if self.settings.bedrock_extraction_api_key
+                    else None
+                ),
+                extraction_model=self.settings.bedrock_extraction_model,
+                extraction_region=self.settings.bedrock_extraction_region,
+                secondary_embedding_api_key=(
+                    self.settings.bedrock_secondary_embedding_api_key.get_secret_value()
+                    if self.settings.bedrock_secondary_embedding_api_key
+                    else None
+                ),
+                secondary_embedding_model=self.settings.bedrock_secondary_embedding_model,
+                secondary_embedding_region=self.settings.bedrock_secondary_embedding_region,
+                load_balancing_enabled=self.settings.bedrock_load_balancing_enabled,
+                controller_database=self.settings.bedrock_controller_database,
+                endpoint_max_inflight=self.settings.bedrock_endpoint_max_inflight,
+                additional_embedding_endpoints=tuple(
+                    (item["model"], item["region"], item["api_key"])
+                    for item in self.settings.embedding_endpoint_configs()[2:]
+                ),
+                timeout=180.0,
             )
+            writer = CogneeSubprocessProvider(worker_cfg, generation_fn=_generation_for)
+            if self.settings.cognee_parallel_processing_enabled:
+                cognee = CogneeParallelCoordinator(
+                    writer,
+                    reader_factory=lambda read_root: CogneeSubprocessProvider(
+                        dc_replace(worker_cfg, data_root=read_root),
+                        generation_fn=_generation_for,
+                    ),
+                    parallel_enabled=True,
+                    extraction_workers=self.settings.cognee_extraction_workers,
+                    dedicated_retrieval_worker=self.settings.cognee_dedicated_retrieval_worker,
+                    min_available_ram_mb=self.settings.cognee_min_available_ram_mb,
+                    max_queue_size=self.settings.cognee_max_queue_size,
+                    bedrock_hook=BedrockPriorityHook(),
+                )
+            else:
+                cognee = writer
             # Record ownership before starting. A failed or cancelled startup
             # must still leave the managed process reachable for shutdown.
             self.memory_registry.replace(cognee)
