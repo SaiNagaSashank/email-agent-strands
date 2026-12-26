@@ -228,7 +228,7 @@ async def list_memory_items(
                 provider_name=provider_name,
                 limit=limit,
             ),
-            timeout=25.0,
+            timeout=8.0,
         )
     except (ProviderUnavailableError, RetryableMemoryProviderError, asyncio.TimeoutError) as exc:
         raise HTTPException(
