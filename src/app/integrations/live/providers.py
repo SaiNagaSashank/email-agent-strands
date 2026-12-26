@@ -139,6 +139,14 @@ class Mem0MemoryProvider(_ProviderBase):
                 await asyncio.to_thread(close_conn)
         for client in getattr(self, "_routed_clients", []):
             await asyncio.to_thread(client.close)
+        import gc
+        gc.collect()
+        qdrant_path = os.environ.get("MEM0_QDRANT_PATH")
+        if qdrant_path:
+            try:
+                (Path(qdrant_path) / ".lock").unlink(missing_ok=True)
+            except OSError:
+                pass
 
     @classmethod
     def from_env(cls, *, timeout: float = 60,
