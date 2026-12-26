@@ -78,6 +78,11 @@ class Settings(BaseSettings):
 
     # Persistent native storage paths (Step 2 live integrations)
     cognee_data_root: str = Field(default="./data/native/cognee-live", min_length=1)
+    cognee_parallel_processing_enabled: bool = Field(default=False)
+    cognee_extraction_workers: int = Field(default=2, ge=1, le=4)
+    cognee_dedicated_retrieval_worker: bool = Field(default=True)
+    cognee_min_available_ram_mb: int = Field(default=768, ge=128)
+    cognee_max_queue_size: int = Field(default=256, ge=4)
     mem0_qdrant_path: str = Field(default="./data/native/mem0-qdrant", min_length=1)
     mem0_collection: str = Field(default="email_memories", min_length=1)
     ingestion_ledger_path: str = Field(default="./data/native/ingestion_ledger.sqlite3", min_length=1)

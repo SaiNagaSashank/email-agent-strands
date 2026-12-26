@@ -129,6 +129,7 @@ class AppContainer:
             "MEM0_HISTORY_DB": os.path.join(self.settings.mem0_qdrant_path, "history.db"),
         })
 
+        from app.integrations.live.cognee_parallel import CogneeParallelCoordinator
         from app.integrations.live.providers import Mem0MemoryProvider
         from app.integrations.live.worker import CogneeSubprocessProvider, CogneeWorkerConfig
 
@@ -141,31 +142,53 @@ class AppContainer:
             if "cognee" in self.memory_registry.list_names()
             else None
         )
-        if isinstance(existing_cognee, CogneeSubprocessProvider):
+        if isinstance(existing_cognee, (CogneeSubprocessProvider, CogneeParallelCoordinator)):
             await existing_cognee.reopen()
             cognee = existing_cognee
         else:
-            cognee = CogneeSubprocessProvider(
-                CogneeWorkerConfig(
-                    data_root=self.settings.cognee_data_root,
-                    llm_api_key=(
-                        self.settings.aws_bearer_token_bedrock.get_secret_value()
-                        if self.settings.aws_bearer_token_bedrock
-                        else None
-                    ),
-                    embedding_api_key=(
-                        self.settings.bedrock_embedding_api_key.get_secret_value()
-                        if self.settings.bedrock_embedding_api_key
-                        else None
-                    ),
-                    llm_model=self.settings.bedrock_llm_model_id,
-                    llm_region=self.settings.aws_default_region,
-                    embedding_model=self.settings.bedrock_embedding_model_id,
-                    embedding_region=self.settings.bedrock_embedding_region,
-                    timeout=180.0,
+            worker_cfg = CogneeWorkerConfig(
+                data_root=self.settings.cognee_data_root,
+                llm_api_key=(
+                    self.settings.aws_bearer_token_bedrock.get_secret_value()
+                    if self.settings.aws_bearer_token_bedrock
+                    else None
                 ),
-                generation_fn=_generation_for,
+                embedding_api_key=(
+                    self.settings.bedrock_embedding_api_key.get_secret_value()
+                    if self.settings.bedrock_embedding_api_key
+                    else None
+                ),
+                llm_model=self.settings.bedrock_llm_model_id,
+                llm_region=self.settings.aws_default_region,
+                embedding_model=self.settings.bedrock_embedding_model_id,
+                embedding_region=self.settings.bedrock_embedding_region,
+                timeout=180.0,
             )
+            writer = CogneeSubprocessProvider(worker_cfg, generation_fn=_generation_for)
+            if self.settings.cognee_parallel_processing_enabled:
+                cognee = CogneeParallelCoordinator(
+                    writer,
+                    reader_factory=lambda read_root: CogneeSubprocessProvider(
+                        CogneeWorkerConfig(
+                            data_root=read_root,
+                            llm_api_key=worker_cfg.llm_api_key,
+                            embedding_api_key=worker_cfg.embedding_api_key,
+                            llm_model=worker_cfg.llm_model,
+                            llm_region=worker_cfg.llm_region,
+                            embedding_model=worker_cfg.embedding_model,
+                            embedding_region=worker_cfg.embedding_region,
+                            timeout=worker_cfg.timeout,
+                        ),
+                        generation_fn=_generation_for,
+                    ),
+                    parallel_enabled=True,
+                    extraction_workers=self.settings.cognee_extraction_workers,
+                    dedicated_retrieval_worker=self.settings.cognee_dedicated_retrieval_worker,
+                    min_available_ram_mb=self.settings.cognee_min_available_ram_mb,
+                    max_queue_size=self.settings.cognee_max_queue_size,
+                )
+            else:
+                cognee = writer
             # Record ownership before starting. A failed or cancelled startup
             # must still leave the managed process reachable for shutdown.
             self.memory_registry.replace(cognee)
