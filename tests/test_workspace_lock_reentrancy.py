@@ -277,3 +277,52 @@ async def test_stream_fence_blocks_archive_barrier_until_stream_finishes(tmp_pat
     assert await stream_task == ["first", "last"]
     await asyncio.wait_for(archive_task, timeout=2)
     assert order == ["stream-write", "archive"]
+
+
+@pytest.mark.asyncio
+async def test_interactive_stream_does_not_block_on_background_write_and_drains_for_lifecycle(tmp_path) -> None:
+    _, ws, user_id = _make_workspace(tmp_path)
+    lease = ws.mark_active_account(user_id=user_id, account_id="acct_a")
+    bg_started = asyncio.Event()
+    bg_release = asyncio.Event()
+
+    async def bg_ingest() -> str:
+        bg_started.set()
+        await bg_release.wait()
+        return "indexed"
+
+    bg_task = asyncio.create_task(ws.run_fenced_write(lease, bg_ingest))
+    await asyncio.wait_for(bg_started.wait(), timeout=2)
+
+    stream_started = asyncio.Event()
+    stream_release = asyncio.Event()
+
+    async def interactive_source():
+        stream_started.set()
+        yield "accepted"
+        await stream_release.wait()
+        yield "done"
+
+    async def consume_interactive():
+        return [item async for item in ws.stream_fenced_interactive(lease, interactive_source)]
+
+    stream_task = asyncio.create_task(consume_interactive())
+    await asyncio.wait_for(stream_started.wait(), timeout=1)
+
+    barrier_entered = asyncio.Event()
+
+    async def lifecycle_op():
+        async with ws.lifecycle_barrier():
+            barrier_entered.set()
+
+    barrier_task = asyncio.create_task(lifecycle_op())
+    await asyncio.sleep(0.02)
+    assert not barrier_entered.is_set()
+
+    stream_release.set()
+    with pytest.raises(ScopeIsolationError):
+        await asyncio.wait_for(stream_task, timeout=1)
+    bg_release.set()
+    assert await asyncio.wait_for(bg_task, timeout=1) == "indexed"
+    await asyncio.wait_for(barrier_task, timeout=1)
+    assert barrier_entered.is_set()

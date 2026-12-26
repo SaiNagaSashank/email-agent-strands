@@ -99,6 +99,24 @@ class StrandsAgentService:
         from app.email.search import parse_email_lookup, search_local_emails_fast
 
         parsed = parse_email_lookup(query)
+        fts_terms = [*parsed.sender_terms, *parsed.keyword_terms]
+        fts_query = " ".join(fts_terms).strip() or parsed.search_query
+        if fts_query:
+            fts_candidates = self._email_sync.list_messages(
+                user_id=user_id, account_id=account_id, query=fts_query, limit=25
+            )
+            if not fts_candidates and len(fts_terms) > 1:
+                seen: dict[str, Any] = {}
+                for term in fts_terms[:4]:
+                    for m in self._email_sync.list_messages(
+                        user_id=user_id, account_id=account_id, query=term, limit=25
+                    ):
+                        seen.setdefault(m.email_id, m)
+                fts_candidates = list(seen.values())
+            if fts_candidates:
+                _s, _c, combined = search_local_emails_fast(fts_candidates, parsed, limit=5)
+                if combined:
+                    return combined
         all_local = self._email_sync.list_messages(user_id=user_id, account_id=account_id, query=None)
         _s, _c, combined = search_local_emails_fast(all_local, parsed, limit=5)
         return combined
@@ -332,7 +350,11 @@ class StrandsAgentService:
         # deterministic SQLite search and does not invoke external providers.
         # This also supplies citations when a message names an email topic but
         # does not contain generic words such as "email" or "inbox".
-        hits = self._email_hits(user_id, account_id, user_input) if self._email_sync is not None else []
+        hits = (
+            await asyncio.to_thread(self._email_hits, user_id, account_id, user_input)
+            if self._email_sync is not None
+            else []
+        )
         if wants_email_context:
             yield AgentEvent(
                 event="status",
@@ -341,23 +363,31 @@ class StrandsAgentService:
 
         recalled: list[Any] = []
         if wants_email_context or hits:
-            yield AgentEvent(
-                event="status",
-                data={"stage": "memory_retrieval_started", "agent_provider": self.provider_name, "stream_mode": "upstream_bedrock"},
-            )
-            try:
-                recalled = await asyncio.wait_for(
-                    self._memory.search_memories(
-                        user_id=user_id, account_id=account_id, session_id=session_id,
-                        provider_name=scope.provider_name, query=user_input, top_k=top_k,
-                    ),
-                    timeout=memory_timeout,
-                )
-            except asyncio.TimeoutError:
+            is_busy_fn = getattr(self._memory, "is_provider_busy", None)
+            if callable(is_busy_fn) and is_busy_fn(scope.provider_name):
                 yield AgentEvent(
                     event="status",
                     data={"stage": "memory_retrieval_skipped_busy", "agent_provider": self.provider_name, "stream_mode": "upstream_bedrock"},
                 )
+            else:
+                yield AgentEvent(
+                    event="status",
+                    data={"stage": "memory_retrieval_started", "agent_provider": self.provider_name, "stream_mode": "upstream_bedrock"},
+                )
+                effective_mem_timeout = min(memory_timeout, 3.0) if hits else memory_timeout
+                try:
+                    recalled = await asyncio.wait_for(
+                        self._memory.search_memories(
+                            user_id=user_id, account_id=account_id, session_id=session_id,
+                            provider_name=scope.provider_name, query=user_input, top_k=top_k,
+                        ),
+                        timeout=effective_mem_timeout,
+                    )
+                except asyncio.TimeoutError:
+                    yield AgentEvent(
+                        event="status",
+                        data={"stage": "memory_retrieval_skipped_busy", "agent_provider": self.provider_name, "stream_mode": "upstream_bedrock"},
+                    )
 
         yield AgentEvent(
             event="status",

@@ -42,6 +42,9 @@ class WorkspaceCoordinator:
         self._gate = asyncio.Lock()
         self.lifecycle_epoch = 0
         self.lifecycle_active = False
+        self._lifecycle_waiters = 0
+        self._active_streams = 0
+        self._streams_drained: asyncio.Event | None = None
         self._owner_task: asyncio.Task[Any] | None = None
         self._owner_lease: tuple[str, str, int] | None = None
         self._held_owner: contextvars.ContextVar[
@@ -57,16 +60,27 @@ class WorkspaceCoordinator:
                 | (WorkspaceLeaseORM.pending_reset_account_id.is_not(None))
             ).limit(1)).first() is not None
 
+    def _drained_event(self) -> asyncio.Event:
+        if self._streams_drained is None:
+            self._streams_drained = asyncio.Event()
+            if self._active_streams == 0:
+                self._streams_drained.set()
+        return self._streams_drained
+
     @asynccontextmanager
     async def lifecycle_barrier(self):
-        async with self._gate:
-            self.lifecycle_epoch += 1
-            self.lifecycle_active = True
-            try:
-                yield
-            finally:
-                self.lifecycle_active = False
+        self._lifecycle_waiters += 1
+        self.lifecycle_active = True
+        try:
+            async with self._gate:
                 self.lifecycle_epoch += 1
+                if self._active_streams > 0:
+                    await self._drained_event().wait()
+                yield
+        finally:
+            self._lifecycle_waiters = max(0, self._lifecycle_waiters - 1)
+            self.lifecycle_active = self._lifecycle_waiters > 0
+            self.lifecycle_epoch += 1
 
     def _get_or_create_row(self, db: object, user_id: str) -> WorkspaceLeaseORM:
         row = db.get(WorkspaceLeaseORM, user_id)  # type: ignore[attr-defined]
@@ -402,3 +416,24 @@ class WorkspaceCoordinator:
             self._owner_task = None
             self._owner_lease = None
             self._gate.release()
+
+    async def stream_fenced_interactive(
+        self,
+        lease: WorkspaceLease,
+        stream_fn: Callable[[], Any],
+    ):
+        """Fence an interactive read/stream against lifecycle resets without blocking on background ingestion."""
+        if self.lifecycle_active:
+            raise ScopeIsolationError("Workspace lifecycle operation in progress.")
+        self._assert_lease_active(lease)
+        self._active_streams += 1
+        self._drained_event().clear()
+        try:
+            async for item in stream_fn():
+                if self.lifecycle_active:
+                    raise ScopeIsolationError("Workspace lifecycle operation started during stream.")
+                yield item
+        finally:
+            self._active_streams = max(0, self._active_streams - 1)
+            if self._active_streams == 0:
+                self._drained_event().set()

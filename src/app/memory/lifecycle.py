@@ -285,6 +285,13 @@ class MemoryLifecycleService:
                 )
         return await self._add_memory_unlocked(scope=scope, provider=provider, request=request)
 
+    def is_provider_busy(self, provider_name: str) -> bool:
+        try:
+            provider = self._registry.get(provider_name)
+        except Exception:
+            return False
+        return bool(getattr(provider, "rpc_busy", False))
+
     async def search_memories(
         self,
         *,

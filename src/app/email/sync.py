@@ -483,6 +483,27 @@ class EmailSyncService:
 
         parsed = parse_email_lookup(query)
         def search_local():
+            fts_terms = [*parsed.sender_terms, *parsed.keyword_terms]
+            fts_query = " ".join(fts_terms).strip() or parsed.search_query
+            if fts_query:
+                fts_candidates = self.list_messages(
+                    user_id=user_id,
+                    account_id=account_id,
+                    query=fts_query,
+                    limit=max(limit * 4, 25),
+                )
+                if not fts_candidates and len(fts_terms) > 1:
+                    seen: dict[str, EmailMessage] = {}
+                    for term in fts_terms[:4]:
+                        for m in self.list_messages(
+                            user_id=user_id, account_id=account_id, query=term, limit=max(limit * 4, 25)
+                        ):
+                            seen.setdefault(m.email_id, m)
+                    fts_candidates = list(seen.values())
+                if fts_candidates:
+                    s_hits, c_hits, combined = search_local_emails_fast(fts_candidates, parsed, limit=limit)
+                    if combined:
+                        return s_hits, c_hits, combined
             all_local = self.list_messages(user_id=user_id, account_id=account_id)
             return search_local_emails_fast(all_local, parsed, limit=limit)
 

@@ -16,6 +16,9 @@ _STOPWORDS = frozenset({
     "messages", "my", "of", "on", "or", "please", "received", "regarding",
     "search", "send", "sent", "show", "tell", "that", "the", "there", "to",
     "was", "were", "what", "when", "which", "who", "with",
+    "brief", "briefly", "detail", "details", "explain", "give", "last",
+    "latest", "newest", "oldest", "recent", "sentence", "sentences",
+    "short", "summarize", "summary",
 })
 
 _LOOKUP_INTENT_RE = re.compile(
@@ -76,7 +79,7 @@ def parse_email_lookup(query: str) -> ParsedEmailLookup:
         low = tok.lower()
         if low in _STOPWORDS or low in sender_lower or tok in date_set:
             continue
-        if len(tok) <= 1 and not tok.isalnum():
+        if len(tok) <= 1:
             continue
         keyword_terms.append(tok)
 
