@@ -331,7 +331,9 @@ class AccountService:
                 lease_row = db.get(WorkspaceLeaseORM, user_id)
                 if lease_row is not None and lease_row.active_account_id == account_id:
                     lease_row.active_account_id = None
+                    lease_row.pending_reset_account_id = None
                     lease_row.bedrock_gmail_authorized = False
+                    lease_row.workspace_state = "active"
                     lease_row.operation_stage = None
                     lease_row.operation_error = None
                     lease_row.generation += 1

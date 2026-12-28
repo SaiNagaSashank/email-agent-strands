@@ -45,6 +45,7 @@ class RemoveAccountRequest(BaseModel):
 
     retention_action: RetentionAction = Field(default=RetentionAction.RETAIN)
     confirm_clear: bool = Field(default=False)
+    force: bool = Field(default=False)
 
 
 class AgentTurnRequest(BaseModel):

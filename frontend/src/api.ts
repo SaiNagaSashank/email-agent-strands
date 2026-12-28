@@ -165,6 +165,7 @@ export const api = {
     accountId: string,
     retentionAction: "retain" | "clear",
     confirmClear: boolean,
+    force = false,
   ) =>
     request<{ account_id: string; outcome: string; clear_summary: Record<string, unknown> | null }>(
       `/api/v1/accounts/${accountId}`,
@@ -173,6 +174,7 @@ export const api = {
         body: JSON.stringify({
           retention_action: retentionAction,
           confirm_clear: confirmClear,
+          force,
         }),
       },
       { accessToken },
