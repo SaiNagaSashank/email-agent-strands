@@ -1,9 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Network,
   Maximize2,
   Minimize2,
-  ChartScatter,
   RefreshCw,
   Shapes,
   ChevronRight,
@@ -17,11 +15,6 @@ import type { Workspace } from "./useWorkspace";
 import { Provider } from "./Tools";
 import { MemoryCanvas } from "./MemoryCanvas";
 import "./visualizer.css";
-const modes = [
-  ["Memory Map", Shapes],
-  ["Detailed Knowledge Graph", Network],
-  ["Vector Space", ChartScatter],
-] as const;
 function field(m: MemoryItem, k: string) {
   const value = m.metadata[k];
   return typeof value === "string" ? value.trim() : "";
@@ -112,8 +105,7 @@ export default function Visualizer({
 }) {
   const account = w.activeAccount!,
     provider = account.active_memory_provider;
-  const [mode, view] = useState(0),
-    [full, expand] = useState(false),
+  const [full, expand] = useState(false),
     [rows, set] = useState<MemoryItem[]>(),
     [error, fail] = useState(""),
     [revision, reload] = useState(0),
@@ -188,7 +180,6 @@ export default function Visualizer({
     group("");
     reload(revision + 1);
   };
-  const cognee = provider === "cognee";
   return (
     <main ref={root} className="visualizer">
       <div className="maphead row">
@@ -216,25 +207,12 @@ export default function Visualizer({
         </button>
       </div>
       <div className="mapmodes">
-        {modes.map(([name, Icon], i) => (
-          <button key={name} aria-pressed={mode === i} onClick={() => view(i)}>
-            <Icon />
-            {name}
-          </button>
-        ))}
+        <button aria-pressed={true} type="button">
+          <Shapes />
+          Memory Map
+        </button>
       </div>
-      {mode !== 0 ? (
-        <div className="empty">
-          <Network />
-          <h2>{modes[mode][0]} is unavailable</h2>
-          {mode === 1
-            ? cognee
-              ? "Cognee entities and relationships are not exposed by the current API."
-              : "Requires a live Cognee graph. Memory groups do not establish facts."
-            : "The selected provider does not expose projected vector coordinates or cluster memberships."}
-          <button onClick={() => view(0)}>Return to Memory Map</button>
-        </div>
-      ) : error ? (
+      {error ? (
         <div role="alert" className="empty">
           {error}
           <button onClick={refresh}>Retry</button>

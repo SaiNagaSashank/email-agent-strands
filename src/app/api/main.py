@@ -105,7 +105,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             identity_write = request.url.path in {"/api/v1/users", "/api/v1/auth/resume-demo"}
             metadata_write = (
                 request.method == "POST"
-                and request.url.path in {"/api/v1/accounts", "/api/v1/sessions"}
+                and request.url.path in {"/api/v1/accounts", "/api/v1/sessions", "/api/v1/email/gmail/authorize"}
                 and getattr(app.state, "startup_recovery_complete", False)
             )
             if (getattr(app.state, "startup_pending", False) and not identity_write

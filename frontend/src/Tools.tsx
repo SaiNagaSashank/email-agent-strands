@@ -361,7 +361,7 @@ export function Tools({
                     </button>
                   )}
                   <button
-                    disabled={locked}
+                    disabled={w.accountActionBusy || !!w.archiveBusy}
                     onClick={() => w.manage(x, "remove")}
                   >
                     Remove

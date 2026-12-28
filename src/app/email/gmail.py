@@ -1074,7 +1074,7 @@ class GmailOAuthConnector(EmailConnector):
 
         return {
             "threads": threads,
-            "next_cursor": latest_history_id or None,
+            "next_cursor": cursor or latest_history_id or None,
             "next_stage": next_stage,
             "next_page_token": next_page_token,
             "progress_percent": progress,

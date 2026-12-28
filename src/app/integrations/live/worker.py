@@ -432,6 +432,15 @@ class CogneeSubprocessProvider(MemoryProvider):
             )
             await self._start_locked()
 
+    async def force_restart(self) -> None:
+        """Force-terminate any busy worker process so cancelled RPCs unblock, then reopen."""
+        self._quiesced = True
+        self._state = ManagedProviderState.CLOSING
+        self._epoch += 1
+        async with self._lifecycle_lock:
+            await self._force_stop_locked()
+        await self.reopen()
+
     async def readiness_verification(self) -> MemoryHealthStatus:
         return await self.health_check()
 

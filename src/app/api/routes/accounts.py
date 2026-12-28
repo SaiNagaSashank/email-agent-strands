@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import asdict
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from app.api.deps import AppContainer, get_container, require_user_id
+from app.models.account import RetentionAction
 from app.api.schemas import (
     BedrockConsentRequest,
     ConnectAccountRequest,
@@ -174,15 +176,35 @@ async def remove_account(
     req = payload or RemoveAccountRequest()
     # Stop active sync and background indexing tasks BEFORE acquiring workspace gate
     # so removal never deadlocks behind an in-flight batch for this account.
-    await container.sync_scheduler.pause(user_id=user_id, account_id=account_id, timeout_s=5.0)
+    await container.sync_scheduler.pause(user_id=user_id, account_id=account_id, timeout_s=2.0)
     container.jobs.cancel_all_for_account(user_id=user_id, account_id=account_id)
-    async with container.workspace._gate:
+    if req.force or req.retention_action == RetentionAction.CLEAR:
+        # Force-terminate any busy Cognee worker process so cancelled/shielded RPCs
+        # unblock immediately instead of holding _rpc_lock or workspace._gate.
+        if "cognee" in container.memory_registry.list_names():
+            cognee = container.memory_registry.get("cognee")
+            force_restart = getattr(cognee, "force_restart", None)
+            if force_restart is not None and (req.force or getattr(cognee, "_inflight", 0) > 0):
+                await force_restart()
+                await container.sync_scheduler.pause(
+                    user_id=user_id, account_id=account_id, timeout_s=2.0
+                )
+    try:
+        await asyncio.wait_for(container.workspace._gate.acquire(), timeout=15.0)
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Workspace is still busy; retry removing the account.",
+        ) from exc
+    try:
         outcome, summary = await container.accounts.remove_account(
             user_id=user_id,
             account_id=account_id,
             retention_action=req.retention_action,
             confirm_clear=req.confirm_clear,
         )
+    finally:
+        container.workspace._gate.release()
     return {
         "account_id": account_id,
         "outcome": outcome,

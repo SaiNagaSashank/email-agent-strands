@@ -56,7 +56,7 @@ class SyncScheduler:
         task_service: Any | None = None,
         workspace: Any | None = None,
         allow_live_llm_for_gmail: bool = False,
-        poll_interval_seconds: float = 60.0,
+        poll_interval_seconds: float = 15.0,
         batch_size: int = 25,
         memory_batch_size: int = 3,
     ) -> None:

@@ -817,11 +817,20 @@ export function useWorkspace(page: string) {
         setActiveAccountId(res.account.account_id);
         await loadAccountScope(accessToken, res.account);
       } else {
+        if (streamAbort) {
+          streamAbort.abort();
+          setStreamAbort(null);
+        }
+        const processOngoing =
+          !!streamAbort ||
+          syncInProgress ||
+          jobs.some((j) => ["queued", "running"].includes(j.status));
         await api.removeAccount(
           accessToken,
           target.account_id,
           retentionAction,
           retentionAction === "clear" ? confirmClear : false,
+          processOngoing || retentionAction === "clear",
         );
         const updated = await api.listAccounts(accessToken);
         setAccounts(updated);
@@ -1206,6 +1215,17 @@ export function useWorkspace(page: string) {
               {accountModal.mode === "reconnect" ? "Reconnect" : "Remove"}{" "}
               {accountModal.account.display_label}
             </h3>
+            {accountModal.mode === "remove" &&
+              (!!streamAbort ||
+                syncInProgress ||
+                jobs.some((j) => ["queued", "running"].includes(j.status))) && (
+                <p style={{ fontSize: 12.5, color: "#b45309", marginTop: 0 }}>
+                  A background sync, indexing, or assistant process is currently
+                  running. Removing now will force-quit all ongoing processes,
+                  skip storing a snapshot, and clear local data so you can start
+                  fresh.
+                </p>
+              )}
             <p style={{ fontSize: 13, color: "#475569" }}>
               Choose whether to keep or clear local cached emails,
               conversations, memory namespaces, and checkpoints. Original emails
@@ -1350,7 +1370,12 @@ export function useWorkspace(page: string) {
     setErrorMsg,
     healthInfo,
     manage: (account: ConnectedAccount, mode: "remove" | "reconnect") => {
-      setRetentionAction("retain");
+      const processOngoing =
+        mode === "remove" &&
+        (!!streamAbort ||
+          syncInProgress ||
+          jobs.some((j) => ["queued", "running"].includes(j.status)));
+      setRetentionAction(processOngoing ? "clear" : "retain");
       setConfirmClear(false);
       setAccountModal({ account, mode });
     },
