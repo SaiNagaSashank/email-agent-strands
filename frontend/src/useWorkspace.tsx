@@ -53,7 +53,13 @@ function resolveStartupIdentity(): Promise<StartupIdentity> {
       return { user, token, accounts };
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
-        throw new Error("The local application session expired. Restore a valid local session to access this workspace.");
+        window.localStorage.removeItem(storageKey);
+        window.sessionStorage.removeItem(storageKey);
+        const freshUser = await api.createUser("Enterprise Demo User", "demo@enterprise.local");
+        const freshToken = freshUser.access_token;
+        if (!freshToken) throw new Error("The backend did not issue a local session.");
+        persist(freshUser, freshToken, Date.now());
+        return { user: freshUser, token: freshToken, accounts: [] };
       }
       throw error;
     }
