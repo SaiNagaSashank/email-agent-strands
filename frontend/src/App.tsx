@@ -258,15 +258,6 @@ export function App() {
                   setMode={() => {}}
                   source={(s) => open(s.thread_id, s.email_id)}
                 />
-                <section className="recent">
-                  <div className="row"><h2>Recent inbox</h2><i /><button onClick={() => visit("Inbox")}>Open inbox</button></div>
-                  {w.threads.slice(0, 5).map((t) => (
-                    <button className="recent-item" key={t.thread_id} onClick={() => open(t.thread_id, "")}>
-                      <b>{t.subject || "(No subject)"}</b><span>{t.snippet || "Open this conversation"}</span><small>{t.participants?.join(", ") || "Email"}</small>
-                    </button>
-                  ))}
-                  {!w.threads.length && <p>Recent email appears here after inbox synchronization.</p>}
-                </section>
               </div>
             ) : current === "Memory Visualizer" && a ? (
               <Suspense fallback={<div className="skeleton" />}>
